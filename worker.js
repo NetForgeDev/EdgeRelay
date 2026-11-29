@@ -1,4 +1,4 @@
-const APP_VERSION = 'v1.1.2';
+const APP_VERSION = 'v1.2.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -7,6 +7,49 @@ const UPDATE_CACHE_TTL = 14400;
 const DEFAULT_CS_VALUE = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256';
 const DEFAULT_FM_V1 = '{"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "lengths": ["5", "94", "1"], "delays": ["0"], "maxSplit": "0"}},{"type": "fragment", "settings": {"packets": "1-1", "lengths": ["109", "1"], "delays": ["1"], "maxSplit": "355"}}]}';
 const DEFAULT_FM_V2 = '{"tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "lengths": ["0", "104", "1"], "delays": ["0"], "maxSplit": "0"}},{"type": "fragment", "settings": {"packets": "1-1", "lengths": ["114", "1"], "delays": ["1"], "maxSplit": "11"}}]}';
+
+const BASE_SUB_DEFAULTS = {
+    coreType: 'singbox',
+    outputFormat: 'plain',
+    includeCustomServers: true,
+    includeSubLinks: true,
+    genModes: ['ip_tls'],
+    extraServers: '',
+    fragmentMode: 'none',
+    fragmentFallbackDelay: '450ms',
+    fnfCsId: '',
+    fnfFmId: '',
+    fpMode: 'random_list',
+    fpCustom: '',
+    alpnMode: 'random_list',
+    alpnCustom: '',
+    allowInsecure: true,
+    randomizeSniPrefix: true,
+    randomizeHeaders: true,
+    headerKey: '',
+    headerValue: '',
+    packetEncoding: 'xudp',
+    earlyDataLength: '',
+    earlyDataName: '',
+    echConfig: '',
+    echDns: '',
+    echSingboxMode: 'modern',
+    ipPoolMode: 'global',
+    customIpList: [],
+    domainsMode: 'global',
+    customDomainsWorker: [],
+    customDomainsPages: [],
+    portsMode: 'global',
+    customPortsTLS: [],
+    customPortsNoTLS: []
+};
+
+const toStrArray = (v) => Array.isArray(v)
+    ? v.map(cleanStr).filter(Boolean)
+    : cleanStr(v).split(/[,\r\n]+/).map(x => x.trim()).filter(Boolean);
+
+const toPortArray = (v) => (Array.isArray(v) ? v : cleanStr(v).split(/[,\r\n]+/))
+    .map(x => parseInt(x, 10)).filter(n => n > 0 && n <= 65535);
 
 const DEFAULT_CONFIG = {
     adminPassword: '0000',
@@ -29,83 +72,21 @@ const DEFAULT_CONFIG = {
         { id: 'fm_default_v2', name: 'Fragment v2', value: DEFAULT_FM_V2 }
     ],
     subscriptions: [
+        { ...BASE_SUB_DEFAULTS, id: 'sub_default_singbox', name: 'Sing-box Clean', enabled: true, path: '/sub' },
         {
-            id: 'sub_default_singbox',
-            name: 'Sing-box Clean',
-            enabled: true,
-            path: '/sub',
-            coreType: 'singbox',
-            outputFormat: 'plain',
-            includeCustomServers: true,
-            includeSubLinks: true,
-            genModes: ['ip_tls'],
-            extraServers: '',
-            fragmentMode: 'none',
-            fragmentFallbackDelay: '450ms',
-            fnfCsId: '',
-            fnfFmId: '',
-            fpMode: 'random_list',
-            fpCustom: '',
-            alpnMode: 'random_list',
-            alpnCustom: '',
-            allowInsecure: true,
-            randomizeSniPrefix: true,
-            randomizeHeaders: true,
-            headerKey: '',
-            headerValue: '',
-            packetEncoding: 'xudp',
-            earlyDataLength: '',
-            earlyDataName: '',
-            echConfig: '',
-            echDns: '',
-            echSingboxMode: 'modern',
-            ipPoolMode: 'global',
-            customIpList: [],
-            domainsMode: 'global',
-            customDomainsWorker: [],
-            customDomainsPages: [],
-            portsMode: 'global',
-            customPortsTLS: [],
-            customPortsNoTLS: []
-        },
-        {
+            ...BASE_SUB_DEFAULTS,
             id: 'sub_default_fnf',
             name: 'Xray F&F (PattNG / Throne)',
             enabled: true,
             path: '/fnf',
             coreType: 'xray',
-            outputFormat: 'plain',
-            includeCustomServers: true,
-            includeSubLinks: true,
-            genModes: ['ip_tls'],
-            extraServers: '',
             fragmentMode: 'fnf',
-            fragmentFallbackDelay: '450ms',
             fnfCsId: 'cs_default_1',
             fnfFmId: 'fm_default_v2',
             fpMode: 'unsafe',
-            fpCustom: '',
             alpnMode: 'h3',
-            alpnCustom: '',
             allowInsecure: false,
-            randomizeSniPrefix: true,
-            randomizeHeaders: false,
-            headerKey: '',
-            headerValue: '',
-            packetEncoding: 'xudp',
-            earlyDataLength: '',
-            earlyDataName: '',
-            echConfig: '',
-            echDns: '',
-            echSingboxMode: 'modern',
-            ipPoolMode: 'global',
-            customIpList: [],
-            domainsMode: 'global',
-            customDomainsWorker: [],
-            customDomainsPages: [],
-            portsMode: 'global',
-            customPortsTLS: [],
-            customPortsNoTLS: []
+            randomizeHeaders: false
         }
     ]
 };
@@ -417,6 +398,7 @@ function normalizeSubscription(sub) {
     const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
     const ech = splitEchInput(sub.echConfig, sub.echDns);
     return {
+        ...BASE_SUB_DEFAULTS,
         id: sub.id || 'sub_' + generateRandomToken(6),
         name: cleanStr(sub.name) || 'Untitled Subscription',
         enabled: sub.enabled !== false,
@@ -447,13 +429,13 @@ function normalizeSubscription(sub) {
         echDns: ech.dns,
         echSingboxMode: ['modern', 'legacy', 'outbound_only'].includes(sub.echSingboxMode) ? sub.echSingboxMode : 'modern',
         ipPoolMode: sub.ipPoolMode === 'custom' ? 'custom' : 'global',
-        customIpList: Array.isArray(sub.customIpList) ? sub.customIpList.map(cleanStr).filter(Boolean) : cleanStr(sub.customIpList).split(/[,\r\n]+/).map(x => x.trim()).filter(Boolean),
+        customIpList: toStrArray(sub.customIpList),
         domainsMode: sub.domainsMode === 'custom' ? 'custom' : 'global',
-        customDomainsWorker: Array.isArray(sub.customDomainsWorker) ? sub.customDomainsWorker.map(cleanStr).filter(Boolean) : cleanStr(sub.customDomainsWorker).split(/[,\r\n]+/).map(x => x.trim()).filter(Boolean),
-        customDomainsPages: Array.isArray(sub.customDomainsPages) ? sub.customDomainsPages.map(cleanStr).filter(Boolean) : cleanStr(sub.customDomainsPages).split(/[,\r\n]+/).map(x => x.trim()).filter(Boolean),
+        customDomainsWorker: toStrArray(sub.customDomainsWorker),
+        customDomainsPages: toStrArray(sub.customDomainsPages),
         portsMode: sub.portsMode === 'custom' ? 'custom' : 'global',
-        customPortsTLS: (Array.isArray(sub.customPortsTLS) ? sub.customPortsTLS : cleanStr(sub.customPortsTLS).split(/[,\r\n]+/)).map(x => parseInt(x, 10)).filter(n => n > 0 && n <= 65535),
-        customPortsNoTLS: (Array.isArray(sub.customPortsNoTLS) ? sub.customPortsNoTLS : cleanStr(sub.customPortsNoTLS).split(/[,\r\n]+/)).map(x => parseInt(x, 10)).filter(n => n > 0 && n <= 65535)
+        customPortsTLS: toPortArray(sub.customPortsTLS),
+        customPortsNoTLS: toPortArray(sub.customPortsNoTLS)
     };
 }
 
@@ -476,29 +458,7 @@ function migrateLegacyConfig(config) {
         const subs = [];
         const customModes = config.customServerGenModes || (config.customServerGenerationMode ? migrateOldMode(config.customServerGenerationMode) : ['ip_tls']);
         const subModes = config.subscriptionLinkGenModes || (config.subscriptionLinkGenerationMode ? migrateOldMode(config.subscriptionLinkGenerationMode) : ['ip_tls']);
-        const baseLegacy = {
-            coreType: 'singbox',
-            outputFormat: 'plain',
-            fragmentMode: config.fragmentMode || 'none',
-            fragmentFallbackDelay: config.fragmentFallbackDelay || '450ms',
-            fnfCsId: '',
-            fnfFmId: '',
-            fpMode: 'random_list',
-            fpCustom: '',
-            alpnMode: 'random_list',
-            alpnCustom: '',
-            allowInsecure: config.allowInsecure !== undefined ? config.allowInsecure : true,
-            randomizeSniPrefix: config.randomizeSniPrefix !== undefined ? config.randomizeSniPrefix : true,
-            randomizeHeaders: config.randomizeHeaders !== undefined ? config.randomizeHeaders : true,
-            headerKey: config.headerKey || '',
-            headerValue: config.headerValue || '',
-            packetEncoding: config.packetEncoding || 'xudp',
-            earlyDataLength: config.earlyDataLength || '',
-            earlyDataName: config.earlyDataName || '',
-            echConfig: config.echConfig || '',
-            echDns: '',
-            echSingboxMode: 'modern'
-        };
+        const baseLegacy = { ...BASE_SUB_DEFAULTS };
 
         if (config.subscriptionPath) {
             subs.push({
@@ -1362,7 +1322,17 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
 async function handleSubscriptionRequest(request, env, ctx, config, sub) {
     const { output, contentType } = await buildSubscriptionContent(request, env, ctx, config, sub);
-    return new Response(output, { headers: { 'Content-Type': contentType } });
+    const profileName = cleanStr(sub.name) || 'EdgeRelay';
+    const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
+        || (sub.path || '').replace(/^\/+/, '').replace(/[^\x20-\x7E]/g, '')
+        || 'subscription';
+    return new Response(output, {
+        headers: {
+            'Content-Type': contentType,
+            'Profile-Title': 'base64:' + Base64.encode(profileName),
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`
+        }
+    });
 }
 
 async function handleWebSocketProxy(request) {
@@ -1670,6 +1640,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
     background: var(--warning); color: #fff; transition: filter 0.15s;
 }
 .unsaved-discard:hover { filter: brightness(0.92); }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip-btn {
+    border: 1px solid var(--border); background: var(--surface-alt); color: var(--text-muted);
+    font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+    cursor: pointer; transition: all 0.15s;
+}
+.chip-btn:hover { color: var(--text); border-color: var(--border-focus); }
+.chip-btn.active { background: var(--primary-soft); border-color: var(--primary); color: var(--primary); }
+.port-grid { grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); }
+.mini-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 12px 0 14px; }
+.mini-stat { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 9px; padding: 8px 11px; }
+.mini-stat-label { font-size: 11px; color: var(--text-muted); font-weight: 600; }
+.mini-stat-val { font-size: 13.5px; font-weight: 700; margin-top: 2px; }
 
 .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 13px; font-weight: 500; }
 .switch input {
@@ -1995,23 +1978,30 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     <div class="card-header"><h3 class="card-title">Global Ports</h3></div>
                     <div class="field">
                         <label class="field-label">TLS Ports</label>
-                        <div id="tls-ports-grid" class="check-grid"></div>
+                        <div id="tls-ports-grid" class="check-grid port-grid"></div>
                     </div>
                     <div class="field">
                         <label class="field-label">No-TLS Ports</label>
-                        <div id="notls-ports-grid" class="check-grid"></div>
+                        <div id="notls-ports-grid" class="check-grid port-grid"></div>
                     </div>
                 </div>
 
-                <div class="card">
-                    <div class="card-header"><h3 class="card-title">Global ALPN &amp; Fingerprint Pools</h3></div>
+                <div class="card card-flex">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Global ALPN &amp; Fingerprint Pools</h3>
+                            <div class="card-subtitle">Click pills to toggle or type custom values</div>
+                        </div>
+                    </div>
                     <div class="field">
                         <label class="field-label" for="cfg-alpnList">ALPN Pool (semicolon ; separated)</label>
                         <input type="text" id="cfg-alpnList" class="mono" placeholder="http/1.1; h2; h3">
+                        <div id="alpn-chips" class="chip-row"></div>
                     </div>
-                    <div class="field">
+                    <div class="field" style="margin-top: auto;">
                         <label class="field-label" for="cfg-fpList">Fingerprint Pool (comma , separated)</label>
                         <input type="text" id="cfg-fpList" class="mono" placeholder="chrome, firefox, safari, edge, ios, android, random">
+                        <div id="fp-chips" class="chip-row"></div>
                     </div>
                 </div>
             </div>
@@ -2075,6 +2065,10 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <label class="field-label" for="cfg-adminPath">Admin Panel Path</label>
                         <div class="input-group">
                             <input type="text" id="cfg-adminPath" class="mono" placeholder="/panel">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('admin')" title="Generate random admin path">
+                                <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                                <span>Random</span>
+                            </button>
                             <button class="btn btn-sm" type="button" onclick="copyText('https://' + location.host + document.getElementById('cfg-adminPath').value)">Copy URL</button>
                         </div>
                     </div>
@@ -2084,10 +2078,16 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     </div>
                 </div>
 
-                <div class="card">
+                <div class="card card-flex">
                     <div class="card-header"><h3 class="card-title">Cache &amp; Maintenance</h3></div>
-                    <p class="card-subtitle" style="margin-bottom: 14px;">Upstream subscription links are cached in Cloudflare KV for 15 minutes (900s) to maximize speed. Clear cache if you updated your upstream links.</p>
-                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <p class="card-subtitle" style="margin: 0;">Upstream subscription links are cached in Cloudflare KV for 15 minutes (900s) to maximize speed. Clear cache if you updated your upstream links.</p>
+                    <div class="mini-stats">
+                        <div class="mini-stat"><div class="mini-stat-label">Version</div><div class="mini-stat-val mono">${APP_VERSION}</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">Active Subscriptions</div><div class="mini-stat-val" id="stat-subs">0 / 0</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">Input Sources</div><div class="mini-stat-val" id="stat-sources">0</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">IP / Domain Pool</div><div class="mini-stat-val" id="stat-pool">0</div></div>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:auto;">
                         <button id="clear-cache-btn" class="btn btn-soft" type="button">Clear Subscription Cache Now</button>
                         <button id="check-update-btn" class="btn" type="button" onclick="checkForUpdates(true)">Check for Updates</button>
                     </div>
@@ -2114,7 +2114,13 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     </div>
                     <div class="field">
                         <label class="field-label">Endpoint Path</label>
-                        <input type="text" id="sm-path" class="mono" placeholder="/fnf">
+                        <div class="input-group">
+                            <input type="text" id="sm-path" class="mono" placeholder="/fnf">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('sub')" title="Generate random endpoint path">
+                                <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                                <span>Random</span>
+                            </button>
+                        </div>
                     </div>
                     <div class="field">
                         <label class="field-label">Target Core</label>
@@ -2574,6 +2580,40 @@ const cleanStr = (v) => (v === null || v === undefined) ? '' : (['null', 'undefi
 const formatHostForUri = (a) => !a ? '' : (a.includes(':') ? '[' + a.replace(/[\\[\\]]/g, '') + ']' : a);
 const splitPoolEntries = (val) => (val || '').split(/[,\\r\\n]+/).map(x => x.trim()).filter(Boolean);
 
+function generateSecureToken(len = 16) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const bytes = new Uint8Array(len);
+    crypto.getRandomValues(bytes);
+    let out = '';
+    for (let i = 0; i < len; i++) out += chars[bytes[i] % chars.length];
+    return out;
+}
+
+window.generateRandomPathFor = (target) => {
+    const taken = new Set();
+    if (target === 'sub') {
+        taken.add((document.getElementById('cfg-adminPath').value || '/panel').trim().toLowerCase());
+        (state?.subscriptions || []).forEach((s, i) => {
+            if (i !== editingSubIdx && s.path) taken.add(s.path.toLowerCase());
+        });
+    } else {
+        (state?.subscriptions || []).forEach(s => {
+            if (s.path) taken.add(s.path.toLowerCase());
+        });
+    }
+    let path = '';
+    do {
+        path = '/' + generateSecureToken(16);
+    } while (taken.has(path.toLowerCase()));
+
+    if (target === 'sub') {
+        document.getElementById('sm-path').value = path;
+    } else {
+        document.getElementById('cfg-adminPath').value = path;
+        markDirty(true);
+    }
+};
+
 function classifyPoolItem(item) {
     const s = (item || '').trim();
     if (/^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?:\\/[0-9]{1,2})?$/.test(s)) return 'ipv4';
@@ -2660,12 +2700,27 @@ function closeModal(id) {
 
 let confirmResolver = null;
 
-function confirmDelete(title, message, targetPreview = '', confirmLabel = 'Delete') {
+function confirmDelete(title, message, targetPreview = '', confirmLabel = 'Delete', variant = 'danger') {
     return new Promise(resolve => {
         confirmResolver = resolve;
         document.getElementById('cfm-title').textContent = title || 'Confirm Delete';
         document.getElementById('cfm-message').textContent = message || 'Are you sure you want to delete this item?';
-        document.getElementById('cfm-ok-btn').textContent = confirmLabel;
+        const okBtn = document.getElementById('cfm-ok-btn');
+        const iconBox = document.querySelector('#confirm-modal .confirm-icon');
+        okBtn.textContent = confirmLabel;
+        if (variant === 'primary') {
+            okBtn.style.background = 'var(--primary)';
+            iconBox.style.background = 'var(--primary-soft)';
+            iconBox.style.color = 'var(--primary)';
+        } else if (variant === 'warning') {
+            okBtn.style.background = 'var(--warning)';
+            iconBox.style.background = 'var(--warning-soft)';
+            iconBox.style.color = 'var(--warning)';
+        } else {
+            okBtn.style.background = 'var(--danger)';
+            iconBox.style.background = 'var(--danger-soft)';
+            iconBox.style.color = 'var(--danger)';
+        }
         const tgt = document.getElementById('cfm-target');
         if (targetPreview) {
             tgt.textContent = targetPreview;
@@ -2904,9 +2959,15 @@ function isWebSocketLink(l) {
 
 function updateCounts() {
     if (!state) return;
-    document.getElementById('cnt-subs').textContent = (state.subscriptions || []).length;
-    document.getElementById('cnt-sources').textContent = (state.customServers || []).length + (state.defaultSublink || []).length;
+    const subs = state.subscriptions || [];
+    const activeSubs = subs.filter(s => s.enabled !== false).length;
+    const srcTotal = (state.customServers || []).length + (state.defaultSublink || []).length;
+    document.getElementById('cnt-subs').textContent = subs.length;
+    document.getElementById('cnt-sources').textContent = srcTotal;
     document.getElementById('cnt-fnf').textContent = (state.csPresets || []).length + (state.fmPresets || []).length;
+    document.getElementById('stat-subs').textContent = activeSubs + ' / ' + subs.length;
+    document.getElementById('stat-sources').textContent = srcTotal;
+    document.getElementById('stat-pool').textContent = (state.ipList || []).length;
 }
 
 document.getElementById('sub-search-input').addEventListener('input', () => renderSubscriptions());
@@ -2938,7 +2999,7 @@ function renderSubscriptions() {
     matched.forEach(({ sub, idx }) => {
         const card = document.createElement('div');
         card.className = 'sub-card' + (sub.enabled ? '' : ' disabled');
-        const fullUrl = 'https://' + location.host + sub.path;
+        const fullUrl = 'https://' + location.host + sub.path + (sub.name ? '#' + encodeURIComponent(sub.name) : '');
         const coreBadge = sub.coreType === 'xray'
             ? '<span class="badge badge-info">Xray</span>'
             : '<span class="badge badge-primary">Sing-box</span>';
@@ -2976,7 +3037,7 @@ function renderSubscriptions() {
             '</div>' +
             '<div class="sub-url-box">' +
                 '<span class="sub-url-text mono"></span>' +
-                '<button class="btn btn-sm btn-soft" type="button" onclick="copyText(\\'' + fullUrl.replace(/'/g, "\\\\'") + '\\')">Copy URL</button>' +
+                '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
             '</div>' +
             '<div class="sub-pills">' + coreBadge + fmtBadge + methodBadge + echBadge + netBadges + fpBadge + modePills + '</div>' +
             '<div class="sub-actions">' +
@@ -2992,6 +3053,7 @@ function renderSubscriptions() {
 
         card.querySelector('.sub-name').textContent = sub.name;
         card.querySelector('.sub-url-text').textContent = sub.path;
+        card.querySelector('.sub-copy-btn').onclick = () => copyText(fullUrl);
         grid.appendChild(card);
     });
 }
@@ -3420,23 +3482,21 @@ window.copyGlobalPoolToSub = (kind) => {
     toast('Copied global pool values');
 };
 
+function renderPortCheckboxes(containerId, ports, selected, onChange) {
+    const box = document.getElementById(containerId);
+    box.innerHTML = '';
+    ports.forEach(p => {
+        const lbl = document.createElement('label');
+        lbl.className = 'check-pill';
+        lbl.innerHTML = '<input type="checkbox" value="' + p + '" ' + (selected.includes(p) ? 'checked' : '') + '> <span>' + p + '</span>';
+        if (onChange) lbl.querySelector('input').addEventListener('change', onChange);
+        box.appendChild(lbl);
+    });
+}
+
 function renderSubPortChecks(selectedTls, selectedNoTls) {
-    const tlsBox = document.getElementById('sm-customPortsTLS');
-    tlsBox.innerHTML = '';
-    ALL_TLS_PORTS.forEach(p => {
-        const lbl = document.createElement('label');
-        lbl.className = 'check-pill';
-        lbl.innerHTML = '<input type="checkbox" value="' + p + '" ' + (selectedTls.includes(p) ? 'checked' : '') + '> <span>' + p + '</span>';
-        tlsBox.appendChild(lbl);
-    });
-    const noTlsBox = document.getElementById('sm-customPortsNoTLS');
-    noTlsBox.innerHTML = '';
-    ALL_NOTLS_PORTS.forEach(p => {
-        const lbl = document.createElement('label');
-        lbl.className = 'check-pill';
-        lbl.innerHTML = '<input type="checkbox" value="' + p + '" ' + (selectedNoTls.includes(p) ? 'checked' : '') + '> <span>' + p + '</span>';
-        noTlsBox.appendChild(lbl);
-    });
+    renderPortCheckboxes('sm-customPortsTLS', ALL_TLS_PORTS, selectedTls);
+    renderPortCheckboxes('sm-customPortsNoTLS', ALL_NOTLS_PORTS, selectedNoTls);
 }
 
 document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEventListener('change', () => {
@@ -3479,89 +3539,54 @@ document.getElementById('sm-echPreset').addEventListener('change', (e) => {
     else if (v === 'clear') { dom.value = ''; dns.value = ''; }
 });
 
+const SUB_VAL_DEFAULTS = {
+    name: '', path: '/sub', coreType: 'singbox', outputFormat: 'plain',
+    extraServers: '', fragmentFallbackDelay: '450ms', fnfCsId: '', fnfFmId: '',
+    echConfig: '', echDns: '', echSingboxMode: 'modern',
+    fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
+    packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
+    headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global'
+};
+const SUB_BOOL_MAP = [
+    ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'],
+    ['includeSubLinks', 'includeSubLinks'], ['allowInsecure', 'allowInsecure'],
+    ['randomizeSniPrefix', 'randomizeSniPrefix'], ['randomizeHeaders', 'randomizeHeaders']
+];
+const SUB_POOL_KEYS = ['customIpList', 'customDomainsWorker', 'customDomainsPages'];
+
 window.openSubModal = (idx = -1) => {
     editingSubIdx = idx;
     const isNew = idx === -1;
     document.getElementById('sub-modal-title').textContent = isNew ? 'Create Subscription' : 'Edit Subscription';
     const sub = isNew ? {
+        ...SUB_VAL_DEFAULTS,
         id: 'sub_' + Math.random().toString(36).slice(2, 9),
         name: 'New Subscription',
-        enabled: true,
         path: '/sub-' + ((state.subscriptions || []).length + 1),
-        coreType: 'singbox',
-        outputFormat: 'plain',
-        includeCustomServers: true,
-        includeSubLinks: true,
+        enabled: true, includeCustomServers: true, includeSubLinks: true,
         genModes: ['ip_tls'],
-        extraServers: '',
-        fragmentMode: 'none',
-        fragmentFallbackDelay: '450ms',
         fnfCsId: (state.csPresets?.[0]?.id || ''),
         fnfFmId: (state.fmPresets?.[0]?.id || ''),
-        fpMode: 'random_list',
-        fpCustom: '',
-        alpnMode: 'random_list',
-        alpnCustom: '',
-        allowInsecure: true,
-        randomizeSniPrefix: true,
-        randomizeHeaders: true,
-        headerKey: '',
-        headerValue: '',
-        packetEncoding: 'xudp',
-        earlyDataLength: '',
-        earlyDataName: '',
-        echConfig: '',
-        echDns: '',
-        echSingboxMode: 'modern',
-        ipPoolMode: 'global',
-        customIpList: [],
-        domainsMode: 'global',
-        customDomainsWorker: [],
-        customDomainsPages: [],
-        portsMode: 'global',
-        customPortsTLS: [],
-        customPortsNoTLS: []
+        allowInsecure: true, randomizeSniPrefix: true, randomizeHeaders: true,
+        customIpList: [], customDomainsWorker: [], customDomainsPages: [],
+        customPortsTLS: [], customPortsNoTLS: []
     } : state.subscriptions[idx];
 
-    document.getElementById('sm-name').value = sub.name || '';
-    document.getElementById('sm-path').value = sub.path || '/sub';
-    document.getElementById('sm-coreType').value = sub.coreType || 'singbox';
-    document.getElementById('sm-outputFormat').value = sub.outputFormat || 'plain';
-    document.getElementById('sm-enabled').checked = sub.enabled !== false;
-    document.getElementById('sm-includeCustom').checked = sub.includeCustomServers !== false;
-    document.getElementById('sm-includeSubLinks').checked = sub.includeSubLinks !== false;
+    populatePresetSelects(sub.fnfCsId, sub.fnfFmId);
+    Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
+        const el = document.getElementById('sm-' + k);
+        if (el) el.value = (sub[k] !== undefined && sub[k] !== null && sub[k] !== '') ? sub[k] : SUB_VAL_DEFAULTS[k];
+    });
+    SUB_BOOL_MAP.forEach(([domKey, prop]) => {
+        document.getElementById('sm-' + domKey).checked = sub[prop] !== false;
+    });
+    SUB_POOL_KEYS.forEach(k => {
+        document.getElementById('sm-' + k).value = (sub[k] || []).join(', ');
+    });
     document.querySelectorAll('#sm-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
-    document.getElementById('sm-extraServers').value = sub.extraServers || '';
-
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
-    document.getElementById('sm-fragmentFallbackDelay').value = sub.fragmentFallbackDelay || '450ms';
-    populatePresetSelects(sub.fnfCsId, sub.fnfFmId);
-
     document.getElementById('sm-echPreset').value = '';
-    document.getElementById('sm-echConfig').value = sub.echConfig || '';
-    document.getElementById('sm-echDns').value = sub.echDns || '';
-    document.getElementById('sm-echSingboxMode').value = sub.echSingboxMode || 'modern';
-
-    document.getElementById('sm-fpMode').value = sub.fpMode || 'random_list';
-    document.getElementById('sm-fpCustom').value = sub.fpCustom || '';
-    document.getElementById('sm-alpnMode').value = sub.alpnMode || 'random_list';
-    document.getElementById('sm-alpnCustom').value = sub.alpnCustom || '';
-    document.getElementById('sm-packetEncoding').value = sub.packetEncoding || 'xudp';
-    document.getElementById('sm-earlyDataLength').value = sub.earlyDataLength || '';
-    document.getElementById('sm-earlyDataName').value = sub.earlyDataName || '';
-    document.getElementById('sm-allowInsecure').checked = sub.allowInsecure !== false;
-    document.getElementById('sm-randomizeSniPrefix').checked = sub.randomizeSniPrefix !== false;
-    document.getElementById('sm-randomizeHeaders').checked = sub.randomizeHeaders !== false;
-    document.getElementById('sm-headerKey').value = sub.headerKey || '';
-    document.getElementById('sm-headerValue').value = sub.headerValue || '';
-
-    document.getElementById('sm-ipPoolMode').value = sub.ipPoolMode || 'global';
-    document.getElementById('sm-customIpList').value = (sub.customIpList || []).join(', ');
-    document.getElementById('sm-domainsMode').value = sub.domainsMode || 'global';
-    document.getElementById('sm-customDomainsWorker').value = (sub.customDomainsWorker || []).join(', ');
-    document.getElementById('sm-customDomainsPages').value = (sub.customDomainsPages || []).join(', ');
-    document.getElementById('sm-portsMode').value = sub.portsMode || 'global';
     renderSubPortChecks(sub.customPortsTLS || [], sub.customPortsNoTLS || []);
     ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(id => document.getElementById(id).classList.remove('expanded'));
     ['sm-expand-ip', 'sm-expand-worker', 'sm-expand-pages'].forEach(id => { document.getElementById(id).textContent = 'Expand'; });
@@ -3571,51 +3596,29 @@ window.openSubModal = (idx = -1) => {
 };
 
 function collectSubFromModal() {
-    let p = document.getElementById('sm-path').value.trim();
-    if (!p.startsWith('/')) p = '/' + p;
-    if (p.length > 1) p = p.replace(/\\/+$/, '');
-    const fragmentMode = document.querySelector('input[name="sm-fragmentMode"]:checked')?.value || 'none';
-    const existingId = editingSubIdx >= 0 ? state.subscriptions[editingSubIdx].id : ('sub_' + Math.random().toString(36).slice(2, 9));
-
-    return {
-        id: existingId,
-        name: document.getElementById('sm-name').value.trim() || 'Untitled Subscription',
-        enabled: document.getElementById('sm-enabled').checked,
-        path: p,
-        coreType: fragmentMode === 'fnf' ? 'xray' : document.getElementById('sm-coreType').value,
-        outputFormat: document.getElementById('sm-outputFormat').value,
-        includeCustomServers: document.getElementById('sm-includeCustom').checked,
-        includeSubLinks: document.getElementById('sm-includeSubLinks').checked,
+    const out = {
+        id: editingSubIdx >= 0 ? state.subscriptions[editingSubIdx].id : ('sub_' + Math.random().toString(36).slice(2, 9)),
         genModes: Array.from(document.querySelectorAll('#sm-genModes input:checked')).map(c => c.value),
-        extraServers: document.getElementById('sm-extraServers').value,
-        fragmentMode,
-        fragmentFallbackDelay: document.getElementById('sm-fragmentFallbackDelay').value.trim() || '450ms',
-        fnfCsId: document.getElementById('sm-fnfCsId').value,
-        fnfFmId: document.getElementById('sm-fnfFmId').value,
-        echConfig: document.getElementById('sm-echConfig').value.trim(),
-        echDns: document.getElementById('sm-echDns').value.trim(),
-        echSingboxMode: document.getElementById('sm-echSingboxMode').value,
-        fpMode: document.getElementById('sm-fpMode').value,
-        fpCustom: document.getElementById('sm-fpCustom').value.trim(),
-        alpnMode: document.getElementById('sm-alpnMode').value,
-        alpnCustom: document.getElementById('sm-alpnCustom').value.trim(),
-        packetEncoding: document.getElementById('sm-packetEncoding').value.trim(),
-        earlyDataLength: document.getElementById('sm-earlyDataLength').value.trim(),
-        earlyDataName: document.getElementById('sm-earlyDataName').value.trim(),
-        allowInsecure: document.getElementById('sm-allowInsecure').checked,
-        randomizeSniPrefix: document.getElementById('sm-randomizeSniPrefix').checked,
-        randomizeHeaders: document.getElementById('sm-randomizeHeaders').checked,
-        headerKey: document.getElementById('sm-headerKey').value.trim(),
-        headerValue: document.getElementById('sm-headerValue').value.trim(),
-        ipPoolMode: document.getElementById('sm-ipPoolMode').value,
-        customIpList: splitPoolEntries(document.getElementById('sm-customIpList').value),
-        domainsMode: document.getElementById('sm-domainsMode').value,
-        customDomainsWorker: splitPoolEntries(document.getElementById('sm-customDomainsWorker').value),
-        customDomainsPages: splitPoolEntries(document.getElementById('sm-customDomainsPages').value),
-        portsMode: document.getElementById('sm-portsMode').value,
+        fragmentMode: document.querySelector('input[name="sm-fragmentMode"]:checked')?.value || 'none',
         customPortsTLS: Array.from(document.querySelectorAll('#sm-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
         customPortsNoTLS: Array.from(document.querySelectorAll('#sm-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
     };
+    Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
+        const raw = document.getElementById('sm-' + k).value;
+        out[k] = k === 'extraServers' ? raw : raw.trim();
+    });
+    if (!out.name) out.name = 'Untitled Subscription';
+    if (!out.path.startsWith('/')) out.path = '/' + out.path;
+    if (out.path.length > 1) out.path = out.path.replace(/\\/+$/, '');
+    if (out.fragmentMode === 'fnf') out.coreType = 'xray';
+    if (!out.fragmentFallbackDelay) out.fragmentFallbackDelay = '450ms';
+    SUB_BOOL_MAP.forEach(([domKey, prop]) => {
+        out[prop] = document.getElementById('sm-' + domKey).checked;
+    });
+    SUB_POOL_KEYS.forEach(k => {
+        out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
+    });
+    return out;
 }
 
 window.saveSubModal = () => {
@@ -3700,32 +3703,51 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-defaultWebsite').value = state.defaultWebsite || '';
     document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
 
-    const tlsBox = document.getElementById('tls-ports-grid');
-    tlsBox.innerHTML = '';
-    ALL_TLS_PORTS.forEach(p => {
-        const lbl = document.createElement('label');
-        lbl.className = 'check-pill';
-        lbl.innerHTML = '<input type="checkbox" value="' + p + '" ' + ((state.portListTLS || []).includes(p) ? 'checked' : '') + '> <span>' + p + '</span>';
-        lbl.querySelector('input').addEventListener('change', () => markDirty(true));
-        tlsBox.appendChild(lbl);
-    });
-
-    const noTlsBox = document.getElementById('notls-ports-grid');
-    noTlsBox.innerHTML = '';
-    ALL_NOTLS_PORTS.forEach(p => {
-        const lbl = document.createElement('label');
-        lbl.className = 'check-pill';
-        lbl.innerHTML = '<input type="checkbox" value="' + p + '" ' + ((state.portListNoTLS || []).includes(p) ? 'checked' : '') + '> <span>' + p + '</span>';
-        lbl.querySelector('input').addEventListener('change', () => markDirty(true));
-        noTlsBox.appendChild(lbl);
-    });
+    renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
+    renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
     ['cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+    renderPoolChips();
+}
+
+const COMMON_ALPN_OPTIONS = ['http/1.1', 'h2', 'h3'];
+const COMMON_FP_OPTIONS = ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'];
+
+function renderPoolChips() {
+    const groups = [
+        ['cfg-alpnList', 'alpn-chips', ';', COMMON_ALPN_OPTIONS],
+        ['cfg-fpList', 'fp-chips', ',', COMMON_FP_OPTIONS]
+    ];
+    groups.forEach(([inputId, boxId, sep, options]) => {
+        const cur = document.getElementById(inputId).value.split(sep).map(x => x.trim().toLowerCase()).filter(Boolean);
+        const box = document.getElementById(boxId);
+        box.innerHTML = '';
+        options.forEach(opt => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'chip-btn mono' + (cur.includes(opt.toLowerCase()) ? ' active' : '');
+            b.textContent = opt;
+            b.onclick = () => togglePoolChip(inputId, sep, opt);
+            box.appendChild(b);
+        });
+    });
+}
+
+function togglePoolChip(inputId, sep, val) {
+    const inp = document.getElementById(inputId);
+    const list = inp.value.split(sep).map(x => x.trim()).filter(Boolean);
+    const idx = list.findIndex(x => x.toLowerCase() === val.toLowerCase());
+    if (idx !== -1) list.splice(idx, 1);
+    else list.push(val);
+    inp.value = list.join(sep === ';' ? '; ' : ', ');
+    markDirty(true);
+    renderPoolChips();
 }
 
 ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'cfg-ipList') commitIpPoolTextareaToState();
         if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) refreshExpandedHeight(id);
+        if (id === 'cfg-alpnList' || id === 'cfg-fpList') renderPoolChips();
         markDirty(true);
     });
 });
@@ -3755,7 +3777,7 @@ function applyStateToUi() {
 
 window.discardChanges = async () => {
     if (!dirty || !savedSnapshot) return;
-    const ok = await confirmDelete('Discard Unsaved Changes', 'All unsaved edits across all tabs will be reverted to the last saved state.', '', 'Discard');
+    const ok = await confirmDelete('Discard Unsaved Changes', 'All unsaved edits across all tabs will be reverted to the last saved state.', '', 'Discard', 'warning');
     if (!ok) return;
     state = JSON.parse(savedSnapshot);
     applyStateToUi();
@@ -3898,6 +3920,14 @@ async function saveAll() {
 document.getElementById('save-all-btn').onclick = saveAll;
 
 document.getElementById('clear-cache-btn').onclick = async () => {
+    const ok = await confirmDelete(
+        'Clear Subscription Cache',
+        'All cached external subscription responses will be cleared and fetched fresh on the next request.',
+        'KV Cache Prefix: sub_cache:*',
+        'Clear Cache',
+        'primary'
+    );
+    if (!ok) return;
     try {
         const res = await fetch(ADMIN_PATH + '/clear-cache', { method: 'POST' });
         const data = await res.json();
