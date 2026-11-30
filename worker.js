@@ -1,4 +1,9 @@
-const APP_VERSION = 'v1.2.0';
+/**
+ * EdgeRelay — Cloudflare Workers & Pages WebSocket Relay & Subscription Engine
+ * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
+ * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
+ */
+const APP_VERSION = 'v1.3.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -827,6 +832,203 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         }
     }
 
+    if (relativePath === '/backups') {
+        if (!(await isAuthenticated(request, config))) {
+            return new Response('Unauthorized', { status: 401 });
+        }
+        const readBackups = async () => {
+            try {
+                const raw = await env.KV.get('edgerelay_backups');
+                const arr = raw ? JSON.parse(raw) : [];
+                return Array.isArray(arr) ? arr : [];
+            } catch { return []; }
+        };
+
+        if (request.method === 'GET') {
+            const list = await readBackups();
+            const meta = list.map(({ id, name, createdAt, version, summary }) => ({ id, name, createdAt, version, summary }));
+            return new Response(JSON.stringify(meta), { headers: { 'Content-Type': 'application/json' } });
+        }
+
+        if (request.method === 'POST') {
+            try {
+                const { name, draftConfig } = await request.json();
+                const src = draftConfig ? { ...config, ...draftConfig } : config;
+                const { adminPassword, ...safeCfg } = src;
+                const list = await readBackups();
+                const snap = {
+                    id: 'bk_' + generateRandomToken(8),
+                    name: cleanStr(name) || ('Snapshot ' + new Date().toISOString().slice(0, 16).replace('T', ' ')),
+                    createdAt: new Date().toISOString(),
+                    version: APP_VERSION,
+                    summary: {
+                        subs: (safeCfg.subscriptions || []).length,
+                        sources: (safeCfg.customServers || []).length + (safeCfg.defaultSublink || []).length,
+                        ips: (safeCfg.ipList || []).length
+                    },
+                    config: safeCfg
+                };
+                list.unshift(snap);
+                const trimmed = list.slice(0, 10);
+                await env.KV.put('edgerelay_backups', JSON.stringify(trimmed));
+                const { config: _omit, ...snapMeta } = snap;
+                return new Response(JSON.stringify({ ok: true, snapshot: snapMeta }), { headers: { 'Content-Type': 'application/json' } });
+            } catch (e) {
+                return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+            }
+        }
+
+        if (request.method === 'DELETE') {
+            const id = url.searchParams.get('id');
+            const list = (await readBackups()).filter(b => b.id !== id);
+            await env.KV.put('edgerelay_backups', JSON.stringify(list));
+            return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/backups/download' && request.method === 'GET') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        const id = url.searchParams.get('id');
+        try {
+            const list = JSON.parse((await env.KV.get('edgerelay_backups')) || '[]');
+            const found = list.find(b => b.id === id);
+            if (!found) return new Response('Not found', { status: 404 });
+            return new Response(JSON.stringify({ app: 'EdgeRelay', version: found.version || APP_VERSION, exportedAt: found.createdAt, config: found.config }, null, 2), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) { return new Response(e.message, { status: 500 }); }
+    }
+
+    if (relativePath === '/backups/restore' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { id } = await request.json();
+            const list = JSON.parse((await env.KV.get('edgerelay_backups')) || '[]');
+            const found = list.find(b => b.id === id);
+            if (!found?.config) return new Response('Snapshot not found', { status: 404 });
+            const restored = migrateLegacyConfig({ ...DEFAULT_CONFIG, ...found.config, adminPassword: config.adminPassword }).config;
+            await env.KV.put('worker_config', Base64.encode(JSON.stringify(restored)));
+            cachedConfig = restored;
+            lastCacheFetch = Date.now();
+            const { adminPassword, ...safeConfig } = restored;
+            return new Response(JSON.stringify({ ok: true, config: safeConfig, adminPath: restored.adminPath }), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) { return new Response(e.message, { status: 500 }); }
+    }
+
+    if (relativePath === '/convert' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { rawInput, options, draftConfig } = await request.json();
+            const mergedConfig = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
+            const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
+
+            let text = String(rawInput || '').trim();
+            if (/^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{')) {
+                try {
+                    const decoded = Base64.decode(text);
+                    if (decoded.includes('://') || decoded.startsWith('{')) text = decoded;
+                } catch {}
+            }
+
+            const tunnelable = [];
+            let skippedCount = 0;
+            let isSingboxInput = false;
+
+            try {
+                if (text.startsWith('{')) {
+                    const json = JSON.parse(text);
+                    if (Array.isArray(json?.outbounds)) {
+                        isSingboxInput = true;
+                        for (const out of json.outbounds) {
+                            if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) continue;
+                            if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws') {
+                                const parsed = {
+                                    add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
+                                    path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
+                                    tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
+                                };
+                                if (out.type === 'vmess') parsed.ps = out.tag || '';
+                                else parsed.name = out.tag || '';
+                                tunnelable.push({ parsed: cleanParsedServer(parsed), type: out.type });
+                            } else skippedCount++;
+                        }
+                    }
+                }
+            } catch {}
+
+            if (!isSingboxInput) {
+                for (const line of text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
+                    try {
+                        let parsed, type;
+                        if (line.startsWith('vmess://')) {
+                            parsed = cleanParsedServer(JSON.parse(Base64.decode(line.replace('vmess://', ''))));
+                            type = 'vmess';
+                        } else if (line.startsWith('vless://') || line.startsWith('trojan://')) {
+                            parsed = decodeUriConfig(line);
+                            type = parsed.protocol;
+                        } else {
+                            if (/^[a-z0-9+.-]+:\/\//i.test(line)) skippedCount++;
+                            continue;
+                        }
+                        if ((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) {
+                            tunnelable.push({ parsed, type });
+                        } else skippedCount++;
+                    } catch { skippedCount++; }
+                }
+            }
+
+            const activeIpPool = optSub.ipPoolMode === 'custom' ? (optSub.customIpList || []) : (mergedConfig.ipList || []);
+            const ipv4List = activeIpPool.filter(isIpv4);
+            const ipv6List = activeIpPool.filter(isIpv6);
+            const domainList = activeIpPool.filter(item => !isIpv4(item) && !isIpv6(item));
+            const fnfCsValue = optSub.fragmentMode === 'fnf' && optSub.fnfCsId ? (mergedConfig.csPresets?.find(p => p.id === optSub.fnfCsId)?.value || '') : '';
+            const fnfFmValue = optSub.fragmentMode === 'fnf' && optSub.fnfFmId ? (mergedConfig.fmPresets?.find(p => p.id === optSub.fnfFmId)?.value || '') : '';
+
+            const allVariants = [];
+            let counter = 1;
+            for (const item of tunnelable) {
+                const { parsed, type } = item;
+                if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${parsed.ps}`;
+                else parsed.name = `⚡ [${counter}] ${parsed.name || parsed.password}`;
+                const variants = generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, mergedConfig, '', url.hostname, fnfCsValue, fnfFmValue);
+                if (variants.length) { allVariants.push(...variants); counter++; }
+            }
+
+            const isSingboxOut = optSub.coreType === 'singbox' && optSub.fragmentMode !== 'fnf';
+            let plainAll = '';
+            let hasDnsBlock = false;
+            if (isSingboxOut) {
+                const dnsBlock = buildSingboxDnsBlock(optSub.echDns, optSub.echSingboxMode);
+                hasDnsBlock = !!(dnsBlock && allVariants.some(v => v.tlsEnabled && (v.echDomain || v.echDns)));
+                const outbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
+                outbounds.push({ type: 'direct', tag: 'direct' });
+                plainAll = allVariants.length ? JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2) : '';
+            } else {
+                plainAll = allVariants.map(toStandardUri).join('\n');
+            }
+
+            const items = allVariants.map(v => {
+                const uri = toStandardUri(v);
+                const plain = isSingboxOut ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
+                return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri };
+            });
+
+            return new Response(JSON.stringify({
+                tunnelableCount: tunnelable.length,
+                skippedCount,
+                convertedCount: allVariants.length,
+                coreType: isSingboxOut ? 'singbox' : 'xray',
+                plainAll,
+                base64All: plainAll ? Base64.encode(plainAll) : '',
+                items
+            }), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
     return new Response(getAdminPanelHtml(adminPath), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
@@ -1330,7 +1532,9 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
         headers: {
             'Content-Type': contentType,
             'Profile-Title': 'base64:' + Base64.encode(profileName),
-            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`,
+            'Profile-Web-Page-Url': GITHUB_REPO_URL,
+            'Support-Url': GITHUB_REPO_URL
         }
     });
 }
@@ -1377,6 +1581,7 @@ function getAdminPanelHtml(adminPath) {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EdgeRelay ${APP_VERSION} — Cloudflare Proxy &amp; Subscription Panel</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='6' y1='6' x2='58' y2='58' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 32c0-8.84 7.16-16 16-16 4.4 0 8.38 1.78 11.27 4.65M48 32c0 8.84-7.16 16-16 16-4.4 0-8.38-1.78-11.27-4.65' stroke='%23fff' stroke-opacity='.45' stroke-width='3.5' stroke-linecap='round'/%3E%3Cpath d='M35 16L22 34h10l-3 14 13-18H32l3-14z' fill='%23fff'/%3E%3Ccircle cx='16' cy='32' r='3.5' fill='%23fff'/%3E%3Ccircle cx='48' cy='32' r='3.5' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root {
     --bg: #f3f5f9;
@@ -1653,6 +1858,41 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
 .mini-stat { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 9px; padding: 8px 11px; }
 .mini-stat-label { font-size: 11px; color: var(--text-muted); font-weight: 600; }
 .mini-stat-val { font-size: 13.5px; font-weight: 700; margin-top: 2px; }
+.qr-stage { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.qr-box {
+    background: #ffffff; padding: 14px; border-radius: 14px;
+    border: 1px solid var(--border); box-shadow: var(--shadow);
+    display: inline-flex; align-items: center; justify-content: center;
+    max-width: 100%;
+}
+.qr-box svg { display: block; width: 220px; height: 220px; max-width: 100%; }
+.qr-payload {
+    width: 100%; font-size: 11.5px; color: var(--text-muted);
+    background: var(--surface-alt); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; max-height: 76px;
+    overflow-y: auto; overflow-wrap: anywhere; word-break: break-all;
+}
+.backup-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.backup-name-input { width: 200px !important; height: 30px; padding: 4px 10px !important; font-size: 12px !important; }
+.backup-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+}
+.backup-info { min-width: 0; flex: 1; }
+.backup-title { font-size: 13.5px; font-weight: 700; overflow-wrap: anywhere; }
+.backup-meta { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+@media (max-width: 600px) { .backup-name-input { width: 100% !important; } }
+.qc-opts-box {
+    margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border);
+    border-radius: 11px; background: var(--surface-alt);
+}
+.qc-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+}
+.qc-item-info { min-width: 0; flex: 1; }
+.qc-item-tag { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; margin-bottom: 4px; }
+.qc-item-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 11.5px; color: var(--text-muted); }
 
 .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 13px; font-weight: 500; }
 .switch input {
@@ -1799,7 +2039,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 <div id="login-view" class="auth-wrap hidden">
     <div class="auth-card">
         <div class="auth-logo">
-            <svg width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            <svg width="30" height="30" fill="none" viewBox="0 0 64 64"><path d="M16 32c0-8.84 7.16-16 16-16 4.4 0 8.38 1.78 11.27 4.65M48 32c0 8.84-7.16 16-16 16-4.4 0-8.38-1.78-11.27-4.65" stroke="currentColor" stroke-opacity=".5" stroke-width="4" stroke-linecap="round"/><path d="M35 16L22 34h10l-3 14 13-18H32l3-14z" fill="currentColor"/><circle cx="16" cy="32" r="4" fill="currentColor"/><circle cx="48" cy="32" r="4" fill="currentColor"/></svg>
         </div>
         <h1>EdgeRelay <span class="version-pill mono">${APP_VERSION}</span></h1>
         <p>Cloudflare Edge Proxy &amp; Multi-Core Subscription Manager</p>
@@ -1817,7 +2057,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
         <div class="header-inner">
             <div class="brand">
                 <div class="brand-icon">
-                    <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+                    <svg width="24" height="24" fill="none" viewBox="0 0 64 64"><path d="M16 32c0-8.84 7.16-16 16-16 4.4 0 8.38 1.78 11.27 4.65M48 32c0 8.84-7.16 16-16 16-4.4 0-8.38-1.78-11.27-4.65" stroke="currentColor" stroke-opacity=".5" stroke-width="4" stroke-linecap="round"/><path d="M35 16L22 34h10l-3 14 13-18H32l3-14z" fill="currentColor"/><circle cx="16" cy="32" r="4" fill="currentColor"/><circle cx="48" cy="32" r="4" fill="currentColor"/></svg>
                 </div>
                 <div>
                     <div class="brand-title-row">
@@ -1844,6 +2084,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
         </div>
         <nav class="tabs-bar">
             <button class="tab-btn active" data-tab="subscriptions">Subscriptions <span id="cnt-subs" class="tab-count">0</span></button>
+            <button class="tab-btn" data-tab="convert">Quick Convert</button>
             <button class="tab-btn" data-tab="sources">Sources <span id="cnt-sources" class="tab-count">0</span></button>
             <button class="tab-btn" data-tab="network">Network &amp; Pools</button>
             <button class="tab-btn" data-tab="fnf">F&amp;F Presets <span id="cnt-fnf" class="tab-count">0</span></button>
@@ -1865,6 +2106,199 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 </div>
             </div>
             <div id="subs-grid" class="grid-2"></div>
+        </section>
+
+        <!-- Tab: Quick Convert -->
+        <section id="tab-convert" class="hidden">
+            <div class="section-head">
+                <div>
+                    <h2>Quick Server Converter</h2>
+                    <p class="section-desc">Paste single or multiple links to automatically filter tunnelable WebSocket servers and convert them using default or custom settings.</p>
+                </div>
+            </div>
+            <div class="card" style="margin-bottom: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Input Server(s)</h3>
+                        <div class="card-subtitle">Supports VLESS, VMess, Trojan URIs, Base64 subscriptions, or Sing-box JSON (non-WS configs are skipped)</div>
+                    </div>
+                    <div class="backup-tools">
+                        <select id="qc-preset-select" style="width: 210px; height: 30px; padding: 4px 10px; font-size: 12px;">
+                            <option value="">Default Settings</option>
+                        </select>
+                        <button class="btn btn-sm" type="button" onclick="clearQuickConvert()">Clear</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <textarea id="qc-input" class="mono" style="min-height: 130px;" placeholder="vless://...&#10;vmess://...&#10;trojan://..."></textarea>
+                </div>
+                <div class="divider-row">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <button id="qc-opts-btn" class="btn btn-sm" type="button" onclick="toggleQcOptions()">Settings &#9662;</button>
+                        <span id="qc-opts-summary" class="badge badge-neutral">Sing-box · IPv4 TLS · None</span>
+                    </div>
+                    <button id="qc-run-btn" class="btn btn-primary" type="button" onclick="runQuickConvert()">Filter &amp; Convert</button>
+                </div>
+
+                <div id="qc-opts-panel" class="qc-opts-box hidden">
+                    <div class="grid-2" style="gap: 10px 14px;">
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">Target Core</label>
+                            <select id="qc-coreType">
+                                <option value="singbox">Sing-box (JSON)</option>
+                                <option value="xray">Xray (URIs / PattNG / Throne)</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">Fragment / Method</label>
+                            <select id="qc-fragmentMode">
+                                <option value="none">None</option>
+                                <option value="tls_fragment">TLS Fragment</option>
+                                <option value="tls_record_fragment">TLS Record Fragment</option>
+                                <option value="fnf">F&amp;F (Patterniha)</option>
+                            </select>
+                        </div>
+                        <div id="qc-fnf-cs-wrap" class="field hidden" style="margin:0;">
+                            <label class="field-label">Cipher Suite (cs)</label>
+                            <select id="qc-fnfCsId"></select>
+                        </div>
+                        <div id="qc-fnf-fm-wrap" class="field hidden" style="margin:0;">
+                            <label class="field-label">Final Mask (fm)</label>
+                            <select id="qc-fnfFmId"></select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">TLS Fingerprint (fp)</label>
+                            <select id="qc-fpMode">
+                                <option value="random_list">Random from FP List</option>
+                                <option value="unsafe">unsafe (for F&amp;F)</option>
+                                <option value="none">none (fp=none)</option>
+                                <option value="omit">Omit fp</option>
+                                <option value="chrome">chrome</option>
+                                <option value="firefox">firefox</option>
+                                <option value="random">random</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">ALPN</label>
+                            <select id="qc-alpnMode">
+                                <option value="random_list">Random from ALPN List</option>
+                                <option value="h3">h3</option>
+                                <option value="h2">h2</option>
+                                <option value="http/1.1">http/1.1</option>
+                                <option value="none">Omit ALPN</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">ECH Domain (optional)</label>
+                            <input type="text" id="qc-echConfig" class="mono" placeholder="crypto.cloudflare.com">
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">ECH DNS (optional)</label>
+                            <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
+                        </div>
+                    </div>
+                    <div class="field" style="margin: 10px 0 8px;">
+                        <label class="field-label">Generation Modes</label>
+                        <div class="check-grid" id="qc-genModes">
+                            <label class="check-pill"><input type="checkbox" value="ip_tls" checked> IPv4 TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:16px; flex-wrap:wrap;">
+                        <label class="switch"><input type="checkbox" id="qc-allowInsecure" checked> <span>Allow Insecure</span></label>
+                        <label class="switch"><input type="checkbox" id="qc-randomizeSniPrefix" checked> <span>Random SNI</span></label>
+                        <label class="switch"><input type="checkbox" id="qc-randomizeHeaders" checked> <span>Random DPI Headers</span></label>
+                    </div>
+                    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="modal-section-title" style="margin-bottom: 8px;">Network &amp; Pools Override</div>
+                        <div class="grid-2" style="gap: 10px 14px;">
+                            <div class="field" style="margin:0;">
+                                <div class="divider-row" style="margin-bottom:4px;">
+                                    <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <button id="qc-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('qc-customIpList', this)">Expand</button>
+                                        <button id="qc-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip', 'qc')">Copy Global</button>
+                                    </div>
+                                </div>
+                                <select id="qc-ipPoolMode">
+                                    <option value="global">Use Global IP Pool (Random)</option>
+                                    <option value="custom">Custom List for Quick Convert</option>
+                                </select>
+                                <div id="qc-custom-ip-wrap" class="hidden" style="margin-top:6px;">
+                                    <textarea id="qc-customIpList" class="mono sub-pool-box" rows="3" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
+                                </div>
+                            </div>
+
+                            <div class="field" style="margin:0;">
+                                <div class="divider-row" style="margin-bottom:4px;">
+                                    <label class="field-label" style="margin:0;">Your Cloudflare Domains</label>
+                                    <button id="qc-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains', 'qc')">Copy Global</button>
+                                </div>
+                                <select id="qc-domainsMode">
+                                    <option value="global">Use Global CF Domains (Random)</option>
+                                    <option value="custom">Custom Domains for Quick Convert</option>
+                                </select>
+                                <div id="qc-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px; gap:8px;">
+                                    <div class="field" style="margin:0;">
+                                        <div class="divider-row" style="margin-bottom:4px;">
+                                            <label class="field-label" style="margin:0;">Worker Domains</label>
+                                            <button id="qc-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsWorker', this)">Expand</button>
+                                        </div>
+                                        <textarea id="qc-customDomainsWorker" class="mono sub-pool-box" rows="3" placeholder="my-worker.workers.dev"></textarea>
+                                    </div>
+                                    <div class="field" style="margin:0;">
+                                        <div class="divider-row" style="margin-bottom:4px;">
+                                            <label class="field-label" style="margin:0;">Pages Domains</label>
+                                            <button id="qc-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsPages', this)">Expand</button>
+                                        </div>
+                                        <textarea id="qc-customDomainsPages" class="mono sub-pool-box" rows="3" placeholder="my-pages.pages.dev"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="field" style="margin: 10px 0 0;">
+                            <label class="field-label">Ports</label>
+                            <select id="qc-portsMode">
+                                <option value="global">Use Global Ports (Random)</option>
+                                <option value="custom">Custom Ports for Quick Convert</option>
+                            </select>
+                            <div id="qc-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px; gap:10px 14px;">
+                                <div class="field" style="margin:0;">
+                                    <label class="field-label">TLS Ports (1 or multiple)</label>
+                                    <div id="qc-customPortsTLS" class="check-grid port-grid"></div>
+                                </div>
+                                <div class="field" style="margin:0;">
+                                    <label class="field-label">No-TLS Ports (1 or multiple)</label>
+                                    <div id="qc-customPortsNoTLS" class="check-grid port-grid"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="qc-results-card" class="card hidden">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Converted Output</h3>
+                        <div id="qc-stats" class="card-subtitle"></div>
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        <button class="btn btn-sm btn-soft" type="button" onclick="copyText(qcResult?.plainAll || '')">Copy All (Plain)</button>
+                        <button class="btn btn-sm btn-soft" type="button" onclick="copyText(qcResult?.base64All || '')">Copy All (Base64)</button>
+                        <button class="btn btn-sm" type="button" onclick="openQrModal('All Converted Servers', qcResult?.plainAll || '', 'All Converted Output')">QR (All)</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <textarea id="qc-all-output" class="mono" style="min-height: 115px;" readonly></textarea>
+                </div>
+                <div id="qc-items-list" class="list-stack"></div>
+            </div>
         </section>
 
         <!-- Tab 2: Sources -->
@@ -2092,6 +2526,22 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <button id="check-update-btn" class="btn" type="button" onclick="checkForUpdates(true)">Check for Updates</button>
                     </div>
                 </div>
+            </div>
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Backup &amp; Restore</h3>
+                        <div class="card-subtitle">Export/import JSON backups locally or manage up to 10 snapshots in Cloudflare KV (passwords are excluded for safety)</div>
+                    </div>
+                    <div class="backup-tools">
+                        <button class="btn btn-sm" type="button" onclick="exportBackupFile()">Export JSON</button>
+                        <button class="btn btn-sm" type="button" onclick="triggerImportBackup()">Import JSON</button>
+                        <input type="file" id="backup-file-input" class="hidden" accept=".json,application/json">
+                        <input type="text" id="backup-name-input" class="backup-name-input" placeholder="Snapshot name (optional)...">
+                        <button id="create-snapshot-btn" class="btn btn-primary btn-sm" type="button" onclick="createKvSnapshot()">+ Save Snapshot</button>
+                    </div>
+                </div>
+                <div id="kv-backups-list" class="list-stack"></div>
             </div>
         </section>
     </main>
@@ -2533,6 +2983,32 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </div>
 </div>
 
+<!-- QR Code Modal -->
+<div id="qr-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <div>
+                <h3 id="qr-title">QR Code</h3>
+                <div id="qr-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('qr-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="qr-stage">
+                <div id="qr-svg-wrap" class="qr-box"></div>
+                <div id="qr-error" class="badge badge-danger hidden"></div>
+                <div id="qr-payload" class="qr-payload mono"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="copyText(currentQrText)">Copy</button>
+            <button id="qr-dl-svg" class="btn" type="button" onclick="downloadQr('svg')">SVG</button>
+            <button id="qr-dl-png" class="btn btn-soft" type="button" onclick="downloadQr('png')">Download PNG</button>
+            <button class="btn btn-primary" type="button" onclick="closeModal('qr-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
 <!-- Confirm Delete Modal -->
 <div id="confirm-modal" class="modal-backdrop hidden">
     <div class="modal-dialog confirm-dialog">
@@ -2668,11 +3144,13 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
         document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         const target = btn.dataset.tab;
-        ['subscriptions', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
+        ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
             document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
         });
         if (target === 'network') {
             ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+        } else if (target === 'convert') {
+            populateQcSelects();
         }
     });
 });
@@ -2751,6 +3229,294 @@ document.addEventListener('keydown', (e) => {
         resolveConfirm(false);
     }
 });
+
+const QR_ECC_L = [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30];
+const QR_BLK_L = [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25];
+
+function qrRawModules(v) {
+    let r = (16 * v + 128) * v + 64;
+    if (v >= 2) {
+        const n = Math.floor(v / 7) + 2;
+        r -= (25 * n - 10) * n - 55;
+        if (v >= 7) r -= 36;
+    }
+    return r;
+}
+
+function qrRsMul(x, y) {
+    let z = 0;
+    for (let i = 7; i >= 0; i--) {
+        z = (z << 1) ^ ((z >>> 7) * 0x11D);
+        z ^= ((y >>> i) & 1) * x;
+    }
+    return z;
+}
+
+function qrRsDivisor(deg) {
+    const res = new Array(deg - 1).fill(0);
+    res.push(1);
+    let root = 1;
+    for (let i = 0; i < deg; i++) {
+        for (let j = 0; j < res.length; j++) {
+            res[j] = qrRsMul(res[j], root);
+            if (j + 1 < res.length) res[j] ^= res[j + 1];
+        }
+        root = qrRsMul(root, 0x02);
+    }
+    return res;
+}
+
+function qrRsRemainder(data, div) {
+    const res = new Array(div.length).fill(0);
+    for (let k = 0; k < data.length; k++) {
+        const factor = data[k] ^ res.shift();
+        res.push(0);
+        for (let i = 0; i < div.length; i++) res[i] ^= qrRsMul(div[i], factor);
+    }
+    return res;
+}
+
+function qrPenalty(m, sz) {
+    let score = 0;
+    const pat = (h) => {
+        const n = h[1];
+        const ok = n > 0 && h[2] === n && h[3] === n * 3 && h[4] === n && h[5] === n;
+        return ((ok && h[0] >= n * 4 && h[6] >= n) ? 1 : 0) + ((ok && h[6] >= n * 4 && h[0] >= n) ? 1 : 0);
+    };
+    for (let dir = 0; dir < 2; dir++) {
+        for (let a = 0; a < sz; a++) {
+            let runC = false, runL = 0, hist = [0, 0, 0, 0, 0, 0, 0];
+            for (let b = 0; b < sz; b++) {
+                const c = dir ? m[b][a] : m[a][b];
+                if (c === runC) {
+                    runL++;
+                    if (runL === 5) score += 3;
+                    else if (runL > 5) score++;
+                } else {
+                    if (hist[0] === 0) runL += sz;
+                    hist.pop(); hist.unshift(runL);
+                    if (!runC) score += pat(hist) * 40;
+                    runC = c; runL = 1;
+                }
+            }
+            if (runC) { if (hist[0] === 0) runL += sz; hist.pop(); hist.unshift(runL); runL = 0; }
+            runL += sz;
+            if (hist[0] === 0) runL += sz;
+            hist.pop(); hist.unshift(runL);
+            score += pat(hist) * 40;
+        }
+    }
+    let dark = 0;
+    for (let y = 0; y < sz; y++) {
+        for (let x = 0; x < sz; x++) {
+            if (m[y][x]) dark++;
+            if (x < sz - 1 && y < sz - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) score += 3;
+        }
+    }
+    score += (Math.ceil(Math.abs(dark * 20 - sz * sz * 10) / (sz * sz)) - 1) * 10;
+    return score;
+}
+
+function generateQrSvg(text) {
+    const bytes = Array.from(new TextEncoder().encode(String(text || '')));
+    let ver = 0, capBytes = 0;
+    for (let v = 1; v <= 40; v++) {
+        const dcw = Math.floor(qrRawModules(v) / 8) - QR_ECC_L[v] * QR_BLK_L[v];
+        const needed = 4 + (v < 10 ? 8 : 16) + bytes.length * 8;
+        if (needed <= dcw * 8) { ver = v; capBytes = dcw; break; }
+    }
+    if (!ver) throw new Error('Data too long for QR Code (max 2953 bytes)');
+
+    const bb = [];
+    const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bb.push((val >>> i) & 1); };
+    pushBits(4, 4);
+    pushBits(bytes.length, ver < 10 ? 8 : 16);
+    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    const capBits = capBytes * 8;
+    pushBits(0, Math.min(4, capBits - bb.length));
+    pushBits(0, (8 - (bb.length % 8)) % 8);
+    for (let pad = 0xEC; bb.length < capBits; pad ^= 0xFD) pushBits(pad, 8);
+
+    const dataCw = new Array(capBytes).fill(0);
+    for (let i = 0; i < bb.length; i++) dataCw[i >>> 3] |= bb[i] << (7 - (i & 7));
+
+    const numBlk = QR_BLK_L[ver], eccLen = QR_ECC_L[ver];
+    const rawCw = Math.floor(qrRawModules(ver) / 8);
+    const shortBlks = numBlk - (rawCw % numBlk), shortLen = Math.floor(rawCw / numBlk);
+    const rsDiv = qrRsDivisor(eccLen), blocks = [];
+    for (let i = 0, k = 0; i < numBlk; i++) {
+        const d = dataCw.slice(k, k + shortLen - eccLen + (i < shortBlks ? 0 : 1));
+        k += d.length;
+        const ecc = qrRsRemainder(d, rsDiv);
+        if (i < shortBlks) d.push(0);
+        blocks.push(d.concat(ecc));
+    }
+    const allCw = [];
+    for (let i = 0; i < blocks[0].length; i++) {
+        for (let j = 0; j < numBlk; j++) {
+            if (i !== shortLen - eccLen || j >= shortBlks) allCw.push(blocks[j][i]);
+        }
+    }
+
+    const sz = ver * 4 + 17;
+    const mod = Array.from({ length: sz }, () => new Array(sz).fill(false));
+    const fn = Array.from({ length: sz }, () => new Array(sz).fill(false));
+    const setFn = (x, y, dark) => { mod[y][x] = dark; fn[y][x] = true; };
+
+    for (let i = 0; i < sz; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
+    [[3, 3], [sz - 4, 3], [3, sz - 4]].forEach(([cx, cy]) => {
+        for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+            const x = cx + dx, y = cy + dy;
+            if (x >= 0 && x < sz && y >= 0 && y < sz) {
+                const dist = Math.max(Math.abs(dx), Math.abs(dy));
+                setFn(x, y, dist !== 2 && dist !== 4);
+            }
+        }
+    });
+    if (ver >= 2) {
+        const nAl = Math.floor(ver / 7) + 2;
+        const step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (nAl * 2 - 2)) * 2;
+        const pos = [6];
+        for (let p = sz - 7; pos.length < nAl; p -= step) pos.splice(1, 0, p);
+        for (let i = 0; i < nAl; i++) for (let j = 0; j < nAl; j++) {
+            if (!((i === 0 && j === 0) || (i === 0 && j === nAl - 1) || (i === nAl - 1 && j === 0))) {
+                for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+                    setFn(pos[i] + dx, pos[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+                }
+            }
+        }
+    }
+    if (ver >= 7) {
+        let rem = ver;
+        for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+        const vbits = (ver << 12) | rem;
+        for (let i = 0; i < 18; i++) {
+            const c = ((vbits >>> i) & 1) !== 0, a = sz - 11 + (i % 3), b = Math.floor(i / 3);
+            setFn(a, b, c); setFn(b, a, c);
+        }
+    }
+    const drawFmt = (msk) => {
+        const d = (1 << 3) | msk;
+        let rem = d;
+        for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+        const bits = ((d << 10) | rem) ^ 0x5412;
+        for (let i = 0; i <= 5; i++) setFn(8, i, ((bits >>> i) & 1) !== 0);
+        setFn(8, 7, ((bits >>> 6) & 1) !== 0);
+        setFn(8, 8, ((bits >>> 7) & 1) !== 0);
+        setFn(7, 8, ((bits >>> 8) & 1) !== 0);
+        for (let i = 9; i < 15; i++) setFn(14 - i, 8, ((bits >>> i) & 1) !== 0);
+        for (let i = 0; i < 8; i++) setFn(sz - 1 - i, 8, ((bits >>> i) & 1) !== 0);
+        for (let i = 8; i < 15; i++) setFn(8, sz - 15 + i, ((bits >>> i) & 1) !== 0);
+        setFn(8, sz - 8, true);
+    };
+    drawFmt(0);
+
+    let bitIdx = 0;
+    for (let right = sz - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (let vert = 0; vert < sz; vert++) {
+            for (let j = 0; j < 2; j++) {
+                const x = right - j, y = ((right + 1) & 2) === 0 ? sz - 1 - vert : vert;
+                if (!fn[y][x] && bitIdx < allCw.length * 8) {
+                    mod[y][x] = ((allCw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1) !== 0;
+                    bitIdx++;
+                }
+            }
+        }
+    }
+
+    const applyMask = (msk) => {
+        for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+            if (fn[y][x]) continue;
+            let inv = false;
+            if (msk === 0) inv = (x + y) % 2 === 0;
+            else if (msk === 1) inv = y % 2 === 0;
+            else if (msk === 2) inv = x % 3 === 0;
+            else if (msk === 3) inv = (x + y) % 3 === 0;
+            else if (msk === 4) inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+            else if (msk === 5) inv = (x * y) % 2 + (x * y) % 3 === 0;
+            else if (msk === 6) inv = ((x * y) % 2 + (x * y) % 3) % 2 === 0;
+            else inv = ((x + y) % 2 + (x * y) % 3) % 2 === 0;
+            if (inv) mod[y][x] = !mod[y][x];
+        }
+    };
+    let bestMask = 0, minPen = 1e9;
+    for (let m = 0; m < 8; m++) {
+        applyMask(m); drawFmt(m);
+        const p = qrPenalty(mod, sz);
+        if (p < minPen) { minPen = p; bestMask = m; }
+        applyMask(m);
+    }
+    applyMask(bestMask);
+    drawFmt(bestMask);
+
+    const b = 4, total = sz + b * 2;
+    let path = '';
+    for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+        if (mod[y][x]) path += 'M' + (x + b) + ',' + (y + b) + 'h1v1h-1z';
+    }
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + total + ' ' + total + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path d="' + path + '" fill="#0f172a"/></svg>';
+}
+
+let currentQrText = '', currentQrSvg = '', currentQrName = 'edgerelay-qr';
+
+window.openQrModal = (title, text, subtitle = '') => {
+    currentQrText = String(text || '');
+    currentQrName = (title || 'edgerelay-qr').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'edgerelay-qr';
+    document.getElementById('qr-title').textContent = title ? ('QR: ' + title) : 'QR Code';
+    document.getElementById('qr-subtitle').textContent = subtitle;
+    document.getElementById('qr-payload').textContent = currentQrText;
+    const wrap = document.getElementById('qr-svg-wrap');
+    const err = document.getElementById('qr-error');
+    const btnSvg = document.getElementById('qr-dl-svg');
+    const btnPng = document.getElementById('qr-dl-png');
+    try {
+        currentQrSvg = generateQrSvg(currentQrText);
+        wrap.innerHTML = currentQrSvg;
+        wrap.classList.remove('hidden');
+        err.classList.add('hidden');
+        btnSvg.disabled = false; btnPng.disabled = false;
+    } catch (e) {
+        currentQrSvg = '';
+        wrap.innerHTML = '';
+        wrap.classList.add('hidden');
+        err.textContent = e.message;
+        err.classList.remove('hidden');
+        btnSvg.disabled = true; btnPng.disabled = true;
+    }
+    openModal('qr-modal');
+};
+
+window.downloadQr = (fmt) => {
+    if (!currentQrSvg) return;
+    if (fmt === 'svg') {
+        const blob = new Blob([currentQrSvg], { type: 'image/svg+xml' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = currentQrName + '.svg';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        return;
+    }
+    const img = new Image();
+    const svgBlob = new Blob([currentQrSvg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = 640; c.height = 640;
+        const ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 640, 640);
+        ctx.drawImage(img, 0, 0, 640, 640);
+        URL.revokeObjectURL(url);
+        const a = document.createElement('a');
+        a.href = c.toDataURL('image/png');
+        a.download = currentQrName + '.png';
+        a.click();
+    };
+    img.src = url;
+};
 
 function refreshExpandedHeight(id) {
     const tx = document.getElementById(id);
@@ -3037,7 +3803,10 @@ function renderSubscriptions() {
             '</div>' +
             '<div class="sub-url-box">' +
                 '<span class="sub-url-text mono"></span>' +
-                '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
+                '<div style="display:flex; gap:5px; flex-shrink:0;">' +
+                    '<button class="btn btn-sm btn-icon sub-qr-btn" type="button" title="Show QR Code"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h3v3h-3v-3zm4 0h3v3h-3v-3zm-4 4h3v3h-3v-3zm4 0h3v3h-3v-3z"/></svg></button>' +
+                    '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
+                '</div>' +
             '</div>' +
             '<div class="sub-pills">' + coreBadge + fmtBadge + methodBadge + echBadge + netBadges + fpBadge + modePills + '</div>' +
             '<div class="sub-actions">' +
@@ -3053,6 +3822,7 @@ function renderSubscriptions() {
 
         card.querySelector('.sub-name').textContent = sub.name;
         card.querySelector('.sub-url-text').textContent = sub.path;
+        card.querySelector('.sub-qr-btn').onclick = () => openQrModal(sub.name, fullUrl, 'Subscription Endpoint');
         card.querySelector('.sub-copy-btn').onclick = () => copyText(fullUrl);
         grid.appendChild(card);
     });
@@ -3468,16 +4238,16 @@ window.toggleSubPoolExpand = (id, btn) => {
     resizeSubPoolBox(id);
 };
 
-window.copyGlobalPoolToSub = (kind) => {
+window.copyGlobalPoolToSub = (kind, prefix = 'sm') => {
     syncNetworkAndSettingsToState();
     if (kind === 'ip') {
-        document.getElementById('sm-customIpList').value = (state.ipList || []).join(', ');
-        resizeSubPoolBox('sm-customIpList');
+        document.getElementById(prefix + '-customIpList').value = (state.ipList || []).join(', ');
+        resizeSubPoolBox(prefix + '-customIpList');
     } else if (kind === 'domains') {
-        document.getElementById('sm-customDomainsWorker').value = (state.domainsWorker || []).join(', ');
-        document.getElementById('sm-customDomainsPages').value = (state.domainsPages || []).join(', ');
-        resizeSubPoolBox('sm-customDomainsWorker');
-        resizeSubPoolBox('sm-customDomainsPages');
+        document.getElementById(prefix + '-customDomainsWorker').value = (state.domainsWorker || []).join(', ');
+        document.getElementById(prefix + '-customDomainsPages').value = (state.domainsPages || []).join(', ');
+        resizeSubPoolBox(prefix + '-customDomainsWorker');
+        resizeSubPoolBox(prefix + '-customDomainsPages');
     }
     toast('Copied global pool values');
 };
@@ -3763,6 +4533,7 @@ async function loadConfig() {
     savedSnapshot = JSON.stringify(state);
     applyStateToUi();
     checkForUpdates(false);
+    loadBackups();
 }
 
 function applyStateToUi() {
@@ -3773,6 +4544,263 @@ function applyStateToUi() {
     renderNetworkAndSettings();
     renderPresets();
     markDirty(false);
+    populateQcSelects();
+}
+
+let qcResult = null;
+let qcActivePresetSub = null;
+
+function populateQcSelects() {
+    if (!state) return;
+    const pSel = document.getElementById('qc-preset-select');
+    const prevP = pSel.value;
+    pSel.innerHTML = '<option value="">Default Settings</option>';
+    (state.subscriptions || []).forEach((s, i) => {
+        const o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = 'From Sub: ' + s.name + ' (' + s.path + ')';
+        pSel.appendChild(o);
+    });
+    if (prevP && pSel.querySelector('option[value="' + prevP + '"]')) pSel.value = prevP;
+
+    const csSel = document.getElementById('qc-fnfCsId');
+    const fmSel = document.getElementById('qc-fnfFmId');
+    const prevCs = csSel.value || (state.csPresets?.[0]?.id || '');
+    const prevFm = fmSel.value || (state.fmPresets?.[0]?.id || '');
+    csSel.innerHTML = '<option value="">-- None --</option>';
+    (state.csPresets || []).forEach(p => {
+        const o = document.createElement('option');
+        o.value = p.id; o.textContent = p.name; csSel.appendChild(o);
+    });
+    fmSel.innerHTML = '<option value="">-- None --</option>';
+    (state.fmPresets || []).forEach(p => {
+        const o = document.createElement('option');
+        o.value = p.id; o.textContent = p.name; fmSel.appendChild(o);
+    });
+    csSel.value = prevCs;
+    fmSel.value = prevFm;
+    if (!document.getElementById('qc-customPortsTLS').children.length) {
+        renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, []);
+        renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, []);
+    }
+    syncQcOptionsVisibility();
+}
+
+function syncQcOptionsVisibility() {
+    const frag = document.getElementById('qc-fragmentMode').value;
+    const coreSel = document.getElementById('qc-coreType');
+    const isFnf = frag === 'fnf';
+    if (isFnf) coreSel.value = 'xray';
+    coreSel.disabled = isFnf;
+    document.getElementById('qc-fnf-cs-wrap').classList.toggle('hidden', !isFnf);
+    document.getElementById('qc-fnf-fm-wrap').classList.toggle('hidden', !isFnf);
+
+    const customIp = document.getElementById('qc-ipPoolMode').value === 'custom';
+    document.getElementById('qc-custom-ip-wrap').classList.toggle('hidden', !customIp);
+    document.getElementById('qc-copy-global-ip').classList.toggle('hidden', !customIp);
+    document.getElementById('qc-expand-ip').classList.toggle('hidden', !customIp);
+
+    const customDom = document.getElementById('qc-domainsMode').value === 'custom';
+    document.getElementById('qc-custom-domains-wrap').classList.toggle('hidden', !customDom);
+    document.getElementById('qc-copy-global-domains').classList.toggle('hidden', !customDom);
+
+    const customPorts = document.getElementById('qc-portsMode').value === 'custom';
+    document.getElementById('qc-custom-ports-wrap').classList.toggle('hidden', !customPorts);
+    ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(resizeSubPoolBox);
+
+    const modes = document.querySelectorAll('#qc-genModes input:checked').length;
+    const fragMap = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Record Frag', fnf: 'F&F' };
+    const ov = [customIp ? 'Custom IPs' : '', customDom ? 'Custom Domains' : '', customPorts ? 'Custom Ports' : ''].filter(Boolean);
+    document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + modes + ' mode(s) · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
+}
+
+window.toggleQcOptions = () => {
+    const panel = document.getElementById('qc-opts-panel');
+    const hidden = panel.classList.toggle('hidden');
+    document.getElementById('qc-opts-btn').innerHTML = hidden ? 'Settings &#9662;' : 'Settings &#9652;';
+    if (!hidden) ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(resizeSubPoolBox);
+};
+
+document.getElementById('qc-fragmentMode').addEventListener('change', () => {
+    if (document.getElementById('qc-fragmentMode').value === 'fnf' && document.getElementById('qc-fpMode').value === 'random_list') {
+        document.getElementById('qc-fpMode').value = 'unsafe';
+    }
+    syncQcOptionsVisibility();
+});
+['qc-coreType', 'qc-fpMode', 'qc-alpnMode'].forEach(id => {
+    document.getElementById(id).addEventListener('change', syncQcOptionsVisibility);
+});
+['qc-ipPoolMode', 'qc-domainsMode'].forEach(id => {
+    document.getElementById(id).addEventListener('change', syncQcOptionsVisibility);
+});
+document.getElementById('qc-portsMode').addEventListener('change', () => {
+    if (document.getElementById('qc-portsMode').value === 'custom') {
+        const hasTls = document.querySelectorAll('#qc-customPortsTLS input:checked').length > 0;
+        const hasNoTls = document.querySelectorAll('#qc-customPortsNoTLS input:checked').length > 0;
+        if (!hasTls && !hasNoTls) {
+            syncNetworkAndSettingsToState();
+            renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, state.portListTLS || []);
+            renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, state.portListNoTLS || []);
+        }
+    }
+    syncQcOptionsVisibility();
+});
+['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(id => {
+    document.getElementById(id).addEventListener('input', () => resizeSubPoolBox(id));
+});
+document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
+
+document.getElementById('qc-preset-select').addEventListener('change', (e) => {
+    const v = e.target.value;
+    if (v === '') {
+        qcActivePresetSub = null;
+        document.getElementById('qc-coreType').value = 'singbox';
+        document.getElementById('qc-fragmentMode').value = 'none';
+        document.getElementById('qc-fpMode').value = 'random_list';
+        document.getElementById('qc-alpnMode').value = 'random_list';
+        document.getElementById('qc-echConfig').value = '';
+        document.getElementById('qc-echDns').value = '';
+        document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
+        document.getElementById('qc-allowInsecure').checked = true;
+        document.getElementById('qc-randomizeSniPrefix').checked = true;
+        document.getElementById('qc-randomizeHeaders').checked = true;
+        document.getElementById('qc-ipPoolMode').value = 'global';
+        document.getElementById('qc-customIpList').value = '';
+        document.getElementById('qc-domainsMode').value = 'global';
+        document.getElementById('qc-customDomainsWorker').value = '';
+        document.getElementById('qc-customDomainsPages').value = '';
+        document.getElementById('qc-portsMode').value = 'global';
+        renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, []);
+        renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, []);
+    } else {
+        const sub = state.subscriptions[parseInt(v, 10)];
+        if (!sub) return;
+        qcActivePresetSub = sub;
+        document.getElementById('qc-coreType').value = sub.coreType || 'singbox';
+        document.getElementById('qc-fragmentMode').value = sub.fragmentMode || 'none';
+        document.getElementById('qc-fnfCsId').value = sub.fnfCsId || '';
+        document.getElementById('qc-fnfFmId').value = sub.fnfFmId || '';
+        document.getElementById('qc-fpMode').value = ['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'random'].includes(sub.fpMode) ? sub.fpMode : 'random_list';
+        document.getElementById('qc-alpnMode').value = ['random_list', 'h3', 'h2', 'http/1.1', 'none'].includes(sub.alpnMode) ? sub.alpnMode : 'random_list';
+        document.getElementById('qc-echConfig').value = sub.echConfig || '';
+        document.getElementById('qc-echDns').value = sub.echDns || '';
+        document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
+        document.getElementById('qc-allowInsecure').checked = sub.allowInsecure !== false;
+        document.getElementById('qc-randomizeSniPrefix').checked = sub.randomizeSniPrefix !== false;
+        document.getElementById('qc-randomizeHeaders').checked = sub.randomizeHeaders !== false;
+        document.getElementById('qc-ipPoolMode').value = sub.ipPoolMode || 'global';
+        document.getElementById('qc-customIpList').value = (sub.customIpList || []).join(', ');
+        document.getElementById('qc-domainsMode').value = sub.domainsMode || 'global';
+        document.getElementById('qc-customDomainsWorker').value = (sub.customDomainsWorker || []).join(', ');
+        document.getElementById('qc-customDomainsPages').value = (sub.customDomainsPages || []).join(', ');
+        document.getElementById('qc-portsMode').value = sub.portsMode || 'global';
+        renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, sub.customPortsTLS || []);
+        renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, sub.customPortsNoTLS || []);
+    }
+    ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(id => document.getElementById(id).classList.remove('expanded'));
+    ['qc-expand-ip', 'qc-expand-worker', 'qc-expand-pages'].forEach(id => { document.getElementById(id).textContent = 'Expand'; });
+    syncQcOptionsVisibility();
+});
+
+window.clearQuickConvert = () => {
+    document.getElementById('qc-input').value = '';
+    document.getElementById('qc-results-card').classList.add('hidden');
+    qcResult = null;
+};
+
+window.runQuickConvert = async () => {
+    const rawInput = document.getElementById('qc-input').value.trim();
+    if (!rawInput) return toast('Paste at least one server link first', 'error');
+    const genModes = Array.from(document.querySelectorAll('#qc-genModes input:checked')).map(c => c.value);
+    if (!genModes.length) return toast('Select at least one generation mode in Settings', 'error');
+
+    syncNetworkAndSettingsToState();
+    const frag = document.getElementById('qc-fragmentMode').value;
+    const options = {
+        ...(qcActivePresetSub || {}),
+        coreType: frag === 'fnf' ? 'xray' : document.getElementById('qc-coreType').value,
+        fragmentMode: frag,
+        fnfCsId: document.getElementById('qc-fnfCsId').value,
+        fnfFmId: document.getElementById('qc-fnfFmId').value,
+        fpMode: document.getElementById('qc-fpMode').value,
+        alpnMode: document.getElementById('qc-alpnMode').value,
+        echConfig: document.getElementById('qc-echConfig').value.trim(),
+        echDns: document.getElementById('qc-echDns').value.trim(),
+        genModes,
+        allowInsecure: document.getElementById('qc-allowInsecure').checked,
+        randomizeSniPrefix: document.getElementById('qc-randomizeSniPrefix').checked,
+        randomizeHeaders: document.getElementById('qc-randomizeHeaders').checked,
+        ipPoolMode: document.getElementById('qc-ipPoolMode').value,
+        customIpList: splitPoolEntries(document.getElementById('qc-customIpList').value),
+        domainsMode: document.getElementById('qc-domainsMode').value,
+        customDomainsWorker: splitPoolEntries(document.getElementById('qc-customDomainsWorker').value),
+        customDomainsPages: splitPoolEntries(document.getElementById('qc-customDomainsPages').value),
+        portsMode: document.getElementById('qc-portsMode').value,
+        customPortsTLS: Array.from(document.querySelectorAll('#qc-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
+        customPortsNoTLS: Array.from(document.querySelectorAll('#qc-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
+    };
+    if (options.portsMode === 'custom' && !options.customPortsTLS.length && !options.customPortsNoTLS.length) {
+        return toast('Select at least one TLS or No-TLS port in Custom Ports', 'error');
+    }
+
+    const btn = document.getElementById('qc-run-btn');
+    btn.disabled = true; btn.textContent = 'Converting...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/convert', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rawInput, options, draftConfig: state })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        qcResult = data;
+        renderQcResults(data);
+        if (!data.tunnelableCount) toast('No tunnelable WebSocket servers found in input', 'info');
+    } catch (e) {
+        toast('Convert error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = 'Filter & Convert';
+    }
+};
+
+function renderQcResults(data) {
+    const card = document.getElementById('qc-results-card');
+    card.classList.remove('hidden');
+    document.getElementById('qc-stats').textContent =
+        data.convertedCount + ' converted from ' + data.tunnelableCount + ' tunnelable WS server(s)' +
+        (data.skippedCount ? ' · ' + data.skippedCount + ' non-WS/unsupported skipped' : '');
+    document.getElementById('qc-all-output').value = data.plainAll || '';
+
+    const list = document.getElementById('qc-items-list');
+    if (!data.items || !data.items.length) {
+        list.innerHTML = '<div class="empty-state">No tunnelable WebSocket servers could be converted. Only VMess, VLESS, and Trojan over WS can be relayed via Cloudflare.</div>';
+        return;
+    }
+    list.innerHTML = '';
+    data.items.forEach((item, idx) => {
+        const row = document.createElement('div');
+        row.className = 'qc-item';
+        row.innerHTML =
+            '<div class="qc-item-info">' +
+                '<div class="qc-item-tag"></div>' +
+                '<div class="qc-item-meta">' +
+                    '<span class="badge badge-neutral">#' + (idx + 1) + '</span>' +
+                    '<span class="badge badge-primary">' + item.protocol.toUpperCase() + '</span>' +
+                    '<span class="badge ' + (item.tls ? 'badge-success' : 'badge-warning') + '">' + (item.tls ? 'TLS' : 'No-TLS') + '</span>' +
+                    '<span class="mono">' + escapeHtml(item.server + ':' + item.port) + '</span>' +
+                '</div>' +
+            '</div>' +
+            '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
+                '<button class="btn btn-sm btn-soft qc-copy-btn" type="button">Copy</button>' +
+                '<button class="btn btn-sm qc-b64-btn" type="button">Base64</button>' +
+                '<button class="btn btn-sm btn-icon qc-qr-btn" type="button" title="QR Code"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h3v3h-3v-3zm4 0h3v3h-3v-3zm-4 4h3v3h-3v-3zm4 0h3v3h-3v-3z"/></svg></button>' +
+            '</div>';
+        row.querySelector('.qc-item-tag').textContent = item.tag;
+        row.querySelector('.qc-copy-btn').onclick = () => copyText(item.plain);
+        row.querySelector('.qc-b64-btn').onclick = () => copyText(item.base64);
+        row.querySelector('.qc-qr-btn').onclick = () => openQrModal(item.tag, item.uri, item.protocol.toUpperCase() + ' · ' + item.server + ':' + item.port);
+        list.appendChild(row);
+    });
 }
 
 window.discardChanges = async () => {
@@ -3918,6 +4946,174 @@ async function saveAll() {
     }
 }
 document.getElementById('save-all-btn').onclick = saveAll;
+
+async function loadBackups() {
+    const el = document.getElementById('kv-backups-list');
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const list = await res.json();
+        renderBackups(list);
+    } catch {
+        el.innerHTML = '<div class="empty-state">Could not load KV snapshots.</div>';
+    }
+}
+
+function renderBackups(list) {
+    const el = document.getElementById('kv-backups-list');
+    if (!list || !list.length) {
+        el.innerHTML = '<div class="empty-state">No KV snapshots saved yet. Click <strong>+ Save Snapshot</strong> or use <strong>Export JSON</strong>.</div>';
+        return;
+    }
+    el.innerHTML = '';
+    list.forEach(bk => {
+        const row = document.createElement('div');
+        row.className = 'backup-row';
+        const dt = bk.createdAt ? bk.createdAt.slice(0, 16).replace('T', ' ') + ' UTC' : '';
+        const sm = bk.summary || {};
+        row.innerHTML =
+            '<div class="backup-info">' +
+                '<div class="backup-title"></div>' +
+                '<div class="backup-meta">' +
+                    '<span class="mono">' + dt + '</span>' +
+                    '<span class="badge badge-neutral">' + (sm.subs || 0) + ' Subs</span>' +
+                    '<span class="badge badge-neutral">' + (sm.sources || 0) + ' Sources</span>' +
+                    '<span class="badge badge-neutral">' + (sm.ips || 0) + ' IPs</span>' +
+                '</div>' +
+            '</div>' +
+            '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
+                '<button class="btn btn-sm btn-soft" type="button" onclick="restoreKvSnapshot(\\'' + bk.id + '\\', \\'' + (bk.name || '').replace(/'/g, "\\\\'") + '\\')">Restore</button>' +
+                '<button class="btn btn-sm" type="button" onclick="downloadKvSnapshot(\\'' + bk.id + '\\', \\'' + (bk.name || 'backup').replace(/'/g, "\\\\'") + '\\')">Download</button>' +
+                '<button class="btn btn-sm btn-danger" type="button" onclick="deleteKvSnapshot(\\'' + bk.id + '\\', \\'' + (bk.name || '').replace(/'/g, "\\\\'") + '\\')">&#10005;</button>' +
+            '</div>';
+        row.querySelector('.backup-title').textContent = bk.name || 'Snapshot';
+        el.appendChild(row);
+    });
+}
+
+window.createKvSnapshot = async () => {
+    syncNetworkAndSettingsToState();
+    const nameInp = document.getElementById('backup-name-input');
+    const btn = document.getElementById('create-snapshot-btn');
+    btn.disabled = true; btn.textContent = 'Saving...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: nameInp.value.trim(), draftConfig: state })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        nameInp.value = '';
+        toast('Snapshot saved to Cloudflare KV');
+        await loadBackups();
+    } catch (e) {
+        toast('Snapshot failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = '+ Save Snapshot';
+    }
+};
+
+window.restoreKvSnapshot = async (id, name) => {
+    const ok = await confirmDelete('Restore Snapshot', 'This will overwrite your current configuration and save immediately.', name || id, 'Restore', 'primary');
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups/restore', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        state = data.config;
+        savedSnapshot = JSON.stringify(state);
+        applyStateToUi();
+        toast('Configuration restored from snapshot!');
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
+            setTimeout(() => { location.pathname = data.adminPath; }, 900);
+        }
+    } catch (e) {
+        toast('Restore failed: ' + e.message, 'error');
+    }
+};
+
+window.downloadKvSnapshot = async (id, name) => {
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups/download?id=' + encodeURIComponent(id));
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const text = await res.text();
+        const blob = new Blob([text], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = (name || 'edgerelay-snapshot').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() + '.json';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (e) {
+        toast('Download failed: ' + e.message, 'error');
+    }
+};
+
+window.deleteKvSnapshot = async (id, name) => {
+    const ok = await confirmDelete('Delete KV Snapshot', 'Permanently delete this stored snapshot?', name || id);
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups?id=' + encodeURIComponent(id), { method: 'DELETE' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        toast('Snapshot deleted');
+        await loadBackups();
+    } catch (e) {
+        toast('Delete failed: ' + e.message, 'error');
+    }
+};
+
+window.exportBackupFile = () => {
+    syncNetworkAndSettingsToState();
+    const { adminPassword, ...safeCfg } = state;
+    const bundle = { app: 'EdgeRelay', version: APP_VERSION, exportedAt: new Date().toISOString(), config: safeCfg };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'edgerelay-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('Backup JSON exported');
+};
+
+window.triggerImportBackup = () => {
+    const inp = document.getElementById('backup-file-input');
+    inp.value = '';
+    inp.click();
+};
+
+document.getElementById('backup-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+        const parsed = JSON.parse(await file.text());
+        const cfg = parsed?.config && typeof parsed.config === 'object' ? parsed.config : parsed;
+        if (!cfg || typeof cfg !== 'object' || (!Array.isArray(cfg.subscriptions) && !Array.isArray(cfg.ipList) && !Array.isArray(cfg.customServers))) {
+            throw new Error('Invalid EdgeRelay backup JSON file');
+        }
+        const summary = (cfg.subscriptions || []).length + ' Subs · ' + ((cfg.customServers || []).length + (cfg.defaultSublink || []).length) + ' Sources · ' + (cfg.ipList || []).length + ' IPs';
+        const ok = await confirmDelete('Import Backup File', 'Restore configuration from "' + file.name + '" and save to Cloudflare KV?', summary, 'Import & Save', 'primary');
+        if (!ok) return;
+
+        const { adminPassword, newAdminPassword, ...safeImport } = cfg;
+        const res = await fetch(ADMIN_PATH + '/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(safeImport)
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        await loadConfig();
+        toast('Backup imported and saved!');
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
+            setTimeout(() => { location.pathname = data.adminPath; }, 900);
+        }
+    } catch (err) {
+        toast('Import error: ' + err.message, 'error');
+    }
+});
 
 document.getElementById('clear-cache-btn').onclick = async () => {
     const ok = await confirmDelete(

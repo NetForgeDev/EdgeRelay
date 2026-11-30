@@ -1,5 +1,9 @@
 **English** | [فارسی](README.fa.md)
 
+<p align="center">
+  <img src="./assets/logo.svg" alt="EdgeRelay Logo" width="84" height="84">
+</p>
+
 # EdgeRelay
 
 **EdgeRelay** is a single-file **Cloudflare Workers & Pages** reverse proxy and subscription manager for **VLESS**, **VMess**, and **Trojan** WebSocket (`ws`) servers.
@@ -37,6 +41,7 @@ Create as many independent subscription endpoints as needed, each with its own U
 - **ECH & Custom DNS:** Supports `domain+dns`, `dns`-only, `domain`-only, and static Base64/PEM ECHConfigList across `udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, and `local` — compatible with **Xray** (`ech=`) and **Sing-box** (`1.12–1.14+` typed DNS + `domain_resolver`, `1.10–1.11` legacy, or `Outbound Only`).
 - **TLS & Transport Controls:** Per-profile `Fingerprint` (`random`, browser list, `unsafe`, `none`, omit, or custom), `ALPN`, `Allow Insecure`, `Randomize SNI Subdomain`, `Randomize DPI Headers` (or custom header key/value), `Packet Encoding`, and `Early Data`.
 - **Live Preview & Duplicate:** Preview generated output before saving and clone existing profiles in one click.
+- **Built-in QR Code Generator:** Generate and download (PNG/SVG) offline QR codes for any subscription URL without external services.
 
 ### 3. Sources (Server & Subscription Inputs)
 - **Custom Servers:** Add WebSocket `VMess`, `VLESS`, or `Trojan` links individually, edit fields through a visual modal editor, or import in bulk (non-WS configs are automatically filtered).
@@ -53,6 +58,11 @@ Create as many independent subscription endpoints as needed, each with its own U
 ### 6. General & Security
 - **Zero-CDN Admin Panel:** Completely self-contained responsive web UI (mobile & desktop) with Dark/Light themes and no external CSS, JS, or font dependencies.
 - **Security & Maintenance:** HMAC-SHA256 signed `HttpOnly` session cookies, customizable admin panel path, password update support, and one-click upstream subscription cache clearing.
+- **Backup & Restore:** Export/import JSON configuration files locally and manage up to 10 snapshots in Cloudflare KV (passwords excluded).
+
+### 7. Quick Convert (Instant Server Converter)
+- Paste single or multiple links (`VMess`, `VLESS`, `Trojan`, Base64, or Sing-box JSON) to automatically isolate tunnelable WebSocket servers from non-WS configs.
+- Convert instantly using default settings, any existing subscription preset, or per-conversion **Network & Pools** overrides, with Plain, Base64, and QR outputs both in bulk and per server.
 
 ---
 
@@ -130,7 +140,7 @@ This project is intended for educational, research, and personal privacy/network
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+Released under the [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE).
 
 ---
 
