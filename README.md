@@ -1,7 +1,7 @@
 **English** | [فارسی](README.fa.md)
 
 <p align="center">
-  <img src="./assets/logo.svg" alt="EdgeRelay Logo" width="84" height="84">
+  <img src="./assets/logo.svg" alt="EdgeRelay Logo" width="116" height="116">
 </p>
 
 # EdgeRelay

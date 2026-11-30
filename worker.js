@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.3.0';
+const APP_VERSION = 'v1.3.1';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -1581,7 +1581,7 @@ function getAdminPanelHtml(adminPath) {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EdgeRelay ${APP_VERSION} — Cloudflare Proxy &amp; Subscription Panel</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='6' y1='6' x2='58' y2='58' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 32c0-8.84 7.16-16 16-16 4.4 0 8.38 1.78 11.27 4.65M48 32c0 8.84-7.16 16-16 16-4.4 0-8.38-1.78-11.27-4.65' stroke='%23fff' stroke-opacity='.45' stroke-width='3.5' stroke-linecap='round'/%3E%3Cpath d='M35 16L22 34h10l-3 14 13-18H32l3-14z' fill='%23fff'/%3E%3Ccircle cx='16' cy='32' r='3.5' fill='%23fff'/%3E%3Ccircle cx='48' cy='32' r='3.5' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='bg' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%230f172a'/%3E%3Cstop offset='52%25' stop-color='%231e1b4b'/%3E%3Cstop offset='100%25' stop-color='%230a2538'/%3E%3C/linearGradient%3E%3ClinearGradient id='bd' x1='2' y1='2' x2='62' y2='62' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23818cf8'/%3E%3Cstop offset='50%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3ClinearGradient id='bl' x1='32' y1='13' x2='40' y2='51' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23e0f2fe'/%3E%3Cstop offset='100%25' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23bg)'/%3E%3Crect x='2.75' y='2.75' width='58.5' height='58.5' rx='15.25' stroke='url(%23bd)' stroke-width='2'/%3E%3Cpolygon points='32,10 51,21 51,43 32,54 13,43 13,21' fill='none' stroke='url(%23bd)' stroke-opacity='.55' stroke-width='1.8' stroke-linejoin='round'/%3E%3Ccircle cx='13' cy='32' r='4' fill='%230b1120' stroke='%23818cf8' stroke-width='2'/%3E%3Ccircle cx='51' cy='32' r='4' fill='%230b1120' stroke='%2322d3ee' stroke-width='2'/%3E%3Cpath d='M35 13L21 34h10l-2 17z' fill='%23fff'/%3E%3Cpath d='M35 13l-2 17h10L29 51z' fill='url(%23bl)'/%3E%3C/svg%3E">
 <style>
 :root {
     --bg: #f3f5f9;
@@ -1655,9 +1655,8 @@ body {
     border-radius: 20px; padding: 34px 28px; box-shadow: var(--shadow-lg);
 }
 .auth-logo {
-    width: 50px; height: 50px; border-radius: 14px;
-    background: linear-gradient(135deg, #4f46e5, #06b6d4);
-    display: flex; align-items: center; justify-content: center; color: #fff; margin: 0 auto 16px;
+    width: 64px; height: 64px;
+    display: flex; align-items: center; justify-content: center; margin: 0 auto 14px;
 }
 .auth-card h1 { margin: 0 0 6px; font-size: 22px; text-align: center; }
 .auth-card p { margin: 0 0 24px; font-size: 13px; color: var(--text-muted); text-align: center; }
@@ -1669,9 +1668,8 @@ body {
 }
 .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .brand-icon {
-    width: 36px; height: 36px; border-radius: 10px;
-    background: linear-gradient(135deg, #4f46e5, #06b6d4);
-    color: #fff; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+    width: 38px; height: 38px;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .brand-title-row { display: flex; align-items: center; gap: 7px; }
 .brand-title { font-weight: 700; font-size: 16px; line-height: 1.2; }
@@ -2039,7 +2037,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 <div id="login-view" class="auth-wrap hidden">
     <div class="auth-card">
         <div class="auth-logo">
-            <svg width="30" height="30" fill="none" viewBox="0 0 64 64"><path d="M16 32c0-8.84 7.16-16 16-16 4.4 0 8.38 1.78 11.27 4.65M48 32c0 8.84-7.16 16-16 16-4.4 0-8.38-1.78-11.27-4.65" stroke="currentColor" stroke-opacity=".5" stroke-width="4" stroke-linecap="round"/><path d="M35 16L22 34h10l-3 14 13-18H32l3-14z" fill="currentColor"/><circle cx="16" cy="32" r="4" fill="currentColor"/><circle cx="48" cy="32" r="4" fill="currentColor"/></svg>
+            <svg width="64" height="64" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="aBg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0f172a"/><stop offset="52%" stop-color="#1e1b4b"/><stop offset="100%" stop-color="#0a2538"/></linearGradient><linearGradient id="aBrd" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#818cf8"/><stop offset="50%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient><linearGradient id="aBolt" x1="32" y1="13" x2="40" y2="51" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#e0f2fe"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="16" fill="url(#aBg)"/><rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="url(#aBrd)" stroke-width="1.6"/><polygon points="32,10 51,21 51,43 32,54 13,43 13,21" fill="#0b1120" fill-opacity="0.45" stroke="url(#aBrd)" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/><path d="M14 26 C18 15, 31 11, 43 16" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="2" stroke-linecap="round"/><path d="M50 38 C46 49, 33 53, 21 48" stroke="#818cf8" stroke-opacity="0.75" stroke-width="2" stroke-linecap="round"/><circle cx="13" cy="32" r="4" fill="#0b1120" stroke="#818cf8" stroke-width="1.8"/><circle cx="13" cy="32" r="1.6" fill="#fff"/><circle cx="51" cy="32" r="4" fill="#0b1120" stroke="#22d3ee" stroke-width="1.8"/><circle cx="51" cy="32" r="1.6" fill="#fff"/><path d="M35 13 L21 34 L31 34 L29 51 Z" fill="#fff"/><path d="M35 13 L33 30 L43 30 L29 51 Z" fill="url(#aBolt)"/></svg>
         </div>
         <h1>EdgeRelay <span class="version-pill mono">${APP_VERSION}</span></h1>
         <p>Cloudflare Edge Proxy &amp; Multi-Core Subscription Manager</p>
@@ -2057,7 +2055,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
         <div class="header-inner">
             <div class="brand">
                 <div class="brand-icon">
-                    <svg width="24" height="24" fill="none" viewBox="0 0 64 64"><path d="M16 32c0-8.84 7.16-16 16-16 4.4 0 8.38 1.78 11.27 4.65M48 32c0 8.84-7.16 16-16 16-4.4 0-8.38-1.78-11.27-4.65" stroke="currentColor" stroke-opacity=".5" stroke-width="4" stroke-linecap="round"/><path d="M35 16L22 34h10l-3 14 13-18H32l3-14z" fill="currentColor"/><circle cx="16" cy="32" r="4" fill="currentColor"/><circle cx="48" cy="32" r="4" fill="currentColor"/></svg>
+                    <svg width="38" height="38" viewBox="0 0 64 64" fill="none"><defs><linearGradient id="bBg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0f172a"/><stop offset="52%" stop-color="#1e1b4b"/><stop offset="100%" stop-color="#0a2538"/></linearGradient><linearGradient id="bBrd" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#818cf8"/><stop offset="50%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient><linearGradient id="bBolt" x1="32" y1="13" x2="40" y2="51" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#e0f2fe"/><stop offset="100%" stop-color="#22d3ee"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bBg)"/><rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="url(#bBrd)" stroke-width="1.6"/><polygon points="32,10 51,21 51,43 32,54 13,43 13,21" fill="#0b1120" fill-opacity="0.45" stroke="url(#bBrd)" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/><path d="M14 26 C18 15, 31 11, 43 16" stroke="#38bdf8" stroke-opacity="0.75" stroke-width="2" stroke-linecap="round"/><path d="M50 38 C46 49, 33 53, 21 48" stroke="#818cf8" stroke-opacity="0.75" stroke-width="2" stroke-linecap="round"/><circle cx="13" cy="32" r="4" fill="#0b1120" stroke="#818cf8" stroke-width="1.8"/><circle cx="13" cy="32" r="1.6" fill="#fff"/><circle cx="51" cy="32" r="4" fill="#0b1120" stroke="#22d3ee" stroke-width="1.8"/><circle cx="51" cy="32" r="1.6" fill="#fff"/><path d="M35 13 L21 34 L31 34 L29 51 Z" fill="#fff"/><path d="M35 13 L33 30 L43 30 L29 51 Z" fill="url(#bBolt)"/></svg>
                 </div>
                 <div>
                     <div class="brand-title-row">
