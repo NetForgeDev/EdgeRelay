@@ -25,25 +25,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
           git fetch --tags --force
-          NOTES=""
-          if [ "$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null)" = "tag" ]; then
-            NOTES=$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)' | tr -d '\r' | sed '/^-----BEGIN .* SIGNATURE-----/,$d')
-          fi
-          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
-            REF_TYPE=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type' 2>/dev/null || true)
-            if [ "$REF_TYPE" = "tag" ]; then
-              TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')
-              NOTES=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_SHA}" --jq '.message' | tr -d '\r' | sed '/^-----BEGIN .* SIGNATURE-----/,$d')
-            fi
-          fi
-          if [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
-            printf '%s\n' "$NOTES" > release_notes.txt
-            echo "has_notes=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_notes=false" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          notes = ""
+
+          t = subprocess.run(["git", "cat-file", "-t", f"refs/tags/{tag}"], capture_output=True, text=True)
+          if t.returncode == 0 and t.stdout.strip() == "tag":
+              r = subprocess.run(["git", "for-each-ref", f"refs/tags/{tag}", "--format=%(contents)"], capture_output=True, text=True)
+              notes = r.stdout
+
+          if not notes.strip():
+              r = subprocess.run(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], capture_output=True, text=True)
+              if r.returncode == 0:
+                  obj = json.loads(r.stdout).get("object", {})
+                  if obj.get("type") == "tag" and obj.get("sha"):
+                      notes = subprocess.run(["gh", "api", f"repos/{repo}/git/tags/{obj['sha']}", "--jq", ".message"], capture_output=True, text=True).stdout
+
+          notes = notes.replace("\r\n", "\n").replace("\r", "\n")
+          notes = re.split(r"(?m)^\s*-----BEGIN\s+.*?SIGNATURE-----", notes, maxsplit=1)[0].strip()
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              if notes:
+                  with open("release_notes.txt", "w", encoding="utf-8") as nf:
+                      nf.write(notes + "\n")
+                  f.write("has_notes=true\n")
+              else:
+                  f.write("has_notes=false\n")
+          PY
 
       - name: Create GitHub Release
         env:
