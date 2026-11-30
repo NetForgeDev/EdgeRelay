@@ -46,7 +46,7 @@ jobs:
                       notes = subprocess.run(["gh", "api", f"repos/{repo}/git/tags/{obj['sha']}", "--jq", ".message"], capture_output=True, text=True).stdout
 
           notes = notes.replace("\r\n", "\n").replace("\r", "\n")
-          notes = re.split(r"(?m)^\s*-----BEGIN\s+.*?SIGNATURE-----", notes, maxsplit=1)[0].strip()
+          notes = re.split(r"-----BEGIN\s+(?:SSH|PGP|X509)\s+SIGNATURE-----", notes, maxsplit=1)[0].strip()
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               if notes:
