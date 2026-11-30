@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.3.1';
+const APP_VERSION = 'v1.4.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -1775,6 +1775,26 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
 .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
 .btn-danger { background: var(--danger-soft); border-color: transparent; color: var(--danger); }
 .btn-soft { background: var(--primary-soft); border-color: transparent; color: var(--primary); }
+.btn-dups.has-dups {
+    border-color: rgba(217, 119, 6, 0.38); background: var(--warning-soft); color: var(--warning);
+}
+.btn-dups.has-dups:hover { background: var(--warning-soft); filter: brightness(0.95); }
+.dedupe-group {
+    border: 1px solid var(--border); background: var(--surface-alt);
+    border-radius: 10px; padding: 10px 12px;
+}
+.dedupe-group-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 8px; flex-wrap: wrap;
+}
+.dedupe-val { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+.dedupe-occ-list { display: flex; flex-direction: column; gap: 5px; }
+.dedupe-occ {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 9px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: 7px; font-size: 12px; cursor: pointer;
+}
+.dedupe-occ input { width: auto; margin: 0; accent-color: var(--danger); }
 .btn-sm { height: 30px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
 .btn-icon { width: 32px; height: 32px; padding: 0; }
 .btn-block { width: 100%; height: 42px; font-size: 14px; }
@@ -2218,6 +2238,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                 <div class="divider-row" style="margin-bottom:4px;">
                                     <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
                                     <div style="display:flex; gap:6px;">
+                                        <button id="dedupe-qc-customIpList" class="btn btn-sm btn-dups hidden" type="button" onclick="openDedupeModal('qc-customIpList')">Dups</button>
                                         <button id="qc-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('qc-customIpList', this)">Expand</button>
                                         <button id="qc-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip', 'qc')">Copy Global</button>
                                     </div>
@@ -2244,14 +2265,20 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                     <div class="field" style="margin:0;">
                                         <div class="divider-row" style="margin-bottom:4px;">
                                             <label class="field-label" style="margin:0;">Worker Domains</label>
-                                            <button id="qc-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsWorker', this)">Expand</button>
+                                            <div style="display:flex; gap:6px;">
+                                                <button id="dedupe-qc-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsWorker')">Dups</button>
+                                                <button id="qc-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsWorker', this)">Expand</button>
+                                            </div>
                                         </div>
                                         <textarea id="qc-customDomainsWorker" class="mono sub-pool-box" rows="3" placeholder="my-worker.workers.dev"></textarea>
                                     </div>
                                     <div class="field" style="margin:0;">
                                         <div class="divider-row" style="margin-bottom:4px;">
                                             <label class="field-label" style="margin:0;">Pages Domains</label>
-                                            <button id="qc-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsPages', this)">Expand</button>
+                                            <div style="display:flex; gap:6px;">
+                                                <button id="dedupe-qc-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsPages')">Dups</button>
+                                                <button id="qc-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsPages', this)">Expand</button>
+                                            </div>
                                         </div>
                                         <textarea id="qc-customDomainsPages" class="mono sub-pool-box" rows="3" placeholder="my-pages.pages.dev"></textarea>
                                     </div>
@@ -2356,6 +2383,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <div class="card-subtitle" id="ip-stats">0 IPv4, 0 IPv6, 0 Domains</div>
                         </div>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button id="dedupe-cfg-ipList" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('cfg-ipList')">Dups</button>
                             <button class="btn btn-sm" type="button" onclick="togglePoolFormat('cfg-ipList', this)" title="Toggle comma vs one-per-line">Sep: ,</button>
                             <button class="btn btn-sm" type="button" onclick="togglePoolExpand('cfg-ipList', this)">Expand</button>
                             <button class="btn btn-primary btn-sm" type="button" onclick="openPoolAddModal('cfg-ipList', 'Add IPs / CIDRs / Domains')">+ Add</button>
@@ -2384,6 +2412,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <div class="divider-row" style="margin-bottom:6px;">
                             <label class="field-label" for="cfg-domainsWorker" style="margin:0;">Worker Domains (TLS &amp; No-TLS)</label>
                             <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                                <button id="dedupe-cfg-domainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('cfg-domainsWorker')">Dups</button>
                                 <button class="btn btn-sm" type="button" onclick="togglePoolFormat('cfg-domainsWorker', this)" title="Toggle comma vs one-per-line">Sep: ,</button>
                                 <button class="btn btn-sm" type="button" onclick="togglePoolExpand('cfg-domainsWorker', this)">Expand</button>
                                 <button class="btn btn-primary btn-sm" type="button" onclick="openPoolAddModal('cfg-domainsWorker', 'Add Worker Domains')">+ Add</button>
@@ -2395,6 +2424,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <div class="divider-row" style="margin-bottom:6px;">
                             <label class="field-label" for="cfg-domainsPages" style="margin:0;">Pages Domains (TLS Only)</label>
                             <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                                <button id="dedupe-cfg-domainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('cfg-domainsPages')">Dups</button>
                                 <button class="btn btn-sm" type="button" onclick="togglePoolFormat('cfg-domainsPages', this)" title="Toggle comma vs one-per-line">Sep: ,</button>
                                 <button class="btn btn-sm" type="button" onclick="togglePoolExpand('cfg-domainsPages', this)">Expand</button>
                                 <button class="btn btn-primary btn-sm" type="button" onclick="openPoolAddModal('cfg-domainsPages', 'Add Pages Domains')">+ Add</button>
@@ -2745,6 +2775,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     <div class="divider-row" style="margin-bottom:4px;">
                         <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
                         <div style="display:flex; gap:6px;">
+                            <button id="dedupe-sm-customIpList" class="btn btn-sm btn-dups hidden" type="button" onclick="openDedupeModal('sm-customIpList')">Dups</button>
                             <button id="sm-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('sm-customIpList', this)">Expand</button>
                             <button id="sm-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip')">Copy Global</button>
                         </div>
@@ -2772,14 +2803,20 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <div class="field">
                             <div class="divider-row" style="margin-bottom:4px;">
                                 <label class="field-label" style="margin:0;">Worker Domains (TLS &amp; No-TLS)</label>
-                                <button id="sm-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsWorker', this)">Expand</button>
+                                <div style="display:flex; gap:6px;">
+                                    <button id="dedupe-sm-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsWorker')">Dups</button>
+                                    <button id="sm-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsWorker', this)">Expand</button>
+                                </div>
                             </div>
                             <textarea id="sm-customDomainsWorker" class="mono sub-pool-box" rows="4" placeholder="my-worker.workers.dev"></textarea>
                         </div>
                         <div class="field">
                             <div class="divider-row" style="margin-bottom:4px;">
                                 <label class="field-label" style="margin:0;">Pages Domains (TLS Only)</label>
-                                <button id="sm-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsPages', this)">Expand</button>
+                                <div style="display:flex; gap:6px;">
+                                    <button id="dedupe-sm-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsPages')">Dups</button>
+                                    <button id="sm-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsPages', this)">Expand</button>
+                                </div>
                             </div>
                             <textarea id="sm-customDomainsPages" class="mono sub-pool-box" rows="4" placeholder="my-pages.pages.dev"></textarea>
                         </div>
@@ -2824,7 +2861,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <div class="field">
                 <label class="field-label">Enter one item per line or comma-separated:</label>
                 <textarea id="pool-add-textarea" class="mono" style="min-height: 150px;" placeholder="104.21.32.1&#10;172.66.210.0/24&#10;www.speedtest.net"></textarea>
-                <div class="hint">Duplicates already in the list are skipped automatically.</div>
+                <div style="margin-top: 8px;">
+                    <label class="switch"><input type="checkbox" id="pool-add-dedupe" checked> <span>Skip entries already in list</span></label>
+                </div>
             </div>
         </div>
         <div class="modal-footer">
@@ -3007,6 +3046,33 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </div>
 </div>
 
+<!-- Duplicate Checker Modal -->
+<div id="dedupe-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <div>
+                <h3>Duplicate Entries</h3>
+                <div id="dedupe-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('dedupe-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="divider-row" style="margin-bottom: 10px;">
+                <span id="dedupe-count" class="badge badge-warning">0 selected</span>
+                <div style="display:flex; gap:6px;">
+                    <button class="btn btn-sm" type="button" onclick="toggleAllDedupeChecks(true)">Select Extras</button>
+                    <button class="btn btn-sm" type="button" onclick="toggleAllDedupeChecks(false)">Unselect All</button>
+                </div>
+            </div>
+            <div id="dedupe-list" class="list-stack"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('dedupe-modal')">Cancel</button>
+            <button id="dedupe-apply-btn" class="btn btn-danger" style="background: var(--danger); color: #fff;" type="button" onclick="applyDedupeSelection()">Delete Selected (0)</button>
+        </div>
+    </div>
+</div>
+
 <!-- Confirm Delete Modal -->
 <div id="confirm-modal" class="modal-backdrop hidden">
     <div class="modal-dialog confirm-dialog">
@@ -3054,6 +3120,145 @@ const cleanStr = (v) => (v === null || v === undefined) ? '' : (['null', 'undefi
 const formatHostForUri = (a) => !a ? '' : (a.includes(':') ? '[' + a.replace(/[\\[\\]]/g, '') + ']' : a);
 const splitPoolEntries = (val) => (val || '').split(/[,\\r\\n]+/).map(x => x.trim()).filter(Boolean);
 
+function normalizePoolKey(item) {
+    const s = String(item || '').trim().toLowerCase();
+    return s.includes(':') ? s.replace(/[\\[\\]]/g, '') : s;
+}
+
+function getPoolDuplicateGroups(items) {
+    const map = new Map();
+    items.forEach((raw, idx) => {
+        const k = normalizePoolKey(raw);
+        if (!k) return;
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push({ idx, raw });
+    });
+    return Array.from(map.values()).filter(g => g.length > 1);
+}
+
+function updatePoolDedupeBadge(id) {
+    const btn = document.getElementById('dedupe-' + id);
+    if (!btn) return;
+    const isHiddenOverride = (id === 'sm-customIpList' && document.getElementById('sm-ipPoolMode').value !== 'custom')
+        || (id === 'qc-customIpList' && document.getElementById('qc-ipPoolMode').value !== 'custom');
+    btn.classList.toggle('hidden', isHiddenOverride);
+    if (isHiddenOverride) return;
+
+    const items = (id === 'cfg-ipList' && state) ? (state.ipList || []) : splitPoolEntries(document.getElementById(id).value);
+    const groups = getPoolDuplicateGroups(items);
+    const extraCount = groups.reduce((acc, g) => acc + g.length - 1, 0);
+    if (!extraCount) {
+        btn.classList.remove('has-dups');
+        btn.textContent = 'Dups';
+        btn.title = 'Check for duplicate entries';
+        return;
+    }
+    const sample = groups.slice(0, 5).map(g => g[0].raw).join(', ') + (groups.length > 5 ? ', ...' : '');
+    btn.classList.add('has-dups');
+    btn.textContent = 'Dups (' + extraCount + ')';
+    btn.title = extraCount + ' duplicate occurrence(s) found: ' + sample;
+}
+
+let dedupeTargetId = '';
+
+function syncDedupeSelectedCount() {
+    const cnt = document.querySelectorAll('#dedupe-list input[type="checkbox"]:checked').length;
+    document.getElementById('dedupe-count').textContent = cnt + ' selected to delete';
+    const btn = document.getElementById('dedupe-apply-btn');
+    btn.textContent = 'Delete Selected (' + cnt + ')';
+    btn.disabled = cnt === 0;
+}
+
+window.toggleAllDedupeChecks = (selectExtras) => {
+    document.querySelectorAll('#dedupe-list input[type="checkbox"]').forEach(c => {
+        c.checked = selectExtras ? c.dataset.extra === '1' : false;
+    });
+    syncDedupeSelectedCount();
+};
+
+window.openDedupeModal = (id) => {
+    if (id === 'cfg-ipList') commitIpPoolTextareaToState();
+    const items = (id === 'cfg-ipList' && state) ? (state.ipList || []) : splitPoolEntries(document.getElementById(id).value);
+    const groups = getPoolDuplicateGroups(items);
+    if (!groups.length) {
+        updatePoolDedupeBadge(id);
+        return toast('No duplicate entries found', 'info');
+    }
+
+    dedupeTargetId = id;
+    const poolNames = {
+        'cfg-ipList': 'Global IP / CIDR / Domain Pool',
+        'cfg-domainsWorker': 'Global Worker Domains',
+        'cfg-domainsPages': 'Global Pages Domains',
+        'sm-customIpList': 'Subscription Custom IP Pool',
+        'sm-customDomainsWorker': 'Subscription Worker Domains',
+        'sm-customDomainsPages': 'Subscription Pages Domains',
+        'qc-customIpList': 'Quick Convert Custom IP Pool',
+        'qc-customDomainsWorker': 'Quick Convert Worker Domains',
+        'qc-customDomainsPages': 'Quick Convert Pages Domains'
+    };
+    const totalExtras = groups.reduce((acc, g) => acc + g.length - 1, 0);
+    document.getElementById('dedupe-subtitle').textContent = (poolNames[id] || id) + ' · ' + groups.length + ' duplicated value(s), ' + totalExtras + ' extra(s)';
+
+    const listEl = document.getElementById('dedupe-list');
+    listEl.innerHTML = '';
+    groups.forEach(group => {
+        const card = document.createElement('div');
+        card.className = 'dedupe-group';
+        card.innerHTML =
+            '<div class="dedupe-group-head">' +
+                '<span class="dedupe-val mono"></span>' +
+                '<span class="badge badge-warning">' + group.length + '× occurrences</span>' +
+            '</div>' +
+            '<div class="dedupe-occ-list"></div>';
+        card.querySelector('.dedupe-val').textContent = group[0].raw;
+
+        const occList = card.querySelector('.dedupe-occ-list');
+        group.forEach((entry, i) => {
+            const isExtra = i > 0;
+            const lbl = document.createElement('label');
+            lbl.className = 'dedupe-occ';
+            lbl.innerHTML =
+                '<div style="display:flex; align-items:center; gap:8px; min-width:0;">' +
+                    '<input type="checkbox" value="' + entry.idx + '" data-extra="' + (isExtra ? '1' : '0') + '" ' + (isExtra ? 'checked' : '') + '>' +
+                    '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (entry.idx + 1) + ' · ' + escapeHtml(entry.raw) + '</span>' +
+                '</div>' +
+                '<span class="badge ' + (isExtra ? 'badge-danger' : 'badge-success') + '">' + (isExtra ? 'Duplicate' : 'First') + '</span>';
+            lbl.querySelector('input').addEventListener('change', syncDedupeSelectedCount);
+            occList.appendChild(lbl);
+        });
+        listEl.appendChild(card);
+    });
+
+    syncDedupeSelectedCount();
+    openModal('dedupe-modal');
+};
+
+window.applyDedupeSelection = () => {
+    const toRemove = new Set(Array.from(document.querySelectorAll('#dedupe-list input[type="checkbox"]:checked')).map(c => parseInt(c.value, 10)));
+    if (!toRemove.size) return;
+
+    if (dedupeTargetId === 'cfg-ipList') {
+        commitIpPoolTextareaToState();
+        state.ipList = (state.ipList || []).filter((_, i) => !toRemove.has(i));
+        renderIpPoolTextarea();
+        markDirty(true);
+    } else {
+        const tx = document.getElementById(dedupeTargetId);
+        const items = splitPoolEntries(tx.value).filter((_, i) => !toRemove.has(i));
+        tx.value = items.join(poolDisplayMode[dedupeTargetId] === 'lines' ? '\\n' : ', ');
+        if (dedupeTargetId.startsWith('cfg-')) {
+            refreshExpandedHeight(dedupeTargetId);
+            markDirty(true);
+        } else {
+            resizeSubPoolBox(dedupeTargetId);
+        }
+    }
+    updatePoolDedupeBadge(dedupeTargetId);
+    closeModal('dedupe-modal');
+    toast('Removed ' + toRemove.size + ' selected duplicate(s)');
+};
+
 function generateSecureToken(len = 16) {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
     const bytes = new Uint8Array(len);
@@ -3098,6 +3303,7 @@ function classifyPoolItem(item) {
 
 let state = null;
 let savedSnapshot = null;
+let savedComparable = null;
 let dirty = false;
 let editingSubIdx = -1;
 let editingServerIdx = -1;
@@ -3111,8 +3317,63 @@ let poolDisplayMode = { 'cfg-ipList': 'comma', 'cfg-domainsWorker': 'comma', 'cf
 let ipFilter = 'all';
 let latestUpdateInfo = null;
 
+function buildComparableSnapshot(baseObj, readFromDom = false) {
+    const src = baseObj || {};
+    let ipList = src.ipList || [];
+    let domainsWorker = src.domainsWorker || [];
+    let domainsPages = src.domainsPages || [];
+    let alpnList = src.alpnList || [];
+    let fpList = src.fpList || [];
+    let portListTLS = src.portListTLS || [];
+    let portListNoTLS = src.portListNoTLS || [];
+    let defaultWebsite = src.defaultWebsite || '';
+    let adminPath = src.adminPath || '/panel';
+
+    if (readFromDom) {
+        const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
+        if (ipFilter === 'all') {
+            ipList = ipParsed;
+        } else {
+            const prevFiltered = (src.ipList || []).filter(x => classifyPoolItem(x) === ipFilter);
+            ipList = (JSON.stringify(ipParsed) === JSON.stringify(prevFiltered))
+                ? (src.ipList || [])
+                : (src.ipList || []).filter(x => classifyPoolItem(x) !== ipFilter).concat(ipParsed);
+        }
+        domainsWorker = splitPoolEntries(document.getElementById('cfg-domainsWorker').value);
+        domainsPages = splitPoolEntries(document.getElementById('cfg-domainsPages').value);
+        alpnList = document.getElementById('cfg-alpnList').value.split(';').map(x => x.trim()).filter(Boolean);
+        fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
+        portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
+        portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
+        defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
+        adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+    }
+
+    return JSON.stringify({
+        ipList,
+        domainsWorker,
+        domainsPages,
+        defaultSublink: (src.defaultSublink || []).map(x => String(x).trim()).filter(Boolean),
+        customServers: (src.customServers || []).map(x => String(x).trim()).filter(Boolean),
+        alpnList,
+        fpList,
+        portListTLS: portListTLS.slice().sort((a, b) => a - b),
+        portListNoTLS: portListNoTLS.slice().sort((a, b) => a - b),
+        defaultWebsite: String(defaultWebsite).trim(),
+        adminPath: String(adminPath).trim() || '/panel',
+        csPresets: src.csPresets || [],
+        fmPresets: src.fmPresets || [],
+        subscriptions: src.subscriptions || []
+    });
+}
+
 function markDirty(flag = true) {
-    dirty = flag;
+    if (flag && state && savedComparable !== null) {
+        const hasNewPass = !!document.getElementById('cfg-newPassword').value.trim();
+        dirty = hasNewPass || (buildComparableSnapshot(state, true) !== savedComparable);
+    } else {
+        dirty = !!flag;
+    }
     document.getElementById('unsaved-pill').classList.toggle('hidden', !dirty);
 }
 
@@ -3557,6 +3818,7 @@ function renderIpPoolTextarea() {
     document.getElementById('cfg-ipList').value = visible.join(sep);
     refreshExpandedHeight('cfg-ipList');
     updateIpStats();
+    updatePoolDedupeBadge('cfg-ipList');
 }
 
 function commitIpPoolTextareaToState() {
@@ -3565,8 +3827,11 @@ function commitIpPoolTextareaToState() {
     if (ipFilter === 'all') {
         state.ipList = parsed;
     } else {
-        const kept = (state.ipList || []).filter(x => classifyPoolItem(x) !== ipFilter);
-        state.ipList = kept.concat(parsed);
+        const prevFiltered = (state.ipList || []).filter(x => classifyPoolItem(x) === ipFilter);
+        if (JSON.stringify(parsed) !== JSON.stringify(prevFiltered)) {
+            const kept = (state.ipList || []).filter(x => classifyPoolItem(x) !== ipFilter);
+            state.ipList = kept.concat(parsed);
+        }
     }
     updateIpStats();
 }
@@ -3614,17 +3879,19 @@ window.confirmPoolAdd = () => {
     const area = document.getElementById('pool-add-textarea');
     const newEntries = splitPoolEntries(area.value);
     if (!newEntries.length) return toast('Enter at least one entry', 'error');
+    const skipDupes = document.getElementById('pool-add-dedupe').checked;
 
     if (poolAddTargetId === 'cfg-ipList') {
         commitIpPoolTextareaToState();
         const existing = state.ipList || [];
-        const seen = new Set(existing.map(x => x.toLowerCase()));
+        const seen = new Set(existing.map(normalizePoolKey));
         let added = 0;
         let mismatchFilter = false;
         newEntries.forEach(item => {
-            if (!seen.has(item.toLowerCase())) {
+            const k = normalizePoolKey(item);
+            if (!skipDupes || !seen.has(k)) {
                 existing.push(item);
-                seen.add(item.toLowerCase());
+                seen.add(k);
                 added++;
                 if (ipFilter !== 'all' && classifyPoolItem(item) !== ipFilter) mismatchFilter = true;
             }
@@ -3639,18 +3906,19 @@ window.confirmPoolAdd = () => {
         renderIpPoolTextarea();
         markDirty(true);
         closeModal('pool-add-modal');
-        toast('Added ' + added + ' new entry(s)');
+        toast('Added ' + added + ' entry(s)');
         return;
     }
 
     const target = document.getElementById(poolAddTargetId);
     const existing = splitPoolEntries(target.value);
-    const seen = new Set(existing.map(x => x.toLowerCase()));
+    const seen = new Set(existing.map(normalizePoolKey));
     let added = 0;
     newEntries.forEach(item => {
-        if (!seen.has(item.toLowerCase())) {
+        const k = normalizePoolKey(item);
+        if (!skipDupes || !seen.has(k)) {
             existing.push(item);
-            seen.add(item.toLowerCase());
+            seen.add(k);
             added++;
         }
     });
@@ -3658,9 +3926,10 @@ window.confirmPoolAdd = () => {
     const sep = poolDisplayMode[poolAddTargetId] === 'lines' ? '\\n' : ', ';
     target.value = existing.join(sep);
     refreshExpandedHeight(poolAddTargetId);
+    updatePoolDedupeBadge(poolAddTargetId);
     markDirty(true);
     closeModal('pool-add-modal');
-    toast('Added ' + added + ' new entry(s)');
+    toast('Added ' + added + ' entry(s)');
 };
 
 function parseServerLink(link) {
@@ -4218,7 +4487,10 @@ function syncSubModalVisibility() {
     document.getElementById('sm-copy-global-domains').classList.toggle('hidden', !customDom);
 
     document.getElementById('sm-custom-ports-wrap').classList.toggle('hidden', document.getElementById('sm-portsMode').value !== 'custom');
-    ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(resizeSubPoolBox);
+    ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(id => {
+        resizeSubPoolBox(id);
+        updatePoolDedupeBadge(id);
+    });
 }
 
 function resizeSubPoolBox(id) {
@@ -4241,11 +4513,14 @@ window.copyGlobalPoolToSub = (kind, prefix = 'sm') => {
     if (kind === 'ip') {
         document.getElementById(prefix + '-customIpList').value = (state.ipList || []).join(', ');
         resizeSubPoolBox(prefix + '-customIpList');
+        updatePoolDedupeBadge(prefix + '-customIpList');
     } else if (kind === 'domains') {
         document.getElementById(prefix + '-customDomainsWorker').value = (state.domainsWorker || []).join(', ');
         document.getElementById(prefix + '-customDomainsPages').value = (state.domainsPages || []).join(', ');
         resizeSubPoolBox(prefix + '-customDomainsWorker');
         resizeSubPoolBox(prefix + '-customDomainsPages');
+        updatePoolDedupeBadge(prefix + '-customDomainsWorker');
+        updatePoolDedupeBadge(prefix + '-customDomainsPages');
     }
     toast('Copied global pool values');
 };
@@ -4280,7 +4555,10 @@ document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVi
 document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-ipPoolMode').addEventListener('change', syncSubModalVisibility);
 ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(id => {
-    document.getElementById(id).addEventListener('input', () => resizeSubPoolBox(id));
+    document.getElementById(id).addEventListener('input', () => {
+        resizeSubPoolBox(id);
+        updatePoolDedupeBadge(id);
+    });
 });
 document.getElementById('sm-domainsMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-portsMode').addEventListener('change', () => {
@@ -4475,6 +4753,7 @@ function renderNetworkAndSettings() {
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
     ['cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
     renderPoolChips();
+    ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(updatePoolDedupeBadge);
 }
 
 const COMMON_ALPN_OPTIONS = ['http/1.1', 'h2', 'h3'];
@@ -4514,7 +4793,10 @@ function togglePoolChip(inputId, sep, val) {
 ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'cfg-ipList') commitIpPoolTextareaToState();
-        if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) refreshExpandedHeight(id);
+        if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) {
+            refreshExpandedHeight(id);
+            updatePoolDedupeBadge(id);
+        }
         if (id === 'cfg-alpnList' || id === 'cfg-fpList') renderPoolChips();
         markDirty(true);
     });
@@ -4528,7 +4810,7 @@ async function loadConfig() {
     }
     if (!res.ok) throw new Error('Failed to load config');
     state = await res.json();
-    savedSnapshot = JSON.stringify(state);
+    savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
     applyStateToUi();
     checkForUpdates(false);
     loadBackups();
@@ -4604,7 +4886,10 @@ function syncQcOptionsVisibility() {
 
     const customPorts = document.getElementById('qc-portsMode').value === 'custom';
     document.getElementById('qc-custom-ports-wrap').classList.toggle('hidden', !customPorts);
-    ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(resizeSubPoolBox);
+    ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(id => {
+        resizeSubPoolBox(id);
+        updatePoolDedupeBadge(id);
+    });
 
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;
     const fragMap = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Record Frag', fnf: 'F&F' };
@@ -4644,7 +4929,10 @@ document.getElementById('qc-portsMode').addEventListener('change', () => {
     syncQcOptionsVisibility();
 });
 ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(id => {
-    document.getElementById(id).addEventListener('input', () => resizeSubPoolBox(id));
+    document.getElementById(id).addEventListener('input', () => {
+        resizeSubPoolBox(id);
+        updatePoolDedupeBadge(id);
+    });
 });
 document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
 
@@ -4925,7 +5213,7 @@ async function saveAll() {
         const data = await res.json();
         state.customServers = payload.customServers;
         state.defaultSublink = payload.defaultSublink;
-        savedSnapshot = JSON.stringify(state);
+        savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
         document.getElementById('cfg-newPassword').value = '';
         updateCounts();
         renderSources();
@@ -5023,7 +5311,7 @@ window.restoreKvSnapshot = async (id, name) => {
         if (!res.ok) throw new Error(await res.text());
         const data = await res.json();
         state = data.config;
-        savedSnapshot = JSON.stringify(state);
+        savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
         applyStateToUi();
         toast('Configuration restored from snapshot!');
         if (data.adminPath && data.adminPath !== ADMIN_PATH) {
