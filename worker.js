@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.4.1';
+const APP_VERSION = 'v1.4.2';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -1526,7 +1526,7 @@ function getAdminPanelHtml(adminPath) {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EdgeRelay ${APP_VERSION} — Cloudflare Proxy &amp; Subscription Panel</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M21 17L11 32L21 47M43 17L53 32L43 47' stroke='%23bae6fd' stroke-width='4.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M35 13L23 34H31L29 51L41 30H33Z' fill='%23ffffff'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root {
     --bg: #f3f5f9;
@@ -2005,7 +2005,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 <div id="login-view" class="auth-wrap hidden">
     <div class="auth-card">
         <div class="auth-logo">
-            <svg width="42" height="42" viewBox="0 0 64 64" fill="none"><path d="M21 17 L11 32 L21 47 M43 17 L53 32 L43 47" stroke="#bae6fd" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M35 13 L23 34 H31 L29 51 L41 30 H33 Z" fill="#ffffff"/></svg>
+            <svg width="44" height="44" viewBox="0 0 64 64" fill="none"><path d="M16 34 C16 21, 26 16, 36 16 M48 30 C48 43, 38 48, 28 48" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.8" stroke-linecap="round"/><path d="M20 43 C32 39, 32 25, 44 21" stroke="#bae6fd" stroke-width="5" stroke-linecap="round"/><circle cx="16" cy="46" r="6" fill="#ffffff"/><circle cx="48" cy="18" r="6" fill="#ffffff"/></svg>
         </div>
         <h1>EdgeRelay <span class="version-pill mono">${APP_VERSION}</span></h1>
         <p>Cloudflare Edge Proxy &amp; Multi-Core Subscription Manager</p>
@@ -2023,7 +2023,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
         <div class="header-inner">
             <div class="brand">
                 <div class="brand-icon">
-                    <svg width="28" height="28" viewBox="0 0 64 64" fill="none"><path d="M21 17 L11 32 L21 47 M43 17 L53 32 L43 47" stroke="#bae6fd" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M35 13 L23 34 H31 L29 51 L41 30 H33 Z" fill="#ffffff"/></svg>
+                    <svg width="30" height="30" viewBox="0 0 64 64" fill="none"><path d="M16 34 C16 21, 26 16, 36 16 M48 30 C48 43, 38 48, 28 48" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.8" stroke-linecap="round"/><path d="M20 43 C32 39, 32 25, 44 21" stroke="#bae6fd" stroke-width="5" stroke-linecap="round"/><circle cx="16" cy="46" r="6" fill="#ffffff"/><circle cx="48" cy="18" r="6" fill="#ffffff"/></svg>
                 </div>
                 <div>
                     <div class="brand-title-row">
