@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.4.2';
+const APP_VERSION = 'v1.5.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -46,7 +46,11 @@ const BASE_SUB_DEFAULTS = {
     customDomainsPages: [],
     portsMode: 'global',
     customPortsTLS: [],
-    customPortsNoTLS: []
+    customPortsNoTLS: [],
+    customServerMode: 'all',
+    selectedCustomServers: [],
+    subLinksMode: 'all',
+    selectedSubLinks: []
 };
 
 const toStrArray = (v) => Array.isArray(v)
@@ -440,7 +444,11 @@ function normalizeSubscription(sub) {
         customDomainsPages: toStrArray(sub.customDomainsPages),
         portsMode: sub.portsMode === 'custom' ? 'custom' : 'global',
         customPortsTLS: toPortArray(sub.customPortsTLS),
-        customPortsNoTLS: toPortArray(sub.customPortsNoTLS)
+        customPortsNoTLS: toPortArray(sub.customPortsNoTLS),
+        customServerMode: sub.customServerMode === 'selected' ? 'selected' : 'all',
+        selectedCustomServers: toStrArray(sub.selectedCustomServers),
+        subLinksMode: sub.subLinksMode === 'selected' ? 'selected' : 'all',
+        selectedSubLinks: toStrArray(sub.selectedSubLinks)
     };
 }
 
@@ -605,6 +613,148 @@ async function isAuthenticated(request, config) {
     if (!exp || !sig || Date.now() > exp) return false;
     const expected = await signHmac(expStr, config.adminPassword);
     return sig === expected;
+}
+
+function countryCodeToFlag(cc) {
+    const code = String(cc || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return '';
+    return String.fromCodePoint(0x1F1E6 + code.charCodeAt(0) - 65, 0x1F1E6 + code.charCodeAt(1) - 65);
+}
+
+function countryCodeToName(cc) {
+    const code = String(cc || '').trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return '';
+    try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(code) || code; }
+    catch { return code; }
+}
+
+function startsWithFlagEmoji(str) {
+    const cp = String(str || '').trim().codePointAt(0) || 0;
+    return cp >= 0x1F1E6 && cp <= 0x1F1FF;
+}
+
+async function resolveHostToIp(host) {
+    const clean = cleanStr(host).replace(/[\[\]]/g, '');
+    if (!clean) return '';
+    if (isIpv4(clean) || isIpv6(clean)) return clean;
+    for (const qType of ['A', 'AAAA']) {
+        try {
+            const r = await fetchWithTimeout(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(clean)}&type=${qType}`, 2500, {
+                headers: { 'Accept': 'application/dns-json' }
+            });
+            if (!r.ok) continue;
+            const j = await r.json();
+            const want = qType === 'A' ? 1 : 28;
+            const ans = (j.Answer || []).find(a => a.type === want && a.data);
+            if (ans) return cleanStr(ans.data).replace(/[\[\]]/g, '');
+        } catch {}
+    }
+    return '';
+}
+
+async function lookupGeoBatch(env, ctx, rawHosts) {
+    const hosts = [...new Set((rawHosts || []).map(h => cleanStr(h).replace(/[\[\]]/g, '')).filter(Boolean))].slice(0, 100);
+    const out = {};
+    if (!hosts.length) return out;
+
+    const now = Date.now();
+    const TTL_MS = 7 * 24 * 60 * 60 * 1000;
+    let cache = {};
+    try { cache = JSON.parse((await env.KV.get('geo_cache_map')) || '{}') || {}; } catch { cache = {}; }
+
+    let cacheDirty = false;
+    const needResolve = [];
+    for (const h of hosts) {
+        const key = h.toLowerCase();
+        const hit = cache[key];
+        if (hit && hit.cc && (now - (hit.ts || 0) < TTL_MS)) {
+            out[h] = { host: h, ip: hit.ip || h, countryCode: hit.cc, countryName: countryCodeToName(hit.cc), flag: countryCodeToFlag(hit.cc) };
+        } else {
+            needResolve.push(h);
+        }
+    }
+
+    if (!needResolve.length) return out;
+
+    const resolvedPairs = await Promise.all(needResolve.map(async h => ({ host: h, ip: await resolveHostToIp(h) })));
+    const ipByHost = new Map();
+    const ipsNeeded = new Set();
+
+    for (const { host, ip } of resolvedPairs) {
+        ipByHost.set(host, ip);
+        if (!ip) continue;
+        const ipHit = cache[ip.toLowerCase()];
+        if (ipHit && ipHit.cc && (now - (ipHit.ts || 0) < TTL_MS)) {
+            cache[host.toLowerCase()] = { ip, cc: ipHit.cc, ts: now };
+            cacheDirty = true;
+            out[host] = { host, ip, countryCode: ipHit.cc, countryName: countryCodeToName(ipHit.cc), flag: countryCodeToFlag(ipHit.cc) };
+        } else {
+            ipsNeeded.add(ip);
+        }
+    }
+
+    const ipCcMap = {};
+    const missingIps = [...ipsNeeded];
+    if (missingIps.length) {
+        try {
+            const resp = await fetchWithTimeout('https://api.country.is/', 4000, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify(missingIps)
+            });
+            if (resp.ok) {
+                const arr = await resp.json();
+                if (Array.isArray(arr)) arr.forEach(r => { if (r?.ip && r?.country) ipCcMap[r.ip] = r.country.toUpperCase(); });
+            }
+        } catch {}
+
+        const stillMissing = missingIps.filter(ip => !ipCcMap[ip]);
+        if (stillMissing.length) {
+            try {
+                const resp = await fetchWithTimeout('http://ip-api.com/batch?fields=status,countryCode,query', 4000, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(stillMissing)
+                });
+                if (resp.ok) {
+                    const arr = await resp.json();
+                    if (Array.isArray(arr)) arr.forEach(r => { if (r?.status === 'success' && r?.query && r?.countryCode) ipCcMap[r.query] = r.countryCode.toUpperCase(); });
+                }
+            } catch {}
+        }
+
+        const lastMissing = missingIps.filter(ip => !ipCcMap[ip]).slice(0, 10);
+        if (lastMissing.length) {
+            await Promise.all(lastMissing.map(async ip => {
+                try {
+                    const r = await fetchWithTimeout(`https://get.geojs.io/v1/ip/country/${encodeURIComponent(ip)}.json`, 2500);
+                    if (r.ok) {
+                        const j = await r.json();
+                        if (j?.country) ipCcMap[ip] = String(j.country).toUpperCase();
+                    }
+                } catch {}
+            }));
+        }
+    }
+
+    for (const { host, ip } of resolvedPairs) {
+        if (out[host]) continue;
+        const cc = ip ? (ipCcMap[ip] || '') : '';
+        if (cc) {
+            cache[host.toLowerCase()] = { ip, cc, ts: now };
+            cache[ip.toLowerCase()] = { ip, cc, ts: now };
+            cacheDirty = true;
+        }
+        out[host] = { host, ip: ip || '', countryCode: cc, countryName: countryCodeToName(cc), flag: countryCodeToFlag(cc) };
+    }
+
+    if (cacheDirty) {
+        const entries = Object.entries(cache).filter(([, v]) => v && (now - (v.ts || 0) < TTL_MS));
+        entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+        const pruned = Object.fromEntries(entries.slice(0, 500));
+        ctx.waitUntil(env.KV.put('geo_cache_map', JSON.stringify(pruned)));
+    }
+    return out;
 }
 
 export default {
@@ -917,6 +1067,17 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         } catch (e) { return new Response(e.message, { status: 500 }); }
     }
 
+    if (relativePath === '/geo-lookup' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { hosts } = await request.json();
+            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : []);
+            return new Response(JSON.stringify({ results }), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
     if (relativePath === '/convert' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
@@ -926,23 +1087,36 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             const { tunnelable, skippedCount } = parseConfigSource(rawInput);
 
             const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(mergedConfig, optSub);
+            const autoFlag = options?.autoFlag !== false;
+            const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
+            const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts) : {};
 
             const allVariants = [];
+            const variantMeta = [];
             let counter = 1;
             for (const item of tunnelable) {
                 const { parsed, type } = item;
-                if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${parsed.ps}`;
-                else parsed.name = `⚡ [${counter}] ${parsed.name || parsed.password}`;
+                const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
+                const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
+                const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
+                const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
+                const finalBaseName = `${flagPrefix}${rawName}`.trim();
+                if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${finalBaseName}`;
+                else parsed.name = `⚡ [${counter}] ${finalBaseName}`;
+
                 const variants = generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, mergedConfig, '', url.hostname, fnfCsValue, fnfFmValue);
-                if (variants.length) { allVariants.push(...variants); counter++; }
+                if (variants.length) {
+                    variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
+                    counter++;
+                }
             }
 
             const { isSingbox, hasDnsBlock, plainText } = formatVariantsOutput(allVariants, optSub);
             const plainAll = allVariants.length ? plainText : '';
-            const items = allVariants.map(v => {
+            const items = allVariants.map((v, i) => {
                 const uri = toStandardUri(v);
                 const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
-                return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri };
+                return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
             });
 
             return new Response(JSON.stringify({
@@ -1387,8 +1561,10 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
     const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
 
     if (sub.includeCustomServers && config.customServers?.length) {
+        const selSet = sub.customServerMode === 'selected' ? new Set((sub.selectedCustomServers || []).map(x => x.trim())) : null;
+        const activeCustom = selSet ? config.customServers.filter(s => selSet.has(s.trim())) : config.customServers;
         let counter = 1;
-        for (const serverLink of config.customServers) {
+        for (const serverLink of activeCustom) {
             try {
                 let parsed, type;
                 if (serverLink.startsWith('vmess://')) {
@@ -1411,7 +1587,10 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
     }
 
     if (sub.includeSubLinks || customSublink) {
-        const sublinksToFetch = sub.includeSubLinks ? [...(config.defaultSublink || [])] : [];
+        const subSet = sub.subLinksMode === 'selected' ? new Set((sub.selectedSubLinks || []).map(x => x.trim())) : null;
+        const sublinksToFetch = sub.includeSubLinks
+            ? (subSet ? (config.defaultSublink || []).filter(s => subSet.has(s.trim())) : [...(config.defaultSublink || [])])
+            : [];
         if (customSublink) sublinksToFetch.push(customSublink);
 
         const fetchedResults = await Promise.all(sublinksToFetch.map(async (subLink) => {
@@ -1525,7 +1704,7 @@ function getAdminPanelHtml(adminPath) {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>EdgeRelay ${APP_VERSION} — Cloudflare Proxy &amp; Subscription Panel</title>
+<title>EdgeRelay</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
 <style>
 :root {
@@ -2103,7 +2282,10 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <button id="qc-opts-btn" class="btn btn-sm" type="button" onclick="toggleQcOptions()">Settings &#9662;</button>
                         <span id="qc-opts-summary" class="badge badge-neutral">Sing-box · IPv4 TLS · None</span>
                     </div>
-                    <button id="qc-run-btn" class="btn btn-primary" type="button" onclick="runQuickConvert()">Filter &amp; Convert</button>
+                    <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                        <label class="switch"><input type="checkbox" id="qc-autoFlag" checked> <span>Auto Country Flag</span></label>
+                        <button id="qc-run-btn" class="btn btn-primary" type="button" onclick="runQuickConvert()">Filter &amp; Convert</button>
+                    </div>
                 </div>
 
                 <div id="qc-opts-panel" class="qc-opts-box hidden">
@@ -2575,9 +2757,21 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 
             <div class="modal-section">
                 <div class="modal-section-title">2. Input Sources &amp; Generation Modes</div>
-                <div style="display:flex; gap:18px; flex-wrap:wrap; margin-bottom:10px;">
-                    <label class="switch"><input type="checkbox" id="sm-includeCustom"> <span>Include Custom Servers</span></label>
-                    <label class="switch"><input type="checkbox" id="sm-includeSubLinks"> <span>Include External Sub Links</span></label>
+                <div class="grid-2" style="margin-bottom:10px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
+                        <label class="switch"><input type="checkbox" id="sm-includeCustom"> <span>Custom Servers</span></label>
+                        <div id="sm-custom-pick-wrap" style="display:flex; align-items:center; gap:6px;">
+                            <span id="sm-custom-pick-label" class="badge badge-neutral">All</span>
+                            <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('custom')">Select...</button>
+                        </div>
+                    </div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
+                        <label class="switch"><input type="checkbox" id="sm-includeSubLinks"> <span>External Sub Links</span></label>
+                        <div id="sm-sublink-pick-wrap" style="display:flex; align-items:center; gap:6px;">
+                            <span id="sm-sublink-pick-label" class="badge badge-neutral">All</span>
+                            <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('sublink')">Select...</button>
+                        </div>
+                    </div>
                 </div>
                 <label class="field-label">Generation Modes</label>
                 <div class="check-grid" id="sm-genModes" style="margin-bottom: 10px;">
@@ -2994,6 +3188,70 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <button id="qr-dl-svg" class="btn" type="button" onclick="downloadQr('svg')">SVG</button>
             <button id="qr-dl-png" class="btn btn-soft" type="button" onclick="downloadQr('png')">Download PNG</button>
             <button class="btn btn-primary" type="button" onclick="closeModal('qr-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Server Geo Info Modal -->
+<div id="geo-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <div>
+                <h3 id="geo-title">Server Location</h3>
+                <div id="geo-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('geo-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="mini-stats" style="margin:0;">
+                <div class="mini-stat" style="grid-column: 1 / -1;">
+                    <div class="mini-stat-label">Origin Host / Address</div>
+                    <div class="mini-stat-val mono" id="geo-host" style="overflow-wrap:anywhere;">-</div>
+                </div>
+                <div class="mini-stat">
+                    <div class="mini-stat-label">Resolved IP</div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:2px;">
+                        <span class="mini-stat-val mono" id="geo-ip" style="margin:0; overflow-wrap:anywhere;">-</span>
+                        <button id="geo-copy-ip" class="btn btn-sm" type="button" onclick="copyText(document.getElementById('geo-ip').textContent)">Copy</button>
+                    </div>
+                </div>
+                <div class="mini-stat">
+                    <div class="mini-stat-label">Country</div>
+                    <div class="mini-stat-val" id="geo-country">-</div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button id="geo-prepend-btn" class="btn btn-soft hidden" type="button"></button>
+            <button class="btn btn-primary" type="button" onclick="closeModal('geo-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Source Picker Modal -->
+<div id="source-picker-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <div>
+                <h3 id="sp-title">Select Sources</h3>
+                <div id="sp-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('source-picker-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="divider-row" style="margin-bottom: 10px;">
+                <input type="search" id="sp-search" style="flex:1; min-width:160px;" placeholder="Filter items...">
+                <div style="display:flex; gap:6px; align-items:center;">
+                    <span id="sp-count" class="badge badge-primary">0</span>
+                    <button class="btn btn-sm" type="button" onclick="toggleAllSourcePicker(true)">All</button>
+                    <button class="btn btn-sm" type="button" onclick="toggleAllSourcePicker(false)">None</button>
+                </div>
+            </div>
+            <div id="sp-list" class="dedupe-occ-list" style="max-height: 50vh; overflow-y: auto;"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('source-picker-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="applySourcePicker()">Apply Selection</button>
         </div>
     </div>
 </div>
@@ -4010,7 +4268,11 @@ function renderSubscriptions() {
         ].join('');
 
         const modePills = (sub.genModes || []).map(m => '<span class="badge badge-success">' + (modeLabels[m] || m) + '</span>').join('');
-        const srcText = [sub.includeCustomServers ? 'Custom' : '', sub.includeSubLinks ? 'SubLinks' : ''].filter(Boolean).join(' + ') || 'No Sources';
+        const cTotal = (state.customServers || []).filter(x => x.trim()).length;
+        const sTotal = (state.defaultSublink || []).filter(x => x.trim()).length;
+        const cTxt = sub.includeCustomServers ? ('Custom' + (sub.customServerMode === 'selected' ? ' (' + (sub.selectedCustomServers || []).length + '/' + cTotal + ')' : '')) : '';
+        const sTxt = sub.includeSubLinks ? ('SubLinks' + (sub.subLinksMode === 'selected' ? ' (' + (sub.selectedSubLinks || []).length + '/' + sTotal + ')' : '')) : '';
+        const srcText = [cTxt, sTxt].filter(Boolean).join(' + ') || 'No Sources';
 
         card.innerHTML =
             '<div class="sub-card-top">' +
@@ -4131,7 +4393,8 @@ function renderSourceList(containerId, items, kind) {
             if (p) meta = '<div class="item-meta mono">' + p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + '</div>';
         }
         const editBtn = kind === 'custom'
-            ? '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
+            ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg></button>' +
+              '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
             : '';
 
         row.innerHTML =
@@ -4215,6 +4478,69 @@ window.saveBulkModal = () => {
     updateCounts();
     renderSources();
     closeModal('bulk-modal');
+};
+
+function openGeoModal(title, host, geo, customIdx = -1) {
+    document.getElementById('geo-title').textContent = title || 'Server Location';
+    document.getElementById('geo-subtitle').textContent = geo?.ip ? 'Resolved via Cloudflare DoH & Geo Lookup' : 'Could not resolve IP/Country';
+    document.getElementById('geo-host').textContent = host || '-';
+    document.getElementById('geo-ip').textContent = geo?.ip || 'Unavailable';
+    document.getElementById('geo-copy-ip').classList.toggle('hidden', !geo?.ip);
+    document.getElementById('geo-country').textContent = geo?.countryCode
+        ? ((geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')')
+        : 'Unknown';
+
+    const prepBtn = document.getElementById('geo-prepend-btn');
+    if (customIdx >= 0 && geo?.flag) {
+        prepBtn.textContent = 'Add ' + geo.flag + ' to Server Name';
+        prepBtn.classList.remove('hidden');
+        prepBtn.onclick = () => prependFlagToCustomServer(customIdx, geo.flag);
+    } else {
+        prepBtn.classList.add('hidden');
+    }
+    openModal('geo-modal');
+}
+
+function prependFlagToCustomServer(idx, flag) {
+    const raw = (state.customServers[idx] || '').trim();
+    const p = parseServerLink(raw);
+    if (!p) return toast('Could not parse server link', 'error');
+    const cur = (p.name || '').trim();
+    const cp = cur.codePointAt(0) || 0;
+    if (cp >= 0x1F1E6 && cp <= 0x1F1FF && cur.startsWith(flag)) {
+        closeModal('geo-modal');
+        return toast('Flag is already at the beginning of server name', 'info');
+    }
+    const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.slice(flag.length).trim() : cur;
+    p.name = flag + (cleaned ? ' ' + cleaned : '');
+    state.customServers[idx] = composeServerLink({ ...p, tls: !!p.tls });
+    markDirty(true);
+    renderSources();
+    closeModal('geo-modal');
+    toast('Added ' + flag + ' to server name');
+}
+
+window.inspectCustomServerGeo = async (idx, btn) => {
+    const raw = (state.customServers[idx] || '').trim();
+    const p = parseServerLink(raw);
+    if (!p || !p.address) return toast('Enter a valid server link first', 'error');
+    const prevHtml = btn.innerHTML;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts: [p.address] })
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const geo = data.results?.[p.address.replace(/[\\[\\]]/g, '')] || null;
+        openGeoModal(p.name || p.address, p.address, geo, idx);
+    } catch (e) {
+        toast('Geo lookup error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.innerHTML = prevHtml;
+    }
 };
 
 window.openServerModal = (idx) => {
@@ -4466,7 +4792,105 @@ function syncSubModalVisibility() {
     document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-randomizeHeaders').checked);
 
     syncPoolOverrideVisibility('sm');
+    document.getElementById('sm-custom-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeCustom').checked);
+    document.getElementById('sm-sublink-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeSubLinks').checked);
+    updateSmSelectionLabels();
 }
+
+let smSelectionDraft = { customMode: 'all', selectedCustom: [], subMode: 'all', selectedSubs: [] };
+let spKind = '';
+
+function updateSmSelectionLabels() {
+    const cAll = (state?.customServers || []).map(x => x.trim()).filter(Boolean);
+    const cSel = smSelectionDraft.customMode === 'selected'
+        ? cAll.filter(x => smSelectionDraft.selectedCustom.includes(x)).length
+        : cAll.length;
+    const cLbl = document.getElementById('sm-custom-pick-label');
+    cLbl.textContent = smSelectionDraft.customMode === 'selected' ? (cSel + ' / ' + cAll.length) : ('All (' + cAll.length + ')');
+    cLbl.className = 'badge ' + (smSelectionDraft.customMode === 'selected' ? 'badge-primary' : 'badge-neutral');
+
+    const sAll = (state?.defaultSublink || []).map(x => x.trim()).filter(Boolean);
+    const sSel = smSelectionDraft.subMode === 'selected'
+        ? sAll.filter(x => smSelectionDraft.selectedSubs.includes(x)).length
+        : sAll.length;
+    const sLbl = document.getElementById('sm-sublink-pick-label');
+    sLbl.textContent = smSelectionDraft.subMode === 'selected' ? (sSel + ' / ' + sAll.length) : ('All (' + sAll.length + ')');
+    sLbl.className = 'badge ' + (smSelectionDraft.subMode === 'selected' ? 'badge-primary' : 'badge-neutral');
+}
+
+function syncSourcePickerCount() {
+    const boxes = Array.from(document.querySelectorAll('#sp-list input[type="checkbox"]'));
+    const checked = boxes.filter(b => b.checked).length;
+    document.getElementById('sp-count').textContent = checked + ' / ' + boxes.length;
+}
+
+window.toggleAllSourcePicker = (checked) => {
+    document.querySelectorAll('#sp-list input[type="checkbox"]').forEach(b => {
+        if (!b.closest('.dedupe-occ').classList.contains('hidden')) b.checked = checked;
+    });
+    syncSourcePickerCount();
+};
+
+document.getElementById('sp-search').addEventListener('input', (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    document.querySelectorAll('#sp-list .dedupe-occ').forEach(row => {
+        row.classList.toggle('hidden', !!q && !row.dataset.search.includes(q));
+    });
+});
+
+window.openSourcePicker = (kind) => {
+    spKind = kind;
+    const isCustom = kind === 'custom';
+    const allItems = (isCustom ? (state.customServers || []) : (state.defaultSublink || [])).map(x => x.trim()).filter(Boolean);
+    if (!allItems.length) return toast(isCustom ? 'No custom servers added in Sources tab yet' : 'No external sub links added in Sources tab yet', 'info');
+
+    document.getElementById('sp-title').textContent = isCustom ? 'Select Custom Servers' : 'Select External Sub Links';
+    document.getElementById('sp-subtitle').textContent = 'Choose which entries to include in this subscription';
+    document.getElementById('sp-search').value = '';
+
+    const isSelectedMode = isCustom ? smSelectionDraft.customMode === 'selected' : smSelectionDraft.subMode === 'selected';
+    const selSet = new Set(isCustom ? smSelectionDraft.selectedCustom : smSelectionDraft.selectedSubs);
+
+    const listEl = document.getElementById('sp-list');
+    listEl.innerHTML = '';
+    allItems.forEach((raw, idx) => {
+        let label = raw;
+        if (isCustom) {
+            const p = parseServerLink(raw);
+            if (p) label = (p.protocol ? p.protocol.toUpperCase() + ' · ' : '') + (p.name || p.host || p.address || raw) + (p.host && p.name ? ' (' + p.host + ')' : '');
+        }
+        const checked = !isSelectedMode || selSet.has(raw);
+        const row = document.createElement('label');
+        row.className = 'dedupe-occ';
+        row.dataset.search = (label + ' ' + raw).toLowerCase();
+        row.innerHTML =
+            '<div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">' +
+                '<input type="checkbox" ' + (checked ? 'checked' : '') + '>' +
+                '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(label) + '</span>' +
+            '</div>';
+        const cb = row.querySelector('input');
+        cb.dataset.raw = raw;
+        cb.addEventListener('change', syncSourcePickerCount);
+        listEl.appendChild(row);
+    });
+    syncSourcePickerCount();
+    openModal('source-picker-modal');
+};
+
+window.applySourcePicker = () => {
+    const boxes = Array.from(document.querySelectorAll('#sp-list input[type="checkbox"]'));
+    const checkedVals = boxes.filter(b => b.checked).map(b => b.dataset.raw);
+    const allChecked = checkedVals.length === boxes.length;
+    if (spKind === 'custom') {
+        smSelectionDraft.customMode = allChecked ? 'all' : 'selected';
+        smSelectionDraft.selectedCustom = allChecked ? [] : checkedVals;
+    } else {
+        smSelectionDraft.subMode = allChecked ? 'all' : 'selected';
+        smSelectionDraft.selectedSubs = allChecked ? [] : checkedVals;
+    }
+    updateSmSelectionLabels();
+    closeModal('source-picker-modal');
+};
 
 function resizeSubPoolBox(id) {
     const tx = document.getElementById(id);
@@ -4528,6 +4952,8 @@ document.getElementById('sm-coreType').addEventListener('change', syncSubModalVi
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
 bindPoolOverrideEvents('sm', syncSubModalVisibility);
 
 document.getElementById('sm-echPreset').addEventListener('change', (e) => {
@@ -4591,6 +5017,12 @@ window.openSubModal = (idx = -1) => {
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
     renderSubPortChecks(sub.customPortsTLS || [], sub.customPortsNoTLS || []);
+    smSelectionDraft = {
+        customMode: sub.customServerMode === 'selected' ? 'selected' : 'all',
+        selectedCustom: [...(sub.selectedCustomServers || [])],
+        subMode: sub.subLinksMode === 'selected' ? 'selected' : 'all',
+        selectedSubs: [...(sub.selectedSubLinks || [])]
+    };
     ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(id => document.getElementById(id).classList.remove('expanded'));
     ['sm-expand-ip', 'sm-expand-worker', 'sm-expand-pages'].forEach(id => { document.getElementById(id).textContent = 'Expand'; });
 
@@ -4606,6 +5038,10 @@ function collectSubFromModal() {
         customPortsTLS: Array.from(document.querySelectorAll('#sm-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
         customPortsNoTLS: Array.from(document.querySelectorAll('#sm-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
     };
+    out.customServerMode = smSelectionDraft.customMode;
+    out.selectedCustomServers = smSelectionDraft.customMode === 'selected' ? [...smSelectionDraft.selectedCustom] : [];
+    out.subLinksMode = smSelectionDraft.subMode;
+    out.selectedSubLinks = smSelectionDraft.subMode === 'selected' ? [...smSelectionDraft.selectedSubs] : [];
     Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
         const raw = document.getElementById('sm-' + k).value;
         out[k] = k === 'extraServers' ? raw : raw.trim();
@@ -4863,6 +5299,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-allowInsecure').checked = true;
         document.getElementById('qc-randomizeSniPrefix').checked = true;
         document.getElementById('qc-randomizeHeaders').checked = true;
+        document.getElementById('qc-autoFlag').checked = true;
         document.getElementById('qc-ipPoolMode').value = 'global';
         document.getElementById('qc-customIpList').value = '';
         document.getElementById('qc-domainsMode').value = 'global';
@@ -4932,6 +5369,7 @@ window.runQuickConvert = async () => {
         allowInsecure: document.getElementById('qc-allowInsecure').checked,
         randomizeSniPrefix: document.getElementById('qc-randomizeSniPrefix').checked,
         randomizeHeaders: document.getElementById('qc-randomizeHeaders').checked,
+        autoFlag: document.getElementById('qc-autoFlag').checked,
         ipPoolMode: document.getElementById('qc-ipPoolMode').value,
         customIpList: splitPoolEntries(document.getElementById('qc-customIpList').value),
         domainsMode: document.getElementById('qc-domainsMode').value,
@@ -4982,6 +5420,7 @@ function renderQcResults(data) {
     data.items.forEach((item, idx) => {
         const row = document.createElement('div');
         row.className = 'qc-item';
+        const geoBtnLabel = item.geo?.flag ? item.geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
         row.innerHTML =
             '<div class="qc-item-info">' +
                 '<div class="qc-item-tag"></div>' +
@@ -4993,11 +5432,25 @@ function renderQcResults(data) {
                 '</div>' +
             '</div>' +
             '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
+                '<button class="btn btn-sm btn-icon qc-geo-btn" type="button" title="Server IP &amp; Country">' + geoBtnLabel + '</button>' +
                 '<button class="btn btn-sm btn-soft qc-copy-btn" type="button">Copy</button>' +
                 '<button class="btn btn-sm qc-b64-btn" type="button">Base64</button>' +
                 '<button class="btn btn-sm btn-icon qc-qr-btn" type="button" title="QR Code"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h3v3h-3v-3zm4 0h3v3h-3v-3zm-4 4h3v3h-3v-3zm4 0h3v3h-3v-3z"/></svg></button>' +
             '</div>';
         row.querySelector('.qc-item-tag').textContent = item.tag;
+        row.querySelector('.qc-geo-btn').onclick = async () => {
+            if (item.geo?.ip) return openGeoModal(item.tag, item.originHost, item.geo);
+            try {
+                const r = await fetch(ADMIN_PATH + '/geo-lookup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ hosts: [item.originHost] })
+                });
+                const d = await r.json();
+                item.geo = d.results?.[String(item.originHost || '').replace(/[\\[\\]]/g, '')] || null;
+                openGeoModal(item.tag, item.originHost, item.geo);
+            } catch (e) { toast('Geo lookup error: ' + e.message, 'error'); }
+        };
         row.querySelector('.qc-copy-btn').onclick = () => copyText(item.plain);
         row.querySelector('.qc-b64-btn').onclick = () => copyText(item.base64);
         row.querySelector('.qc-qr-btn').onclick = () => openQrModal(item.tag, item.uri, item.protocol.toUpperCase() + ' · ' + item.server + ':' + item.port);
