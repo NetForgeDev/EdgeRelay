@@ -113,10 +113,9 @@ Create as many independent subscription endpoints as needed, each with its own U
 6. Go to **Deployments** and **Retry deployment** so the KV binding takes effect.
 
 #### Method 2: Direct Upload
-1. Download [`worker.js`](./worker.js) and rename it to **`_worker.js`**.
-2. Place `_worker.js` inside a new folder (or zip it).
-3. In Cloudflare Dashboard, go to **Workers & Pages** → **Create** → **Pages** → **Upload assets**, upload the folder/zip, and deploy.
-4. Go to **Settings** → **Bindings**, add the KV namespace with variable name **`KV`**, and redeploy.
+1. Download **`_worker.zip`** directly from the latest [Releases](https://github.com/NetForgeDev/EdgeRelay/releases) page (or download [`worker.js`](./worker.js), rename it to **`_worker.js`**, and compress it into a `.zip` file).
+2. In Cloudflare Dashboard, go to **Workers & Pages** → **Create** → **Pages** → **Upload assets**, upload `_worker.zip`, and deploy.
+3. Go to **Settings** → **Bindings**, add the KV namespace with variable name **`KV`**, and redeploy.
 
 ---
 

@@ -113,10 +113,9 @@
 6. به تب **Deployments** رفته و آخرین دیپلوی را **Retry deployment** بزنید تا اتصال KV اعمال شود.
 
 #### شیوه دوم: آپلود مستقیم (Direct Upload)
-1. فایل [`worker.js`](./worker.js) را دانلود کرده و نام آن را به **`_worker.js`** تغییر دهید.
-2. آن را در یک پوشه قرار دهید (یا به `.zip` تبدیل کنید).
-3. در داشبورد کلودفلر به **Workers & Pages** ← **Create** ← **Pages** ← **Upload assets** رفته، فایل را آپلود و دیپلوی کنید.
-4. از **Settings** ← **Bindings** متغیر `KV` را متصل کرده و مجدداً Deploy کنید.
+1. فایل **`_worker.zip`** را مستقیماً از بخش [Releases](https://github.com/NetForgeDev/EdgeRelay/releases) دانلود کنید (یا فایل [`worker.js`](./worker.js) را به **`_worker.js`** تغییر نام داده و فشرده کنید).
+2. در داشبورد کلودفلر به **Workers & Pages** ← **Create** ← **Pages** ← **Upload assets** رفته، فایل `_worker.zip` را آپلود و دیپلوی کنید.
+3. از **Settings** ← **Bindings** متغیر `KV` را متصل کرده و مجدداً Deploy کنید.
 
 ---
 
