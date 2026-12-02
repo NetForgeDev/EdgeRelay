@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.6.0';
+const APP_VERSION = 'v1.7.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -50,7 +50,9 @@ const BASE_SUB_DEFAULTS = {
     customServerMode: 'all',
     selectedCustomServers: [],
     subLinksMode: 'all',
-    selectedSubLinks: []
+    selectedSubLinks: [],
+    proxyAuthMode: 'inherit',
+    proxyAuthToken: ''
 };
 
 const toStrArray = (v) => Array.isArray(v)
@@ -73,6 +75,8 @@ const DEFAULT_CONFIG = {
     portListNoTLS: [80, 8080, 8880, 2052, 2082, 2086, 2095],
     defaultWebsite: 'https://www.w3schools.com',
     adminPath: '/panel',
+    enableProxyAuth: false,
+    proxyAuthToken: '',
     csPresets: [
         { id: 'cs_default_1', name: 'Patterniha Default (TLS 1.3 + 1.2)', value: DEFAULT_CS_VALUE }
     ],
@@ -448,7 +452,9 @@ function normalizeSubscription(sub) {
         customServerMode: sub.customServerMode === 'selected' ? 'selected' : 'all',
         selectedCustomServers: toStrArray(sub.selectedCustomServers),
         subLinksMode: sub.subLinksMode === 'selected' ? 'selected' : 'all',
-        selectedSubLinks: toStrArray(sub.selectedSubLinks)
+        selectedSubLinks: toStrArray(sub.selectedSubLinks),
+        proxyAuthMode: ['inherit', 'disabled', 'global', 'custom'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit',
+        proxyAuthToken: cleanStr(sub.proxyAuthToken)
     };
 }
 
@@ -595,6 +601,73 @@ async function signHmac(message, secret) {
     );
     const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
     return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+const hmacKeyCache = new Map();
+
+async function getWsHmacKey(secret) {
+    let key = hmacKeyCache.get(secret);
+    if (!key) {
+        key = await crypto.subtle.importKey(
+            'raw',
+            new TextEncoder().encode('er-ws-auth:' + secret),
+            { name: 'HMAC', hash: 'SHA-256' },
+            false,
+            ['sign']
+        );
+        if (hmacKeyCache.size > 64) hmacKeyCache.clear();
+        hmacKeyCache.set(secret, key);
+    }
+    return key;
+}
+
+async function computeWsSig(scope, nonce, encodedTarget, secret) {
+    const key = await getWsHmacKey(secret);
+    const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${scope}.${nonce}.${encodedTarget}`));
+    let bin = '';
+    const bytes = new Uint8Array(mac);
+    for (let i = 0; i < 9; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function resolveWsPathPrefix(sub, config, encodedTarget) {
+    const mode = sub.proxyAuthMode || 'inherit';
+    let secret = '', scope = '';
+    if (mode === 'custom' && cleanStr(sub.proxyAuthToken)) {
+        secret = cleanStr(sub.proxyAuthToken);
+        scope = 's.' + sub.id;
+    } else if (mode === 'global' || (mode === 'inherit' && config.enableProxyAuth)) {
+        if (cleanStr(config.proxyAuthToken)) {
+            secret = cleanStr(config.proxyAuthToken);
+            scope = 'g';
+        }
+    }
+    if (!secret) return generateRandomToken();
+    const nonce = generateRandomToken(6);
+    const sig = await computeWsSig(scope, nonce, encodedTarget, secret);
+    return `${scope}.${nonce}.${sig}`;
+}
+
+async function verifyWsSegment(firstSeg, encodedTarget, config) {
+    const parts = String(firstSeg || '').split('.');
+    let scope = '', nonce = '', sig = '', secret = '';
+    if (parts[0] === 'g' && parts.length === 3) {
+        scope = 'g'; nonce = parts[1]; sig = parts[2];
+        secret = cleanStr(config.proxyAuthToken);
+    } else if (parts[0] === 's' && parts.length === 4) {
+        const sub = (config.subscriptions || []).find(s => s.id === parts[1] && s.enabled !== false);
+        if (!sub || sub.proxyAuthMode !== 'custom') return false;
+        scope = 's.' + parts[1]; nonce = parts[2]; sig = parts[3];
+        secret = cleanStr(sub.proxyAuthToken);
+    } else {
+        return false;
+    }
+    if (!secret || !nonce || !sig) return false;
+    const expected = await computeWsSig(scope, nonce, encodedTarget, secret);
+    if (sig.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < sig.length; i++) diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
+    return diff === 0;
 }
 
 async function createSessionCookie(password, isHttps) {
@@ -760,7 +833,7 @@ async function lookupGeoBatch(env, ctx, rawHosts) {
 export default {
     async fetch(request, env, ctx) {
         const url = new URL(request.url);
-        if (request.headers.get('Upgrade') === 'websocket') return handleWebSocketProxy(request);
+        if (request.headers.get('Upgrade') === 'websocket') return handleWebSocketProxy(request, env);
         if (!env.KV) return new Response("Server configuration error: KV Namespace 'KV' is not set up.", { status: 500 });
 
         let config;
@@ -1146,7 +1219,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${finalBaseName}`;
                 else parsed.name = `⚡ [${counter}] ${finalBaseName}`;
 
-                const variants = generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, mergedConfig, '', url.hostname, fnfCsValue, fnfFmValue);
+                const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, mergedConfig, '', url.hostname, fnfCsValue, fnfFmValue);
                 if (variants.length) {
                     variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
                     counter++;
@@ -1407,13 +1480,15 @@ function toStandardUri(v) {
     return '';
 }
 
-function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
+async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
     const variants = [];
     const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
     const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
     let rawPath = `${addr}:${parsedServer.port}`;
     if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
-    const finalPath = `/${generateRandomToken()}/${Base64.encode(rawPath)}`;
+    const encodedRawPath = Base64.encode(rawPath);
+    const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
+    const finalPath = `/${pathPrefix}/${encodedRawPath}`;
 
     const useCustomDomains = sub.domainsMode === 'custom';
     const rawWorkerDomains = useCustomDomains ? (sub.customDomainsWorker || []) : (config.domainsWorker || []);
@@ -1677,7 +1752,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
                 else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
 
-                const variants = generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
+                const variants = await generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
                 if (variants.length) { allVariants.push(...variants); counter++; }
             } catch (e) { console.error('Error processing custom server:', e); }
         }
@@ -1724,7 +1799,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
                     const prefix = `🔗 [${subCounter}/${serverCounter}]`;
                     const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
-                    const variants = generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
+                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
                     if (variants.length) { allVariants.push(...variants); serverCounter++; }
                 } catch (e) { console.error('Error processing config item:', e); }
             }
@@ -1760,13 +1835,27 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
     });
 }
 
-async function handleWebSocketProxy(request) {
+async function handleWebSocketProxy(request, env) {
     const url = new URL(request.url);
     const pathSegments = url.pathname.replace(/^\/+/, '').split('/');
     if (!pathSegments[0]) return new Response('Bad Request: Invalid URL path.', { status: 400 });
 
+    const firstSeg = pathSegments[0];
     const encodedTarget = pathSegments[1] || pathSegments[0];
     const additionalPath = pathSegments.length > 2 ? pathSegments.slice(2).join('/') : '';
+
+    if (env?.KV) {
+        let config = null;
+        try { config = await getConfig(env); } catch {}
+        if (config) {
+            const mustVerify = !!config.enableProxyAuth || firstSeg.startsWith('g.') || firstSeg.startsWith('s.');
+            if (mustVerify) {
+                if (pathSegments.length < 2 || !(await verifyWsSegment(firstSeg, encodedTarget, config))) {
+                    return new Response('Forbidden', { status: 403 });
+                }
+            }
+        }
+    }
     let decoded;
     try {
         decoded = Base64.decode(encodedTarget);
@@ -2770,18 +2859,32 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <label class="field-label" for="cfg-newPassword">New Admin Password (leave blank to keep current)</label>
                         <input type="password" id="cfg-newPassword" placeholder="Enter new password...">
                     </div>
+                    <div class="field" style="padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div style="margin-bottom: 10px;">
+                            <label class="switch"><input type="checkbox" id="cfg-enableProxyAuth"> <span>Require Proxy Access Token (Revocable WS Links)</span></label>
+                        </div>
+                        <label class="field-label" for="cfg-proxyAuthToken">Global Proxy Secret Token</label>
+                        <div class="input-group">
+                            <input type="text" id="cfg-proxyAuthToken" class="mono" placeholder="Click Rotate to generate...">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('global')">Rotate</button>
+                            <button class="btn btn-sm" type="button" onclick="copyText(document.getElementById('cfg-proxyAuthToken').value)">Copy</button>
+                        </div>
+                        <div class="hint">Rotating this token invalidates old servers using the Global Token (~30s cache TTL). Normal HTTP visits still load the Fallback Website.</div>
+                    </div>
                 </div>
 
                 <div class="card card-flex">
                     <div class="card-header"><h3 class="card-title">Cache &amp; Maintenance</h3></div>
                     <p class="card-subtitle" style="margin: 0;">Upstream subscription links are cached in Cloudflare KV for 15 minutes (900s) to maximize speed. Clear cache if you updated your upstream links.</p>
-                    <div class="mini-stats">
+                    <div class="mini-stats" style="margin: auto 0; padding: 14px 0; gap: 10px;">
                         <div class="mini-stat"><div class="mini-stat-label">Version</div><div class="mini-stat-val mono">${APP_VERSION}</div></div>
                         <div class="mini-stat"><div class="mini-stat-label">Active Subscriptions</div><div class="mini-stat-val" id="stat-subs">0 / 0</div></div>
                         <div class="mini-stat"><div class="mini-stat-label">Input Sources</div><div class="mini-stat-val" id="stat-sources">0</div></div>
                         <div class="mini-stat"><div class="mini-stat-label">IP / Domain Pool</div><div class="mini-stat-val" id="stat-pool">0</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">Proxy Access Auth</div><div class="mini-stat-val" id="stat-proxy-auth">Open</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">F&amp;F Presets</div><div class="mini-stat-val" id="stat-presets">0 CS · 0 FM</div></div>
                     </div>
-                    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:auto;">
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:auto; padding-top:12px; border-top:1px dashed var(--border);">
                         <button id="clear-cache-btn" class="btn btn-soft" type="button">Clear Subscription Cache Now</button>
                         <button id="check-update-btn" class="btn" type="button" onclick="checkForUpdates(true)">Check for Updates</button>
                     </div>
@@ -2846,6 +2949,24 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <option value="plain">Plain (JSON / Raw URI lines)</option>
                             <option value="base64">Base64 Encoded</option>
                         </select>
+                    </div>
+                </div>
+                <div class="grid-2" style="margin-top: 8px; align-items: end;">
+                    <div class="field">
+                        <label class="field-label">Proxy Access Token</label>
+                        <select id="sm-proxyAuthMode">
+                            <option value="inherit">Inherit Global Setting</option>
+                            <option value="disabled">Disabled (Open — when Global Auth is off)</option>
+                            <option value="global">Use Global Proxy Token</option>
+                            <option value="custom">Custom Token for this Subscription</option>
+                        </select>
+                    </div>
+                    <div id="sm-proxy-token-wrap" class="field hidden">
+                        <label class="field-label">Custom Subscription Token</label>
+                        <div class="input-group">
+                            <input type="text" id="sm-proxyAuthToken" class="mono" placeholder="Click Rotate...">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('sub')">Rotate</button>
+                        </div>
                     </div>
                 </div>
                 <div style="margin-top: 6px;">
@@ -3636,6 +3757,8 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let portListNoTLS = src.portListNoTLS || [];
     let defaultWebsite = src.defaultWebsite || '';
     let adminPath = src.adminPath || '/panel';
+    let enableProxyAuth = !!src.enableProxyAuth;
+    let proxyAuthToken = src.proxyAuthToken || '';
 
     if (readFromDom) {
         const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
@@ -3655,6 +3778,8 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
         defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
         adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+        enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
+        proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
     }
 
     return JSON.stringify({
@@ -3669,6 +3794,8 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         portListNoTLS: portListNoTLS.slice().sort((a, b) => a - b),
         defaultWebsite: String(defaultWebsite).trim(),
         adminPath: String(adminPath).trim() || '/panel',
+        enableProxyAuth: !!enableProxyAuth,
+        proxyAuthToken: String(proxyAuthToken).trim(),
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || []
@@ -4306,9 +4433,15 @@ function updateCounts() {
     document.getElementById('cnt-subs').textContent = subs.length;
     document.getElementById('cnt-sources').textContent = srcTotal;
     document.getElementById('cnt-fnf').textContent = (state.csPresets || []).length + (state.fmPresets || []).length;
+    const csLen = (state.csPresets || []).length;
+    const fmLen = (state.fmPresets || []).length;
+    const customAuthSubs = subs.filter(s => s.proxyAuthMode === 'custom' && s.proxyAuthToken).length;
+    const globalAuthOn = document.getElementById('cfg-enableProxyAuth') ? document.getElementById('cfg-enableProxyAuth').checked : !!state.enableProxyAuth;
     document.getElementById('stat-subs').textContent = activeSubs + ' / ' + subs.length;
     document.getElementById('stat-sources').textContent = srcTotal;
     document.getElementById('stat-pool').textContent = (state.ipList || []).length;
+    document.getElementById('stat-proxy-auth').textContent = globalAuthOn ? 'Global Active' : (customAuthSubs ? 'Per-Sub (' + customAuthSubs + ')' : 'Open');
+    document.getElementById('stat-presets').textContent = csLen + ' CS · ' + fmLen + ' FM';
 }
 
 document.getElementById('sub-search-input').addEventListener('input', () => renderSubscriptions());
@@ -4364,6 +4497,10 @@ function renderSubscriptions() {
             sub.domainsMode === 'custom' ? '<span class="badge badge-info">Custom Domains</span>' : '',
             sub.portsMode === 'custom' ? '<span class="badge badge-info">Custom Ports</span>' : ''
         ].join('');
+        const pMode = sub.proxyAuthMode || 'inherit';
+        const authBadge = (pMode === 'custom' && sub.proxyAuthToken)
+            ? '<span class="badge badge-warning">Custom Token</span>'
+            : ((pMode === 'global' || (pMode === 'inherit' && state.enableProxyAuth)) ? '<span class="badge badge-info">Token Auth</span>' : '');
 
         const modePills = (sub.genModes || []).map(m => '<span class="badge badge-success">' + (modeLabels[m] || m) + '</span>').join('');
         const cTotal = (state.customServers || []).filter(x => x.trim()).length;
@@ -4387,7 +4524,7 @@ function renderSubscriptions() {
                     '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
                 '</div>' +
             '</div>' +
-            '<div class="sub-pills">' + coreBadge + fmtBadge + methodBadge + echBadge + netBadges + fpBadge + modePills + '</div>' +
+            '<div class="sub-pills">' + coreBadge + fmtBadge + methodBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
             '<div class="sub-actions">' +
                 '<div class="sub-actions-left">' +
                     '<button class="btn btn-sm btn-primary" type="button" onclick="openSubModal(' + idx + ')">Edit</button>' +
@@ -4892,6 +5029,7 @@ function syncSubModalVisibility() {
     syncPoolOverrideVisibility('sm');
     document.getElementById('sm-custom-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeCustom').checked);
     document.getElementById('sm-sublink-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeSubLinks').checked);
+    document.getElementById('sm-proxy-token-wrap').classList.toggle('hidden', document.getElementById('sm-proxyAuthMode').value !== 'custom');
     updateSmSelectionLabels();
 }
 
@@ -5052,6 +5190,23 @@ document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVi
 document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-proxyAuthMode').addEventListener('change', () => {
+    if (document.getElementById('sm-proxyAuthMode').value === 'custom' && !document.getElementById('sm-proxyAuthToken').value.trim()) {
+        document.getElementById('sm-proxyAuthToken').value = generateSecureToken(20);
+    }
+    syncSubModalVisibility();
+});
+
+window.rotateProxyToken = (target) => {
+    if (target === 'global') {
+        document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
+        markDirty(true);
+        toast('Global Proxy Token rotated — save changes to apply');
+    } else {
+        document.getElementById('sm-proxyAuthToken').value = generateSecureToken(20);
+        toast('Subscription token rotated — apply & save to revoke old links');
+    }
+};
 bindPoolOverrideEvents('sm', syncSubModalVisibility);
 
 document.getElementById('sm-echPreset').addEventListener('change', (e) => {
@@ -5072,7 +5227,8 @@ const SUB_VAL_DEFAULTS = {
     echConfig: '', echDns: '', echSingboxMode: 'modern',
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
-    headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global'
+    headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
+    proxyAuthMode: 'inherit', proxyAuthToken: ''
 };
 const SUB_BOOL_MAP = [
     ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'],
@@ -5166,6 +5322,12 @@ window.saveSubModal = () => {
     if (sub.portsMode === 'custom' && !sub.customPortsTLS.length && !sub.customPortsNoTLS.length) {
         return toast('Select at least one TLS or No-TLS port in Custom Ports', 'error');
     }
+    if (sub.proxyAuthMode === 'custom' && !sub.proxyAuthToken) {
+        return toast('Generate or enter a Custom Subscription Token', 'error');
+    }
+    if (sub.proxyAuthMode === 'global' && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
+        return toast('Set a Global Proxy Secret Token in General & Security first', 'error');
+    }
     const adminP = document.getElementById('cfg-adminPath').value.trim();
     if (sub.path === adminP) return toast('Subscription path cannot match Admin Path', 'error');
 
@@ -5193,6 +5355,8 @@ function syncNetworkAndSettingsToState() {
     state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
     state.defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
     state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+    state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
+    state.proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
 
     renderIpPoolTextarea();
     document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\\n' : ', ');
@@ -5239,6 +5403,8 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
     document.getElementById('cfg-defaultWebsite').value = state.defaultWebsite || '';
     document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
+    document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
+    document.getElementById('cfg-proxyAuthToken').value = state.proxyAuthToken || '';
 
     renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
@@ -5281,7 +5447,15 @@ function togglePoolChip(inputId, sep, val) {
     renderPoolChips();
 }
 
-['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword'].forEach(id => {
+document.getElementById('cfg-enableProxyAuth').addEventListener('change', (e) => {
+    if (e.target.checked && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
+        document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
+    }
+    markDirty(true);
+    updateCounts();
+    renderSubscriptions();
+});
+['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'cfg-ipList') commitIpPoolTextareaToState();
         if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) {
@@ -5664,6 +5838,9 @@ window.checkForUpdates = async (manual = false) => {
 
 async function saveAll() {
     syncNetworkAndSettingsToState();
+    if (state.enableProxyAuth && !state.proxyAuthToken) {
+        return toast('Generate or enter a Global Proxy Secret Token before saving', 'error');
+    }
     const payload = {
         ...state,
         customServers: (state.customServers || []).map(x => x.trim()).filter(Boolean),
