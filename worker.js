@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.7.0';
+const APP_VERSION = 'v1.7.1';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -5451,6 +5451,7 @@ document.getElementById('cfg-enableProxyAuth').addEventListener('change', (e) =>
     if (e.target.checked && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
         document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
     }
+    state.enableProxyAuth = e.target.checked;
     markDirty(true);
     updateCounts();
     renderSubscriptions();
@@ -5483,10 +5484,10 @@ async function loadConfig() {
 
 function applyStateToUi() {
     document.getElementById('cfg-newPassword').value = '';
+    renderNetworkAndSettings();
     updateCounts();
     renderSubscriptions();
     renderSources();
-    renderNetworkAndSettings();
     renderPresets();
     markDirty(false);
     populateQcSelects();
