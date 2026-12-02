@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.5.0';
+const APP_VERSION = 'v1.6.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -1084,7 +1084,49 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             const { rawInput, options, draftConfig } = await request.json();
             const mergedConfig = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
             const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
-            const { tunnelable, skippedCount } = parseConfigSource(rawInput);
+            const parsedDirect = parseConfigSource(rawInput);
+            const rawTunnelable = [...parsedDirect.tunnelable];
+            let skippedCount = parsedDirect.skippedCount;
+            let fetchedSubsCount = 0;
+            let failedSubsCount = 0;
+
+            const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
+            if (uniqueSubLinks.length) {
+                const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
+                    const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
+                    try {
+                        const cached = await env.KV.get(cacheKey);
+                        if (cached) return cached;
+                    } catch {}
+                    try {
+                        const resp = await fetchWithTimeout(subLink, 2500);
+                        if (!resp.ok) return null;
+                        const txt = await resp.text();
+                        ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
+                        return txt;
+                    } catch { return null; }
+                }));
+                for (const body of fetched) {
+                    if (!body) { failedSubsCount++; continue; }
+                    fetchedSubsCount++;
+                    const subRes = parseConfigSource(body);
+                    rawTunnelable.push(...subRes.tunnelable);
+                    skippedCount += subRes.skippedCount;
+                }
+            }
+
+            const dedupe = options?.dedupe !== false;
+            const seenServers = new Set();
+            const tunnelable = [];
+            let dedupedCount = 0;
+            for (const item of rawTunnelable) {
+                const { parsed, type } = item;
+                const uuid = type === 'trojan' ? parsed.password : parsed.id;
+                const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+                if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
+                seenServers.add(dupKey);
+                tunnelable.push(item);
+            }
 
             const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(mergedConfig, optSub);
             const autoFlag = options?.autoFlag !== false;
@@ -1122,6 +1164,9 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             return new Response(JSON.stringify({
                 tunnelableCount: tunnelable.length,
                 skippedCount,
+                dedupedCount,
+                fetchedSubsCount,
+                failedSubsCount,
                 convertedCount: allVariants.length,
                 coreType: isSingbox ? 'singbox' : 'xray',
                 plainAll,
@@ -1469,62 +1514,114 @@ function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6Lis
     return variants;
 }
 
-function parseConfigSource(rawText) {
+function extractOutboundFromJson(out) {
+    if (!out || typeof out !== 'object') return { status: 'ignore' };
+    if (out.type) {
+        if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
+        if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws' && !out.tls?.reality?.enabled) {
+            const parsed = {
+                add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
+                path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
+                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
+            };
+            if (out.type === 'vmess') parsed.ps = out.tag || '';
+            else parsed.name = out.tag || '';
+            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
+        }
+        return { status: 'skip' };
+    }
+    if (out.protocol) {
+        if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
+        const stream = out.streamSettings || {};
+        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
+            const ws = stream.wsSettings || {};
+            const tlsSet = stream.tlsSettings || {};
+            const target = out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0];
+            const cred = out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id;
+            if (!target?.address || !target?.port || !cred) return { status: 'skip' };
+            const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
+            const parsed = {
+                add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
+                path: ws.path || '', host, tls: stream.security === 'tls', sni: tlsSet.serverName || host || '', net: 'ws', type: 'ws'
+            };
+            if (out.protocol === 'vmess') parsed.ps = out.tag || '';
+            else parsed.name = out.tag || '';
+            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
+        }
+        return { status: 'skip' };
+    }
+    return { status: 'ignore' };
+}
+
+function parseConfigSource(rawText, depth = 0) {
     let text = String(rawText || '').trim();
-    if (text && /^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{')) {
+    if (text && /^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
         try {
             const decoded = Base64.decode(text);
-            if (decoded.includes('://') || decoded.startsWith('{')) text = decoded;
+            if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) text = decoded.trim();
         } catch {}
     }
 
     const tunnelable = [];
+    const subLinks = [];
     let skippedCount = 0;
-    let isSingboxJson = false;
+    let isJsonInput = false;
 
     try {
-        if (text.startsWith('{')) {
+        if (text.startsWith('{') || text.startsWith('[')) {
             const json = JSON.parse(text);
-            if (Array.isArray(json?.outbounds)) {
-                isSingboxJson = true;
-                for (const out of json.outbounds) {
-                    if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) continue;
-                    if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws') {
-                        const parsed = {
-                            add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
-                            path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
-                            tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
-                        };
-                        if (out.type === 'vmess') parsed.ps = out.tag || '';
-                        else parsed.name = out.tag || '';
-                        tunnelable.push({ parsed: cleanParsedServer(parsed), type: out.type });
-                    } else skippedCount++;
+            const list = Array.isArray(json) ? json : (Array.isArray(json?.outbounds) ? json.outbounds : ((json?.type || json?.protocol) ? [json] : null));
+            if (list) {
+                isJsonInput = true;
+                for (const out of list) {
+                    const res = extractOutboundFromJson(out);
+                    if (res.status === 'ok') tunnelable.push(res.item);
+                    else if (res.status === 'skip') skippedCount++;
                 }
             }
         }
     } catch {}
 
-    if (!isSingboxJson && text) {
-        for (const line of text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
-            try {
-                let parsed, type;
-                if (line.startsWith('vmess://')) {
-                    parsed = cleanParsedServer(JSON.parse(Base64.decode(line.replace('vmess://', ''))));
-                    type = 'vmess';
-                } else if (line.startsWith('vless://') || line.startsWith('trojan://')) {
-                    parsed = decodeUriConfig(line);
-                    type = parsed.protocol;
-                } else {
-                    if (/^[a-z0-9+.-]+:\/\//i.test(line)) skippedCount++;
-                    continue;
-                }
-                if ((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) {
-                    tunnelable.push({ parsed, type });
-                } else skippedCount++;
-            } catch { skippedCount++; }
+    if (!isJsonInput && text) {
+        for (const rawLine of text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
+            if (/^https?:\/\/\S+$/i.test(rawLine)) {
+                subLinks.push(rawLine);
+                continue;
+            }
+            const protoMatch = rawLine.match(/(vmess|vless|trojan):\/\/.+$/i);
+            if (protoMatch) {
+                const link = protoMatch[0].replace(/[`"'<>]+$/, '').trim();
+                try {
+                    let parsed, type;
+                    if (link.toLowerCase().startsWith('vmess://')) {
+                        parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
+                        type = 'vmess';
+                    } else {
+                        parsed = decodeUriConfig(link);
+                        type = parsed.protocol;
+                    }
+                    if (((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) && parsed.security !== 'reality') {
+                        tunnelable.push({ parsed, type });
+                    } else skippedCount++;
+                } catch { skippedCount++; }
+                continue;
+            }
+            if (depth < 2 && !rawLine.includes(' ') && /^[A-Za-z0-9+/\-_]{20,}={0,2}$/.test(rawLine)) {
+                try {
+                    const decoded = Base64.decode(rawLine);
+                    if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
+                        const subRes = parseConfigSource(decoded, depth + 1);
+                        tunnelable.push(...subRes.tunnelable);
+                        subLinks.push(...subRes.subLinks);
+                        skippedCount += subRes.skippedCount;
+                        continue;
+                    }
+                } catch {}
+            }
+            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) skippedCount++;
         }
     }
-    return { tunnelable, skippedCount };
+    return { tunnelable, skippedCount, subLinks };
 }
 
 function formatVariantsOutput(allVariants, sub) {
@@ -2265,7 +2362,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <div class="card-header">
                     <div>
                         <h3 class="card-title">Input Server(s)</h3>
-                        <div class="card-subtitle">Supports VLESS, VMess, Trojan URIs, Base64 subscriptions, or Sing-box JSON (non-WS configs are skipped)</div>
+                        <div class="card-subtitle">Supports VLESS/VMess/Trojan URIs, subscription URLs (http/https), Base64, Sing-box &amp; Xray JSON (non-WS skipped)</div>
                     </div>
                     <div class="backup-tools">
                         <select id="qc-preset-select" style="width: 210px; height: 30px; padding: 4px 10px; font-size: 12px;">
@@ -2275,7 +2372,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     </div>
                 </div>
                 <div class="field">
-                    <textarea id="qc-input" class="mono" style="min-height: 130px;" placeholder="vless://...&#10;vmess://...&#10;trojan://..."></textarea>
+                    <textarea id="qc-input" class="mono" style="min-height: 130px;" placeholder="vless://...&#10;vmess://...&#10;trojan://...&#10;https://example.com/sub"></textarea>
                 </div>
                 <div class="divider-row">
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
@@ -2364,6 +2461,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <label class="switch"><input type="checkbox" id="qc-allowInsecure" checked> <span>Allow Insecure</span></label>
                         <label class="switch"><input type="checkbox" id="qc-randomizeSniPrefix" checked> <span>Random SNI</span></label>
                         <label class="switch"><input type="checkbox" id="qc-randomizeHeaders" checked> <span>Random DPI Headers</span></label>
+                        <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicates</span></label>
                     </div>
                     <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
                         <div class="modal-section-title" style="margin-bottom: 8px;">Network &amp; Pools Override</div>
@@ -5300,6 +5398,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-randomizeSniPrefix').checked = true;
         document.getElementById('qc-randomizeHeaders').checked = true;
         document.getElementById('qc-autoFlag').checked = true;
+        document.getElementById('qc-dedupe').checked = true;
         document.getElementById('qc-ipPoolMode').value = 'global';
         document.getElementById('qc-customIpList').value = '';
         document.getElementById('qc-domainsMode').value = 'global';
@@ -5370,6 +5469,7 @@ window.runQuickConvert = async () => {
         randomizeSniPrefix: document.getElementById('qc-randomizeSniPrefix').checked,
         randomizeHeaders: document.getElementById('qc-randomizeHeaders').checked,
         autoFlag: document.getElementById('qc-autoFlag').checked,
+        dedupe: document.getElementById('qc-dedupe').checked,
         ipPoolMode: document.getElementById('qc-ipPoolMode').value,
         customIpList: splitPoolEntries(document.getElementById('qc-customIpList').value),
         domainsMode: document.getElementById('qc-domainsMode').value,
@@ -5406,9 +5506,12 @@ window.runQuickConvert = async () => {
 function renderQcResults(data) {
     const card = document.getElementById('qc-results-card');
     card.classList.remove('hidden');
-    document.getElementById('qc-stats').textContent =
-        data.convertedCount + ' converted from ' + data.tunnelableCount + ' tunnelable WS server(s)' +
-        (data.skippedCount ? ' · ' + data.skippedCount + ' non-WS/unsupported skipped' : '');
+    const parts = [data.convertedCount + ' converted from ' + data.tunnelableCount + ' tunnelable WS server(s)'];
+    if (data.fetchedSubsCount) parts.push(data.fetchedSubsCount + ' sub(s) fetched');
+    if (data.failedSubsCount) parts.push(data.failedSubsCount + ' sub(s) failed');
+    if (data.dedupedCount) parts.push(data.dedupedCount + ' duplicate(s) removed');
+    if (data.skippedCount) parts.push(data.skippedCount + ' non-WS/unsupported skipped');
+    document.getElementById('qc-stats').textContent = parts.join(' · ');
     document.getElementById('qc-all-output').value = data.plainAll || '';
 
     const list = document.getElementById('qc-items-list');

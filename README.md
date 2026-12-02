@@ -61,7 +61,7 @@ Create as many independent subscription endpoints as needed, each with its own U
 - **Backup & Restore:** Export/import JSON configuration files locally and manage up to 10 snapshots in Cloudflare KV (passwords excluded).
 
 ### 7. Quick Convert (Instant Server Converter)
-- Paste single or multiple links (`VMess`, `VLESS`, `Trojan`, Base64, or Sing-box JSON) to automatically isolate tunnelable WebSocket servers from non-WS configs.
+- Paste single or multiple links (`VMess`, `VLESS`, `Trojan`, `http/https` subscription URLs, Base64, Sing-box JSON, or Xray JSON) to automatically isolate tunnelable WebSocket servers, deduplicate entries, and auto-prefix country flags.
 - Convert instantly using default settings, any existing subscription preset, or per-conversion **Network & Pools** overrides, with Plain, Base64, and QR outputs both in bulk and per server.
 
 ---
