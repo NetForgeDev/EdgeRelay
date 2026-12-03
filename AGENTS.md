@@ -1,0 +1,102 @@
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v1.8.1)
+
+This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
+It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
+1. A **WebSocket Reverse Proxy** relaying `VMess`, `VLESS`, and `Trojan` (`ws`) traffic through Cloudflare's edge network to hide origin IPs.
+2. A **Multi-Profile Subscription Engine** generating independent **Sing-box (JSON)** and **Xray (URI / Patterniha F&F)** endpoints.
+3. An instant **Quick Server Converter** supporting raw URIs, Base64, Sing-box JSON, Xray JSON, and `http/https` subscription URLs.
+4. A **Zero-CDN Self-Contained Web Admin Panel** with GeoIP provider management, offline QR generation, and KV/JSON backup management.
+
+---
+
+## 1. Repository Structure
+- `worker.js` — Entire Worker backend + embedded HTML/CSS/JS Admin Panel (must remain a single self-contained file for direct Workers deployment and Pages `_worker.js` packaging).
+- `assets/logo.svg` — Official **Edge Bridge** vector emblem.
+- `.github/workflows/release.yml` — Automated release on `v*` tag push: copies `worker.js` → `_worker.js`, zips `_worker.js` into `_worker.zip` (for Cloudflare Pages Direct Upload), extracts annotated tag notes via Python 3 (stripping `-----BEGIN (SSH|PGP|X509) SIGNATURE-----` even if concatenated without a trailing newline), and publishes `worker.js` + `_worker.zip`.
+- `README.md`, `README.fa.md`, `LICENSE` (GNU AGPL-3.0).
+
+---
+
+## 2. Cloudflare KV Keys & Caching Strategy
+Binding name MUST remain `env.KV`:
+- `worker_config` — Full config stored as `Base64(JSON)`. Cached in isolate RAM (`cachedConfig`, `CACHE_TTL = 30000ms`) for near-zero runtime overhead.
+- `sub_cache:<Base64(url)>` — External subscription cache (`expirationTtl: 900`, 15 min).
+- `gh_update_cache` — GitHub latest release cache (`UPDATE_CACHE_TTL = 14400`, 4 hours; 15 min backoff on 403/429; 60s manual re-check cooldown).
+- `edgerelay_backups` — Single key holding up to 10 KV snapshots (excludes `adminPassword`).
+- `geo_cache_map` — Single compact JSON map (capped at 500 entries, 7-day TTL per entry) so batch GeoIP lookups use 1 KV read + 1 KV write instead of N writes.
+
+---
+
+## 3. Request Routing (`export default.fetch`)
+Requests are routed strictly in this order:
+1. **`Upgrade: websocket` → `handleWebSocketProxy(request, env)`:**
+   - Path structure: `/<prefix>/<Base64(host:port[/path])>[/additionalPath]`.
+   - Enforces **Stealth Base62 HMAC Proxy Auth** when `config.enableProxyAuth` is enabled OR when subscription-level auth is configured and `firstSeg.length >= 21`. Returns `403` on invalid/revoked tokens.
+   - Strips `pathSegments[0]`, decodes target, and forwards WS stream to origin (`0%` throughput impact; `<0.2ms` warm handshake overhead via isolate-cached `CryptoKey` in `hmacKeyCache`).
+2. **Admin Panel (`config.adminPath`, default `/panel`) → `handleAdminPanel(...)`:**
+   - Authenticated via stateless **HMAC-SHA256 `HttpOnly` cookie (`cf_sub_auth`)** signed with `config.adminPassword` (password rotation invalidates all old sessions).
+   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup`, `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`.
+3. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
+   - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath` (no `/64` or `/raw` URL suffixes; each profile defines its own `coreType` and `outputFormat`). Optional `?sublink=` query param supported.
+   - Response headers ALWAYS include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url: GITHUB_REPO_URL`, and `Support-Url: GITHUB_REPO_URL` (mandatory attribution — do NOT make GitHub URL headers removable).
+4. **Fallback Masquerade Website:** Any unmatched normal HTTP request is proxied to `config.defaultWebsite` (never affected by Proxy Access Token).
+
+---
+
+## 4. Core Backend Subsystems (`worker.js`)
+- **Config Normalization & Migration:** `BASE_SUB_DEFAULTS`, `DEFAULT_GEO_PROVIDERS`, `DEFAULT_CONFIG`, `normalizeSubscription`, `normalizeGeoProvider`, `migrateLegacyConfig`, `toStrArray`, `toPortArray`.
+- **Stealth Base62 Proxy Access Token (DPI-Resistant):**
+  - Functions: `bytesToBase62`, `base62ToBytes`, `subScopeTagBytes`, `getWsHmacKey`, `computeWsHmac8`, `resolveWsPathPrefix`, `verifyWsSegment`.
+  - Packet format: `[nonce (6B, byte0 != 0) || maskedScopeTag (2B XOR SHA256(nonce)[0..1]) || hmac8 (8B over nonce+scopeTag+encodedTarget) || randomPad (0..5B)]` → pure `[0-9A-Za-z]` Base62 (`21–29` chars). Zero fixed prefixes, zero dots, variable length.
+  - Supports 4 per-subscription modes: `inherit`, `disabled`, `global`, `custom` (disabling/deleting a custom-token sub revokes its links).
+- **Universal Config Parser:**
+  - `extractOutboundFromJson` (Sing-box & Xray/V2Ray JSON, single outbound or array) + `parseConfigSource` (raw URIs, whole/per-line Base64, mixed lines, `http/https` subLinks). Strictly filters WebSocket (`ws`) configs and rejects `reality` / non-WS protocols.
+- **Address & Variant Engine:**
+  - `addressSelector` (IPv4, IPv4 CIDR, IPv6, IPv6 CIDR via `BigInt`, domains).
+  - `resolveSubResources` (supports Global or per-subscription Custom `ipPoolMode`, `domainsMode`, `portsMode`; Pages domains excluded from No-TLS).
+  - `formatVariantsOutput`, `toSingboxOutbound` + `buildSingboxDnsBlock` (`modern` Sing-box 1.12–1.14+ typed DNS + `domain_resolver`, `legacy` 1.10–1.11, `outbound_only`), `buildXrayUriParams` + `toStandardUri` + `buildXrayEchValue` (Xray `ech=domain+dns`, Patterniha F&F `cs`/`fm`/`fp=unsafe`/`headerType=none`).
+- **GeoIP Provider Chain & 50-Subrequest Protection:**
+  - `resolveHostToIp` (Cloudflare DoH JSON `A`/`AAAA`), `extractGeoResult` (auto-detects `country_code`/`countryCode`/`country`/`ip`/`flag` + custom dot-path mapping), `buildProviderUrl` (`{ip}` vs `{query}`), `queryGeoProvider` (`single_get`, `single_post`, `batch_countryis`, `batch_ipapi`), `lookupGeoBatch`.
+  - Tracks a subrequest budget (`maxBudget = 38`) to stay safely under Cloudflare Workers Free Plan's **50-subrequest limit**. Skips DoH when providers only use `{query}`. Unresolved overflow hosts are returned in `pendingGeoHosts` and hydrated in 15-host client-side chunks via `POST /geo-lookup`.
+
+---
+
+## 5. Admin Panel UI Architecture (`getAdminPanelHtml`)
+Six top-level tabs:
+1. **Subscriptions:** Search bar, profile cards (Copy URL with `#Name`, offline QR Code modal, Live Preview, Duplicate, Delete), rich modal editor with selective source picker (`#source-picker-modal`, matched by entry string not index), Fragment/F&F method, ECH+DNS, Proxy Access Token, Random Path generator, and Network & Pools Override.
+2. **Quick Convert:** Universal input (URIs, Base64, Sing-box/Xray JSON, up to 15 `http/https` subLinks), visible `Auto Country Flag` toggle (default ON), collapsible Settings (`Remove Duplicates`, `Extra Servers`, Network & Pools Override, load preset from any Subscription), automatic 15-host GeoIP chunk hydration, bulk & per-item Copy/Base64/QR/Geo Inspect.
+3. **Sources:** Custom Servers (WS) & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`), visual WS server editor, Bulk import, per-row GeoIP inspect + prepend flag, and batch **Auto Flag** (with confirm modal + skips servers already starting with a flag emoji `0x1F1E6–0x1F1FF`).
+4. **Network & Pools:** IP/CIDR/Domain Pool (live `All / IPv4 / IPv6 / Domains` filter preserving hidden items & order), `Sep: ,` / `Sep: ↵` toggle, `Expand/Collapse`, `+ Add` modal (with optional duplicate skip), interactive **Duplicate Manager (`Dups` → `#dedupe-modal`)** across all 9 global & override pools, Worker/Pages domains, compact port grids, interactive ALPN/FP toggle chips.
+5. **F&F Presets:** Cipher Suites (`cs`) & Final Masks (`fm`) library (collapsible > 4 items, `Fragment v1` & `v2` defaults, live JSON validator + Format/Minify).
+6. **General & Security:** Fallback Masquerade URL, randomizable Admin Panel Path, password change, Proxy Access Token (`Require` toggle + `Rotate`/`Copy`), 6-tile live System Overview, Clear Sub Cache + Update Checker, **GeoIP API Providers** (priority `↑`/`↓`, live `Test`, `Clear Geo Cache`, `Reset Defaults`), and **Backup & Restore** (local JSON Export/Import + up to 10 KV Snapshots).
+
+Other built-in UI components:
+- **Pure-SVG Offline QR Engine** (`generateQrSvg`, ISO/IEC 18004 Versions 1–40, PNG & SVG download).
+- **Smart `Unsaved Changes` + `Discard`** (`buildComparableSnapshot` compares live DOM + `state` against `savedComparable`; manual reverts clear dirty state automatically).
+- **Unified Confirm Modal** (`confirmDelete` with `danger`/`primary`/`warning` variants; never use native `confirm()`/`prompt()`).
+- **Stacked Modal Scroll Lock** (`openModal`/`closeModal` + `syncBodyScrollLock()`).
+
+---
+
+## 6. Strict Engineering & Editing Constraints (DO NOT VIOLATE)
+1. **Single-File & Zero-CDN:** Keep everything inside `worker.js`. NEVER add external CSS, JS, fonts, or external QR APIs.
+2. **Template Literal Escaping (CRITICAL):** `getAdminPanelHtml` returns a server-side backtick template literal `` `...` ``:
+   - NEVER use `${...}` inside client `<script>` (use `+` concatenation).
+   - NEVER use literal backticks `` ` `` inside client JS (use `\x60`).
+   - ALWAYS double-escape backslashes in client strings/regexes (`\\n`, `\\r`, `\\\\`, `\\[`, `\\]`).
+3. **Schema Compatibility:** Any new config/subscription/provider field MUST be added to `DEFAULT_CONFIG`/`BASE_SUB_DEFAULTS`, normalized in `normalizeSubscription`/`normalizeGeoProvider`/`migrateLegacyConfig`, and included in `buildComparableSnapshot` if editable in UI.
+4. **Mobile & Cross-Browser Safety:** Preserve `overflow-x: clip`, `minmax(0, 1fr)`, `min-width: 0`, `@media (max-width: 600px)` rules (`.item-row`, `.backup-row`). NEVER use `<linearGradient id="...">` inside inline HTML `<svg>` elements inside `.hidden` containers (WebKit bug — keep gradients on CSS `.auth-logo`/`.brand-icon`). Keep `<title>EdgeRelay</title>`.
+5. **Cloudflare Free-Tier Safety:** Never add per-connection KV reads/writes in `handleWebSocketProxy`; keep batch operations safely under the **50 subrequest/invocation** limit via client-side chunking (15 items/chunk) and consolidated KV maps.
+6. **Always Preserve Attribution:** Keep `Profile-Web-Page-Url` and `Support-Url` headers pointing to `GITHUB_REPO_URL` and keep the AGPL-3.0 header.
+
+---
+
+## 7. Potential Future Roadmap Ideas
+- Optional **Clash / Mihomo (YAML)** output core per subscription profile.
+- Optional **Sub-Link Health / Server Count Inspector** in Sources tab.
+- Optional **build-time minification (`esbuild`)** inside `.github/workflows/release.yml` for smaller release bundles while keeping repo `worker.js` readable.
+- Optional **Subscription Traffic / Expiry / Update-Interval** custom headers (`Subscription-Userinfo`, `Profile-Update-Interval`).
+
+---
+
+Follow all architecture rules, KV schemas, and editing constraints above whenever modifying this repository.
