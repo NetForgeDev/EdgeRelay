@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.8.0';
+const APP_VERSION = 'v1.8.1';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -1397,8 +1397,9 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     if (relativePath === '/geo-lookup' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
-            const { hosts } = await request.json();
-            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : [], config);
+            const { hosts, draftProviders } = await request.json();
+            const effCfg = Array.isArray(draftProviders) ? { ...config, geoProviders: draftProviders.map(normalizeGeoProvider) } : config;
+            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : [], effCfg);
             return new Response(JSON.stringify({ results }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
@@ -2498,10 +2499,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
 }
-.backup-info { min-width: 0; flex: 1; }
-.backup-title { font-size: 13.5px; font-weight: 700; overflow-wrap: anywhere; }
-.backup-meta { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-@media (max-width: 600px) { .backup-name-input { width: 100% !important; } }
+.backup-info { min-width: 0; flex: 1 1 220px; }
+.backup-title { font-size: 13.5px; font-weight: 700; overflow-wrap: anywhere; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.backup-meta { font-size: 11.5px; color: var(--text-muted); margin-top: 4px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; min-width: 0; }
+.backup-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+@media (max-width: 600px) {
+    .backup-name-input { width: 100% !important; }
+    .backup-row { flex-direction: column; align-items: stretch; }
+    .backup-info { flex: none; width: 100%; }
+    .backup-actions { width: 100%; justify-content: flex-end; padding-top: 4px; border-top: 1px dashed var(--border); }
+}
 .qc-opts-box {
     margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border);
     border-radius: 11px; background: var(--surface-alt);
@@ -2953,6 +2960,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         </div>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
                             <button id="btn-expand-custom" class="btn btn-sm hidden" type="button" onclick="toggleSourceExpand('custom')">Show All</button>
+                            <button id="btn-flag-all-custom" class="btn btn-sm btn-soft" type="button" onclick="autoFlagAllCustomServers()" title="Detect country &amp; prepend flag to servers without one">Auto Flag</button>
                             <button class="btn btn-sm" type="button" onclick="openBulkModal('custom')">Bulk</button>
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('custom')">+ Add</button>
                         </div>
@@ -5111,13 +5119,13 @@ function renderGeoProviders() {
         row.className = 'backup-row' + (p.enabled === false ? ' disabled' : '');
         row.innerHTML =
             '<div class="backup-info">' +
-                '<div class="backup-title"><span class="badge badge-primary" style="margin-right:6px;">#' + (idx + 1) + '</span><span class="gp-name-txt"></span></div>' +
+                '<div class="backup-title"><span class="badge badge-primary">#' + (idx + 1) + '</span><span class="gp-name-txt"></span></div>' +
                 '<div class="backup-meta">' +
                     '<span class="badge badge-neutral">' + (typeLabels[p.type] || p.type) + '</span>' +
-                    '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:420px;">' + escapeHtml(p.url || '') + '</span>' +
+                    '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; flex:1; min-width:0;">' + escapeHtml(p.url || '') + '</span>' +
                 '</div>' +
             '</div>' +
-            '<div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">' +
+            '<div class="backup-actions">' +
                 '<label class="switch" title="Enable/Disable"><input type="checkbox" ' + (p.enabled !== false ? 'checked' : '') + ' onchange="toggleGeoProvider(' + idx + ', this.checked)"></label>' +
                 '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', -1)">&#8593;</button>' +
                 '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === list.length - 1 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', 1)">&#8595;</button>' +
@@ -5319,7 +5327,7 @@ window.inspectCustomServerGeo = async (idx, btn) => {
         const res = await fetch(ADMIN_PATH + '/geo-lookup', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts: [p.address] })
+            body: JSON.stringify({ hosts: [p.address], draftProviders: state?.geoProviders })
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
@@ -5329,6 +5337,81 @@ window.inspectCustomServerGeo = async (idx, btn) => {
         toast('Geo lookup error: ' + e.message, 'error');
     } finally {
         btn.disabled = false; btn.innerHTML = prevHtml;
+    }
+};
+
+window.autoFlagAllCustomServers = async () => {
+    const list = state?.customServers || [];
+    const targets = [];
+    let skippedFlagged = 0;
+
+    list.forEach((raw, idx) => {
+        const trimmed = (raw || '').trim();
+        if (!trimmed) return;
+        const p = parseServerLink(trimmed);
+        if (!p || !p.address) return;
+        const curName = (p.name || '').trim();
+        const cp = curName.codePointAt(0) || 0;
+        if (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+            skippedFlagged++;
+            return;
+        }
+        targets.push({ idx, p, host: p.address.replace(/[\\[\\]]/g, '') });
+    });
+
+    if (!targets.length) {
+        return toast(skippedFlagged ? 'All servers already have country flags!' : 'No valid custom servers to check', 'info');
+    }
+
+    const summary = targets.length + ' server(s) to check' + (skippedFlagged ? ' · ' + skippedFlagged + ' already flagged (will skip)' : '');
+    const ok = await confirmDelete('Auto Flag Custom Servers', 'Detect countries via your GeoIP providers and prepend flag emojis to servers without one?', summary, 'Auto Flag', 'primary');
+    if (!ok) return;
+
+    const btn = document.getElementById('btn-flag-all-custom');
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    const uniqueHosts = [...new Set(targets.map(t => t.host))];
+    const geoAll = {};
+
+    try {
+        for (let i = 0; i < uniqueHosts.length; i += 15) {
+            btn.textContent = 'Flagging ' + Math.min(i + 15, uniqueHosts.length) + '/' + uniqueHosts.length + '...';
+            const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ hosts: uniqueHosts.slice(i, i + 15), draftProviders: state?.geoProviders })
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const data = await res.json();
+            Object.assign(geoAll, data.results || {});
+        }
+
+        let updated = 0, failed = 0;
+        targets.forEach(({ idx, p, host }) => {
+            const geo = geoAll[host];
+            if (geo?.flag) {
+                const base = (p.name || '').trim();
+                p.name = geo.flag + (base ? ' ' + base : '');
+                state.customServers[idx] = composeServerLink({ ...p, tls: !!p.tls });
+                updated++;
+            } else {
+                failed++;
+            }
+        });
+
+        if (updated > 0) {
+            markDirty(true);
+            renderSources();
+        }
+        const parts = ['Added flags to ' + updated + ' server(s)'];
+        if (skippedFlagged) parts.push(skippedFlagged + ' already flagged');
+        if (failed) parts.push(failed + ' unresolved');
+        toast(parts.join(' · '), updated ? 'success' : 'info');
+    } catch (e) {
+        toast('Auto Flag error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
     }
 };
 
