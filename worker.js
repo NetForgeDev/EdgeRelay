@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.7.1';
+const APP_VERSION = 'v1.8.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -62,6 +62,51 @@ const toStrArray = (v) => Array.isArray(v)
 const toPortArray = (v) => (Array.isArray(v) ? v : cleanStr(v).split(/[,\r\n]+/))
     .map(x => parseInt(x, 10)).filter(n => n > 0 && n <= 65535);
 
+const DEFAULT_GEO_PROVIDERS = [
+    {
+        id: 'geo_countryis',
+        name: 'Country.is (Batch)',
+        enabled: true,
+        type: 'batch_countryis',
+        url: 'https://api.country.is/',
+        headers: '',
+        postBody: '',
+        timeoutMs: 4000,
+        ipField: '',
+        codeField: '',
+        countryField: '',
+        flagField: ''
+    },
+    {
+        id: 'geo_ipapi',
+        name: 'ip-api.com (Batch)',
+        enabled: true,
+        type: 'batch_ipapi',
+        url: 'http://ip-api.com/batch?fields=status,country,countryCode,query',
+        headers: '',
+        postBody: '',
+        timeoutMs: 4000,
+        ipField: '',
+        codeField: '',
+        countryField: '',
+        flagField: ''
+    },
+    {
+        id: 'geo_geojs',
+        name: 'GeoJS (Single IP)',
+        enabled: true,
+        type: 'single_get',
+        url: 'https://get.geojs.io/v1/ip/country/{ip}.json',
+        headers: '',
+        postBody: '',
+        timeoutMs: 2500,
+        ipField: '',
+        codeField: '',
+        countryField: '',
+        flagField: ''
+    }
+];
+
 const DEFAULT_CONFIG = {
     adminPassword: '0000',
     ipList: ['104.21.32.1', '172.66.210.0/24', 'www.speedtest.net'],
@@ -77,6 +122,7 @@ const DEFAULT_CONFIG = {
     adminPath: '/panel',
     enableProxyAuth: false,
     proxyAuthToken: '',
+    geoProviders: structuredClone(DEFAULT_GEO_PROVIDERS),
     csPresets: [
         { id: 'cs_default_1', name: 'Patterniha Default (TLS 1.3 + 1.2)', value: DEFAULT_CS_VALUE }
     ],
@@ -458,12 +504,37 @@ function normalizeSubscription(sub) {
     };
 }
 
+function normalizeGeoProvider(p) {
+    const allowedTypes = ['single_get', 'single_post', 'batch_countryis', 'batch_ipapi'];
+    const t = parseInt(p?.timeoutMs, 10);
+    return {
+        id: cleanStr(p?.id) || ('geo_' + generateRandomToken(6)),
+        name: cleanStr(p?.name) || 'Custom GeoIP API',
+        enabled: p?.enabled !== false,
+        type: allowedTypes.includes(p?.type) ? p.type : 'single_get',
+        url: cleanStr(p?.url),
+        headers: typeof p?.headers === 'string' ? p.headers.trim() : '',
+        postBody: typeof p?.postBody === 'string' ? p.postBody.trim() : '',
+        timeoutMs: (t >= 500 && t <= 15000) ? t : 3500,
+        ipField: cleanStr(p?.ipField),
+        codeField: cleanStr(p?.codeField),
+        countryField: cleanStr(p?.countryField),
+        flagField: cleanStr(p?.flagField)
+    };
+}
+
 function migrateLegacyConfig(config) {
     let changed = false;
 
     if (!Array.isArray(config.csPresets)) {
         config.csPresets = structuredClone(DEFAULT_CONFIG.csPresets);
         changed = true;
+    }
+    if (!Array.isArray(config.geoProviders)) {
+        config.geoProviders = structuredClone(DEFAULT_GEO_PROVIDERS);
+        changed = true;
+    } else {
+        config.geoProviders = config.geoProviders.map(normalizeGeoProvider);
     }
     if (!Array.isArray(config.fmPresets)) {
         config.fmPresets = structuredClone(DEFAULT_CONFIG.fmPresets);
@@ -603,7 +674,36 @@ async function signHmac(message, secret) {
     return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+const B62_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const hmacKeyCache = new Map();
+
+function bytesToBase62(bytes) {
+    let n = 0n;
+    for (const b of bytes) n = (n << 8n) + BigInt(b);
+    if (n === 0n) return '0';
+    let out = '';
+    while (n > 0n) { out = B62_CHARS[Number(n % 62n)] + out; n /= 62n; }
+    return out;
+}
+
+function base62ToBytes(str) {
+    if (!/^[0-9A-Za-z]+$/.test(str)) return null;
+    let n = 0n;
+    for (const ch of str) {
+        const idx = B62_CHARS.indexOf(ch);
+        if (idx < 0) return null;
+        n = n * 62n + BigInt(idx);
+    }
+    const out = [];
+    while (n > 0n) { out.unshift(Number(n & 0xFFn)); n >>= 8n; }
+    return new Uint8Array(out);
+}
+
+async function subScopeTagBytes(subId) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(subId)));
+    const b0 = digest[0], b1 = (digest[0] === 0 && digest[1] === 0) ? 1 : digest[1];
+    return [b0, b1];
+}
 
 async function getWsHmacKey(secret) {
     let key = hmacKeyCache.get(secret);
@@ -621,53 +721,76 @@ async function getWsHmacKey(secret) {
     return key;
 }
 
-async function computeWsSig(scope, nonce, encodedTarget, secret) {
+async function computeWsHmac8(nonce, scopeTag, encodedTarget, secret) {
     const key = await getWsHmacKey(secret);
-    const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${scope}.${nonce}.${encodedTarget}`));
-    let bin = '';
-    const bytes = new Uint8Array(mac);
-    for (let i = 0; i < 9; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const encTarget = new TextEncoder().encode(encodedTarget);
+    const msg = new Uint8Array(8 + encTarget.length);
+    msg.set(nonce, 0);
+    msg[6] = scopeTag[0];
+    msg[7] = scopeTag[1];
+    msg.set(encTarget, 8);
+    const mac = await crypto.subtle.sign('HMAC', key, msg);
+    return new Uint8Array(mac, 0, 8);
 }
 
 async function resolveWsPathPrefix(sub, config, encodedTarget) {
     const mode = sub.proxyAuthMode || 'inherit';
-    let secret = '', scope = '';
+    let secret = '', scopeTag = [0, 0];
     if (mode === 'custom' && cleanStr(sub.proxyAuthToken)) {
         secret = cleanStr(sub.proxyAuthToken);
-        scope = 's.' + sub.id;
+        scopeTag = await subScopeTagBytes(sub.id);
     } else if (mode === 'global' || (mode === 'inherit' && config.enableProxyAuth)) {
         if (cleanStr(config.proxyAuthToken)) {
             secret = cleanStr(config.proxyAuthToken);
-            scope = 'g';
+            scopeTag = [0, 0];
         }
     }
     if (!secret) return generateRandomToken();
-    const nonce = generateRandomToken(6);
-    const sig = await computeWsSig(scope, nonce, encodedTarget, secret);
-    return `${scope}.${nonce}.${sig}`;
+
+    const nonce = new Uint8Array(6);
+    crypto.getRandomValues(nonce);
+    if (nonce[0] === 0) nonce[0] = 1 + (nonce[1] % 254);
+    const mask = new Uint8Array(await crypto.subtle.digest('SHA-256', nonce));
+    const sig = await computeWsHmac8(nonce, scopeTag, encodedTarget, secret);
+    const padLen = Math.floor(Math.random() * 6);
+    const pad = new Uint8Array(padLen);
+    if (padLen) crypto.getRandomValues(pad);
+
+    const pkt = new Uint8Array(16 + padLen);
+    pkt.set(nonce, 0);
+    pkt[6] = scopeTag[0] ^ mask[0];
+    pkt[7] = scopeTag[1] ^ mask[1];
+    pkt.set(sig, 8);
+    if (padLen) pkt.set(pad, 16);
+    return bytesToBase62(pkt);
 }
 
 async function verifyWsSegment(firstSeg, encodedTarget, config) {
-    const parts = String(firstSeg || '').split('.');
-    let scope = '', nonce = '', sig = '', secret = '';
-    if (parts[0] === 'g' && parts.length === 3) {
-        scope = 'g'; nonce = parts[1]; sig = parts[2];
-        secret = cleanStr(config.proxyAuthToken);
-    } else if (parts[0] === 's' && parts.length === 4) {
-        const sub = (config.subscriptions || []).find(s => s.id === parts[1] && s.enabled !== false);
-        if (!sub || sub.proxyAuthMode !== 'custom') return false;
-        scope = 's.' + parts[1]; nonce = parts[2]; sig = parts[3];
-        secret = cleanStr(sub.proxyAuthToken);
+    const pkt = base62ToBytes(String(firstSeg || ''));
+    if (!pkt || pkt.length < 16 || pkt.length > 21) return false;
+    const nonce = pkt.slice(0, 6);
+    const mask = new Uint8Array(await crypto.subtle.digest('SHA-256', nonce));
+    const scopeTag = [pkt[6] ^ mask[0], pkt[7] ^ mask[1]];
+    const sig = pkt.slice(8, 16);
+
+    const secrets = [];
+    if (scopeTag[0] === 0 && scopeTag[1] === 0) {
+        if (cleanStr(config.proxyAuthToken)) secrets.push(cleanStr(config.proxyAuthToken));
     } else {
-        return false;
+        for (const s of (config.subscriptions || [])) {
+            if (s.enabled !== false && s.proxyAuthMode === 'custom' && cleanStr(s.proxyAuthToken)) {
+                const t = await subScopeTagBytes(s.id);
+                if (t[0] === scopeTag[0] && t[1] === scopeTag[1]) secrets.push(cleanStr(s.proxyAuthToken));
+            }
+        }
     }
-    if (!secret || !nonce || !sig) return false;
-    const expected = await computeWsSig(scope, nonce, encodedTarget, secret);
-    if (sig.length !== expected.length) return false;
-    let diff = 0;
-    for (let i = 0; i < sig.length; i++) diff |= sig.charCodeAt(i) ^ expected.charCodeAt(i);
-    return diff === 0;
+    for (const secret of secrets) {
+        const expected = await computeWsHmac8(nonce, scopeTag, encodedTarget, secret);
+        let diff = 0;
+        for (let i = 0; i < 8; i++) diff |= sig[i] ^ expected[i];
+        if (diff === 0) return true;
+    }
+    return false;
 }
 
 async function createSessionCookie(password, isHttps) {
@@ -706,11 +829,13 @@ function startsWithFlagEmoji(str) {
     return cp >= 0x1F1E6 && cp <= 0x1F1FF;
 }
 
-async function resolveHostToIp(host) {
+async function resolveHostToIp(host, budget = null) {
     const clean = cleanStr(host).replace(/[\[\]]/g, '');
     if (!clean) return '';
     if (isIpv4(clean) || isIpv6(clean)) return clean;
     for (const qType of ['A', 'AAAA']) {
+        if (budget && budget.left <= 0) return '';
+        if (budget) budget.left--;
         try {
             const r = await fetchWithTimeout(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(clean)}&type=${qType}`, 2500, {
                 headers: { 'Accept': 'application/dns-json' }
@@ -725,8 +850,155 @@ async function resolveHostToIp(host) {
     return '';
 }
 
-async function lookupGeoBatch(env, ctx, rawHosts) {
-    const hosts = [...new Set((rawHosts || []).map(h => cleanStr(h).replace(/[\[\]]/g, '')).filter(Boolean))].slice(0, 100);
+function pickDotPath(obj, dotPath) {
+    if (!obj || !dotPath) return undefined;
+    return dotPath.split('.').reduce((acc, part) => (acc && acc[part] !== undefined ? acc[part] : undefined), obj);
+}
+
+function parseProviderHeaders(raw) {
+    const h = {};
+    const txt = cleanStr(raw);
+    if (!txt) return h;
+    if (txt.startsWith('{')) {
+        try {
+            const obj = JSON.parse(txt);
+            Object.entries(obj).forEach(([k, v]) => { if (k && v !== undefined && v !== null) h[String(k).trim()] = String(v); });
+            return h;
+        } catch {}
+    }
+    txt.split(/[\r\n]+/).forEach(line => {
+        const idx = line.indexOf(':');
+        if (idx > 0) h[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    });
+    return h;
+}
+
+function extractGeoResult(obj, provider, fallbackIp = '') {
+    if (!obj || typeof obj !== 'object') return null;
+    if (obj.success === false || obj.error === true || obj.status === 'fail' || obj.status === 'error') return null;
+
+    const rawCc = provider?.codeField
+        ? pickDotPath(obj, provider.codeField)
+        : (obj.country_code || obj.countryCode || obj.country_iso || obj.iso_code || obj.location?.country_code || obj.location?.countryCode ||
+           (typeof obj.country === 'string' && /^[A-Za-z]{2}$/.test(obj.country.trim()) ? obj.country : ''));
+    const cc = cleanStr(rawCc).toUpperCase();
+    if (!/^[A-Z]{2}$/.test(cc)) return null;
+
+    const rawName = provider?.countryField
+        ? pickDotPath(obj, provider.countryField)
+        : ((typeof obj.country === 'string' && !/^[A-Za-z]{2}$/.test(obj.country.trim()) ? obj.country : '') ||
+           obj.country_name || obj.countryName || obj.name || obj.location?.country || '');
+    const countryName = cleanStr(rawName) || countryCodeToName(cc);
+
+    const rawIp = provider?.ipField
+        ? pickDotPath(obj, provider.ipField)
+        : (obj.ip || obj.query || fallbackIp || '');
+    const ip = cleanStr(rawIp).replace(/[\[\]]/g, '') || fallbackIp || '';
+
+    const rawFlag = provider?.flagField
+        ? pickDotPath(obj, provider.flagField)
+        : (typeof obj.flag === 'string' ? obj.flag : obj.flag?.emoji);
+    const flag = cleanStr(rawFlag) || countryCodeToFlag(cc);
+
+    return { ip, countryCode: cc, countryName, flag };
+}
+
+function buildProviderUrl(templateUrl, ip, rawHost) {
+    let url = cleanStr(templateUrl);
+    if (!url) return '';
+    const encIp = encodeURIComponent(ip || rawHost || '');
+    const encQuery = encodeURIComponent(rawHost || ip || '');
+    if (url.includes('{ip}') || url.includes('{query}') || url.includes('{host}')) {
+        return url.replace(/\{ip\}/gi, encIp).replace(/\{query\}|\{host\}/gi, encQuery);
+    }
+    if (url.endsWith('=') || url.endsWith('/')) return url + encIp;
+    return url + '/' + encIp;
+}
+
+async function queryGeoProvider(provider, pendingItems, ipByHost, budget = null) {
+    const found = {};
+    if (!provider?.url || !pendingItems.length) return found;
+    const timeout = provider.timeoutMs || 3500;
+    const customHeaders = parseProviderHeaders(provider.headers);
+
+    if (provider.type === 'batch_countryis' || provider.type === 'batch_ipapi') {
+        const uniqueIps = [...new Set(pendingItems.map(h => ipByHost.get(h)).filter(Boolean))];
+        for (let i = 0; i < uniqueIps.length; i += 100) {
+            if (budget && budget.left <= 0) break;
+            if (budget) budget.left--;
+            const chunk = uniqueIps.slice(i, i + 100);
+            try {
+                const resp = await fetchWithTimeout(provider.url, timeout, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json', ...customHeaders },
+                    body: JSON.stringify(chunk)
+                });
+                if (!resp.ok) break;
+                const arr = await resp.json();
+                if (!Array.isArray(arr)) break;
+                const byIp = {};
+                arr.forEach(item => {
+                    const parsed = extractGeoResult(item, provider, item?.ip || item?.query || '');
+                    if (parsed?.ip) byIp[parsed.ip] = parsed;
+                });
+                pendingItems.forEach(h => {
+                    const ip = ipByHost.get(h);
+                    if (ip && byIp[ip]) found[h] = byIp[ip];
+                });
+            } catch { break; }
+        }
+        return found;
+    }
+
+    const usesRawQuery = /\{query\}|\{host\}/i.test(provider.url) && !/\{ip\}/i.test(provider.url);
+    const keyMap = new Map();
+    for (const h of pendingItems) {
+        const ip = ipByHost.get(h);
+        const target = usesRawQuery ? h : ip;
+        if (!target) continue;
+        if (!keyMap.has(target)) keyMap.set(target, []);
+        keyMap.get(target).push({ host: h, ip: ip || '' });
+    }
+
+    const targets = [...keyMap.keys()];
+    for (let i = 0; i < targets.length; i += 10) {
+        if (budget && budget.left <= 0) break;
+        const maxChunk = budget ? Math.min(10, budget.left) : 10;
+        const chunk = targets.slice(i, i + maxChunk);
+        if (budget) budget.left -= chunk.length;
+        let abortProvider = false;
+        await Promise.all(chunk.map(async target => {
+            const url = buildProviderUrl(provider.url, target, target);
+            const init = {
+                method: provider.type === 'single_post' ? 'POST' : 'GET',
+                headers: { 'Accept': 'application/json', ...customHeaders }
+            };
+            if (provider.type === 'single_post') {
+                init.headers['Content-Type'] = 'application/json';
+                init.body = provider.postBody
+                    ? provider.postBody.replace(/\{ip\}|\{query\}|\{host\}/gi, target)
+                    : JSON.stringify({ ip: target, query: target });
+            }
+            try {
+                const resp = await fetchWithTimeout(url, timeout, init);
+                if (resp.status === 429 || resp.status >= 500) { abortProvider = true; return; }
+                if (!resp.ok) return;
+                const json = await resp.json();
+                const parsed = extractGeoResult(json, provider, target);
+                if (parsed) {
+                    keyMap.get(target).forEach(({ host, ip }) => {
+                        found[host] = { ...parsed, ip: parsed.ip || ip || target };
+                    });
+                }
+            } catch {}
+        }));
+        if (abortProvider) break;
+    }
+    return found;
+}
+
+async function lookupGeoBatch(env, ctx, rawHosts, config = DEFAULT_CONFIG, maxBudget = 38, pendingOut = null) {
+    const hosts = [...new Set((rawHosts || []).map(h => cleanStr(h).replace(/[\[\]]/g, '')).filter(Boolean))].slice(0, 150);
     const out = {};
     if (!hosts.length) return out;
 
@@ -738,94 +1010,75 @@ async function lookupGeoBatch(env, ctx, rawHosts) {
     let cacheDirty = false;
     const needResolve = [];
     for (const h of hosts) {
-        const key = h.toLowerCase();
-        const hit = cache[key];
+        const hit = cache[h.toLowerCase()];
         if (hit && hit.cc && (now - (hit.ts || 0) < TTL_MS)) {
-            out[h] = { host: h, ip: hit.ip || h, countryCode: hit.cc, countryName: countryCodeToName(hit.cc), flag: countryCodeToFlag(hit.cc) };
+            out[h] = { host: h, ip: hit.ip || h, countryCode: hit.cc, countryName: hit.country || countryCodeToName(hit.cc), flag: hit.flag || countryCodeToFlag(hit.cc) };
         } else {
             needResolve.push(h);
         }
     }
-
     if (!needResolve.length) return out;
 
-    const resolvedPairs = await Promise.all(needResolve.map(async h => ({ host: h, ip: await resolveHostToIp(h) })));
-    const ipByHost = new Map();
-    const ipsNeeded = new Set();
+    const providers = (config?.geoProviders?.length ? config.geoProviders : DEFAULT_GEO_PROVIDERS).filter(p => p.enabled !== false && p.url);
+    const needsDoH = providers.some(p => p.type === 'batch_countryis' || p.type === 'batch_ipapi' || !(/\{query\}|\{host\}/i.test(p.url) && !/\{ip\}/i.test(p.url)));
+    const hasSingleProvider = providers.some(p => p.type === 'single_get' || p.type === 'single_post');
+    const budget = { left: maxBudget };
 
+    const domainOnlyCount = needResolve.filter(h => !isIpv4(h) && !isIpv6(h)).length;
+    const maxBatchHosts = needsDoH ? (hasSingleProvider ? Math.floor(budget.left / 2) : budget.left) : budget.left;
+    const resolveNow = domainOnlyCount > maxBatchHosts ? needResolve.slice(0, Math.max(1, maxBatchHosts)) : needResolve;
+    const deferred = needResolve.slice(resolveNow.length);
+
+    const resolvedPairs = needsDoH
+        ? await Promise.all(resolveNow.map(async h => ({ host: h, ip: await resolveHostToIp(h, budget) })))
+        : resolveNow.map(h => ({ host: h, ip: (isIpv4(h) || isIpv6(h)) ? h : '' }));
+
+    const ipByHost = new Map();
+    const pending = [];
     for (const { host, ip } of resolvedPairs) {
         ipByHost.set(host, ip);
-        if (!ip) continue;
-        const ipHit = cache[ip.toLowerCase()];
-        if (ipHit && ipHit.cc && (now - (ipHit.ts || 0) < TTL_MS)) {
-            cache[host.toLowerCase()] = { ip, cc: ipHit.cc, ts: now };
-            cacheDirty = true;
-            out[host] = { host, ip, countryCode: ipHit.cc, countryName: countryCodeToName(ipHit.cc), flag: countryCodeToFlag(ipHit.cc) };
-        } else {
-            ipsNeeded.add(ip);
-        }
-    }
-
-    const ipCcMap = {};
-    const missingIps = [...ipsNeeded];
-    if (missingIps.length) {
-        try {
-            const resp = await fetchWithTimeout('https://api.country.is/', 4000, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-                body: JSON.stringify(missingIps)
-            });
-            if (resp.ok) {
-                const arr = await resp.json();
-                if (Array.isArray(arr)) arr.forEach(r => { if (r?.ip && r?.country) ipCcMap[r.ip] = r.country.toUpperCase(); });
+        if (ip) {
+            const ipHit = cache[ip.toLowerCase()];
+            if (ipHit && ipHit.cc && (now - (ipHit.ts || 0) < TTL_MS)) {
+                cache[host.toLowerCase()] = { ip, cc: ipHit.cc, country: ipHit.country, flag: ipHit.flag, ts: now };
+                cacheDirty = true;
+                out[host] = { host, ip, countryCode: ipHit.cc, countryName: ipHit.country || countryCodeToName(ipHit.cc), flag: ipHit.flag || countryCodeToFlag(ipHit.cc) };
+                continue;
             }
-        } catch {}
-
-        const stillMissing = missingIps.filter(ip => !ipCcMap[ip]);
-        if (stillMissing.length) {
-            try {
-                const resp = await fetchWithTimeout('http://ip-api.com/batch?fields=status,countryCode,query', 4000, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(stillMissing)
-                });
-                if (resp.ok) {
-                    const arr = await resp.json();
-                    if (Array.isArray(arr)) arr.forEach(r => { if (r?.status === 'success' && r?.query && r?.countryCode) ipCcMap[r.query] = r.countryCode.toUpperCase(); });
-                }
-            } catch {}
         }
-
-        const lastMissing = missingIps.filter(ip => !ipCcMap[ip]).slice(0, 10);
-        if (lastMissing.length) {
-            await Promise.all(lastMissing.map(async ip => {
-                try {
-                    const r = await fetchWithTimeout(`https://get.geojs.io/v1/ip/country/${encodeURIComponent(ip)}.json`, 2500);
-                    if (r.ok) {
-                        const j = await r.json();
-                        if (j?.country) ipCcMap[ip] = String(j.country).toUpperCase();
-                    }
-                } catch {}
-            }));
-        }
+        pending.push(host);
     }
 
-    for (const { host, ip } of resolvedPairs) {
-        if (out[host]) continue;
-        const cc = ip ? (ipCcMap[ip] || '') : '';
-        if (cc) {
-            cache[host.toLowerCase()] = { ip, cc, ts: now };
-            cache[ip.toLowerCase()] = { ip, cc, ts: now };
+    const foundAll = {};
+    for (const provider of providers) {
+        if (budget.left <= 0) break;
+        const stillMissing = pending.filter(h => !foundAll[h]);
+        if (!stillMissing.length) break;
+        const partial = await queryGeoProvider(provider, stillMissing, ipByHost, budget);
+        Object.assign(foundAll, partial);
+    }
+
+    for (const h of pending) {
+        const ip = ipByHost.get(h) || '';
+        const res = foundAll[h];
+        if (res?.countryCode) {
+            const finalIp = res.ip || ip;
+            const rec = { ip: finalIp, cc: res.countryCode, country: res.countryName, flag: res.flag, ts: now };
+            cache[h.toLowerCase()] = rec;
+            if (finalIp) cache[finalIp.toLowerCase()] = rec;
             cacheDirty = true;
+            out[h] = { host: h, ip: finalIp, countryCode: res.countryCode, countryName: res.countryName, flag: res.flag };
+        } else {
+            out[h] = { host: h, ip, countryCode: '', countryName: '', flag: '' };
+            if (pendingOut && budget.left <= 0) pendingOut.add(h);
         }
-        out[host] = { host, ip: ip || '', countryCode: cc, countryName: countryCodeToName(cc), flag: countryCodeToFlag(cc) };
     }
+    if (pendingOut) deferred.forEach(h => pendingOut.add(h));
 
     if (cacheDirty) {
         const entries = Object.entries(cache).filter(([, v]) => v && (now - (v.ts || 0) < TTL_MS));
         entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
-        const pruned = Object.fromEntries(entries.slice(0, 500));
-        ctx.waitUntil(env.KV.put('geo_cache_map', JSON.stringify(pruned)));
+        await env.KV.put('geo_cache_map', JSON.stringify(Object.fromEntries(entries.slice(0, 500))));
     }
     return out;
 }
@@ -917,11 +1170,12 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
                 updatedConfig.subscriptions = (updatedConfig.subscriptions || []).map(normalizeSubscription);
+                updatedConfig.geoProviders = (updatedConfig.geoProviders || []).map(normalizeGeoProvider);
 
                 let nextCookie = null;
                 if (cleanStr(newAdminPassword)) {
@@ -1144,8 +1398,39 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
             const { hosts } = await request.json();
-            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : []);
+            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : [], config);
             return new Response(JSON.stringify({ results }), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/geo-test' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { provider, target } = await request.json();
+            const norm = normalizeGeoProvider(provider);
+            if (!norm.url) return new Response(JSON.stringify({ ok: false, error: 'Provider URL is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const testHost = cleanStr(target) || '8.8.8.8';
+            const started = Date.now();
+            const resolvedIp = await resolveHostToIp(testHost);
+            const ipByHost = new Map([[testHost, resolvedIp || testHost]]);
+            const resMap = await queryGeoProvider(norm, [testHost], ipByHost);
+            const ms = Date.now() - started;
+            const hit = resMap[testHost] || null;
+            return new Response(JSON.stringify({ ok: !!hit, ms, target: testHost, resolvedIp, result: hit }), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/clear-geo-cache' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            await env.KV.delete('geo_cache_map');
+            return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
@@ -1204,7 +1489,9 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(mergedConfig, optSub);
             const autoFlag = options?.autoFlag !== false;
             const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
-            const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts) : {};
+            const pendingGeoSet = new Set();
+            const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
+            const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, mergedConfig, geoBudget, pendingGeoSet) : {};
 
             const allVariants = [];
             const variantMeta = [];
@@ -1240,6 +1527,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 dedupedCount,
                 fetchedSubsCount,
                 failedSubsCount,
+                pendingGeoHosts: [...pendingGeoSet],
                 convertedCount: allVariants.length,
                 coreType: isSingbox ? 'singbox' : 'xray',
                 plainAll,
@@ -1848,7 +2136,8 @@ async function handleWebSocketProxy(request, env) {
         let config = null;
         try { config = await getConfig(env); } catch {}
         if (config) {
-            const mustVerify = !!config.enableProxyAuth || firstSeg.startsWith('g.') || firstSeg.startsWith('s.');
+            const hasSubAuth = (config.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
+            const mustVerify = !!config.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
             if (mustVerify) {
                 if (pathSegments.length < 2 || !(await verifyWsSegment(firstSeg, encodedTarget, config))) {
                     return new Response('Forbidden', { status: 403 });
@@ -2893,6 +3182,21 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <div class="card" style="margin-top: 18px;">
                 <div class="card-header">
                     <div>
+                        <h3 class="card-title">GeoIP API Providers (Priority Fallback Order)</h3>
+                        <div class="card-subtitle">Providers are queried top-to-bottom. If #1 fails, times out, or hits rate limits, EdgeRelay automatically falls back to the next enabled provider.</div>
+                    </div>
+                    <div class="backup-tools">
+                        <button class="btn btn-sm" type="button" onclick="clearGeoCache()">Clear Geo Cache</button>
+                        <button class="btn btn-sm" type="button" onclick="resetGeoProviders()">Reset Defaults</button>
+                        <button class="btn btn-primary btn-sm" type="button" onclick="openGeoProviderModal(-1)">+ Add Provider</button>
+                    </div>
+                </div>
+                <div id="geo-providers-list" class="list-stack"></div>
+            </div>
+
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
                         <h3 class="card-title">Backup &amp; Restore</h3>
                         <div class="card-subtitle">Export/import JSON backups locally or manage up to 10 snapshots in Cloudflare KV (passwords are excluded for safety)</div>
                     </div>
@@ -3411,6 +3715,76 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </div>
 </div>
 
+<!-- GeoIP Provider Editor Modal -->
+<div id="geo-provider-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h3 id="gp-modal-title">Add GeoIP Provider</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('geo-provider-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="grid-2" style="gap: 10px 14px;">
+                <div class="field">
+                    <label class="field-label">Provider Name</label>
+                    <input type="text" id="gp-name" placeholder="e.g. My GeoIP Worker">
+                </div>
+                <div class="field">
+                    <label class="field-label">Request Type</label>
+                    <select id="gp-type">
+                        <option value="single_get">Single GET (URL Template)</option>
+                        <option value="single_post">Single POST (JSON)</option>
+                        <option value="batch_countryis">Country.is Batch POST</option>
+                        <option value="batch_ipapi">ip-api.com Batch POST</option>
+                    </select>
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                    <label class="field-label">API URL Template</label>
+                    <input type="text" id="gp-url" class="mono" placeholder="https://my-geoip.workers.dev/{ip}">
+                    <div class="hint">Use <span class="mono">{ip}</span> (auto-resolved via DoH — avoids domain limits) or <span class="mono">{query}</span> (raw domain/IP).</div>
+                </div>
+                <div class="field">
+                    <label class="field-label">Timeout (ms)</label>
+                    <input type="text" id="gp-timeoutMs" class="mono" placeholder="3500">
+                </div>
+                <div class="field" style="display:flex; align-items:center; padding-top:18px;">
+                    <label class="switch"><input type="checkbox" id="gp-enabled" checked> <span>Provider Enabled</span></label>
+                </div>
+                <div id="gp-post-body-wrap" class="field hidden" style="grid-column: 1 / -1;">
+                    <label class="field-label">POST JSON Body Template (optional)</label>
+                    <input type="text" id="gp-postBody" class="mono" placeholder='{"ip":"{ip}"}'>
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                    <label class="field-label">Custom Headers (optional, JSON or Key: Value per line)</label>
+                    <textarea id="gp-headers" class="mono" style="min-height: 60px;" rows="2" placeholder="Authorization: Bearer ..."></textarea>
+                </div>
+            </div>
+
+            <div class="modal-section" style="margin-top: 12px;">
+                <div class="modal-section-title">Custom JSON Field Mapping (Optional — Auto-Detected if Blank)</div>
+                <div class="grid-2" style="gap: 8px 12px;">
+                    <div class="field" style="margin:0;"><label class="field-label">Country Code Field</label><input type="text" id="gp-codeField" class="mono" placeholder="country_code"></div>
+                    <div class="field" style="margin:0;"><label class="field-label">Country Name Field</label><input type="text" id="gp-countryField" class="mono" placeholder="country"></div>
+                    <div class="field" style="margin:0;"><label class="field-label">IP Field</label><input type="text" id="gp-ipField" class="mono" placeholder="ip"></div>
+                    <div class="field" style="margin:0;"><label class="field-label">Flag Emoji Field</label><input type="text" id="gp-flagField" class="mono" placeholder="flag"></div>
+                </div>
+            </div>
+
+            <div class="modal-section" style="margin-top: 10px;">
+                <div class="modal-section-title">Test Provider Live</div>
+                <div class="input-group">
+                    <input type="text" id="gp-test-target" class="mono" value="8.8.8.8" placeholder="8.8.8.8 or domain.com">
+                    <button id="gp-test-btn" class="btn btn-sm btn-soft" type="button" onclick="testGeoProviderInModal()">Test</button>
+                </div>
+                <div id="gp-test-result" class="hint" style="margin-top:6px;"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('geo-provider-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveGeoProviderModal()">Apply Provider</button>
+        </div>
+    </div>
+</div>
+
 <!-- Server Geo Info Modal -->
 <div id="geo-modal" class="modal-backdrop hidden">
     <div class="modal-dialog narrow">
@@ -3798,7 +4172,8 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         proxyAuthToken: String(proxyAuthToken).trim(),
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
-        subscriptions: src.subscriptions || []
+        subscriptions: src.subscriptions || [],
+        geoProviders: src.geoProviders || []
     });
 }
 
@@ -4715,6 +5090,185 @@ window.saveBulkModal = () => {
     closeModal('bulk-modal');
 };
 
+const DEFAULT_GEO_PROVIDERS_UI = [
+    { id: 'geo_countryis', name: 'Country.is (Batch)', enabled: true, type: 'batch_countryis', url: 'https://api.country.is/', headers: '', postBody: '', timeoutMs: 4000, ipField: '', codeField: '', countryField: '', flagField: '' },
+    { id: 'geo_ipapi', name: 'ip-api.com (Batch)', enabled: true, type: 'batch_ipapi', url: 'http://ip-api.com/batch?fields=status,country,countryCode,query', headers: '', postBody: '', timeoutMs: 4000, ipField: '', codeField: '', countryField: '', flagField: '' },
+    { id: 'geo_geojs', name: 'GeoJS (Single IP)', enabled: true, type: 'single_get', url: 'https://get.geojs.io/v1/ip/country/{ip}.json', headers: '', postBody: '', timeoutMs: 2500, ipField: '', codeField: '', countryField: '', flagField: '' }
+];
+let editingGeoIdx = -1;
+
+function renderGeoProviders() {
+    const el = document.getElementById('geo-providers-list');
+    const list = state?.geoProviders || [];
+    if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No GeoIP providers configured. Click <strong>+ Add Provider</strong> or <strong>Reset Defaults</strong>.</div>';
+        return;
+    }
+    const typeLabels = { single_get: 'Single GET', single_post: 'Single POST', batch_countryis: 'Country.is Batch', batch_ipapi: 'ip-api Batch' };
+    el.innerHTML = '';
+    list.forEach((p, idx) => {
+        const row = document.createElement('div');
+        row.className = 'backup-row' + (p.enabled === false ? ' disabled' : '');
+        row.innerHTML =
+            '<div class="backup-info">' +
+                '<div class="backup-title"><span class="badge badge-primary" style="margin-right:6px;">#' + (idx + 1) + '</span><span class="gp-name-txt"></span></div>' +
+                '<div class="backup-meta">' +
+                    '<span class="badge badge-neutral">' + (typeLabels[p.type] || p.type) + '</span>' +
+                    '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:420px;">' + escapeHtml(p.url || '') + '</span>' +
+                '</div>' +
+            '</div>' +
+            '<div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">' +
+                '<label class="switch" title="Enable/Disable"><input type="checkbox" ' + (p.enabled !== false ? 'checked' : '') + ' onchange="toggleGeoProvider(' + idx + ', this.checked)"></label>' +
+                '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', -1)">&#8593;</button>' +
+                '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === list.length - 1 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', 1)">&#8595;</button>' +
+                '<button class="btn btn-sm" type="button" onclick="testGeoProviderFromList(' + idx + ', this)">Test</button>' +
+                '<button class="btn btn-sm btn-soft" type="button" onclick="openGeoProviderModal(' + idx + ')">Edit</button>' +
+                '<button class="btn btn-sm btn-danger" type="button" onclick="deleteGeoProvider(' + idx + ')">&#10005;</button>' +
+            '</div>';
+        row.querySelector('.gp-name-txt').textContent = p.name || 'GeoIP Provider';
+        el.appendChild(row);
+    });
+}
+
+window.toggleGeoProvider = (idx, val) => {
+    state.geoProviders[idx].enabled = val;
+    markDirty(true);
+    renderGeoProviders();
+};
+
+window.moveGeoProvider = (idx, dir) => {
+    const target = idx + dir;
+    const list = state.geoProviders;
+    if (target < 0 || target >= list.length) return;
+    [list[idx], list[target]] = [list[target], list[idx]];
+    markDirty(true);
+    renderGeoProviders();
+};
+
+window.deleteGeoProvider = async (idx) => {
+    const p = state.geoProviders[idx];
+    if (!p) return;
+    const ok = await confirmDelete('Delete GeoIP Provider', 'Remove this provider from the fallback chain?', p.name || p.url);
+    if (!ok) return;
+    state.geoProviders.splice(idx, 1);
+    markDirty(true);
+    renderGeoProviders();
+};
+
+window.resetGeoProviders = async () => {
+    const ok = await confirmDelete('Reset GeoIP Providers', 'Restore the 3 built-in default GeoIP providers?', '', 'Reset', 'warning');
+    if (!ok) return;
+    state.geoProviders = JSON.parse(JSON.stringify(DEFAULT_GEO_PROVIDERS_UI));
+    markDirty(true);
+    renderGeoProviders();
+    toast('Default GeoIP providers restored (click Save Changes to apply)');
+};
+
+window.clearGeoCache = async () => {
+    const ok = await confirmDelete('Clear GeoIP Cache', 'Clear all cached IP/Domain country lookups (7-day KV cache)?', 'KV Key: geo_cache_map', 'Clear Cache', 'primary');
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/clear-geo-cache', { method: 'POST' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        toast('GeoIP cache cleared');
+    } catch (e) { toast('Clear cache failed: ' + e.message, 'error'); }
+};
+
+function syncGeoProviderModal() {
+    document.getElementById('gp-post-body-wrap').classList.toggle('hidden', document.getElementById('gp-type').value !== 'single_post');
+}
+document.getElementById('gp-type').addEventListener('change', syncGeoProviderModal);
+
+window.openGeoProviderModal = (idx = -1) => {
+    editingGeoIdx = idx;
+    const isNew = idx === -1;
+    document.getElementById('gp-modal-title').textContent = isNew ? 'Add GeoIP Provider' : 'Edit GeoIP Provider';
+    const p = isNew ? { id: 'geo_' + Math.random().toString(36).slice(2, 8), name: '', enabled: true, type: 'single_get', url: '', headers: '', postBody: '', timeoutMs: 3500, ipField: '', codeField: '', countryField: '', flagField: '' } : state.geoProviders[idx];
+    ['name', 'type', 'url', 'headers', 'postBody', 'timeoutMs', 'ipField', 'codeField', 'countryField', 'flagField'].forEach(k => {
+        document.getElementById('gp-' + k).value = (p[k] !== undefined && p[k] !== null) ? p[k] : '';
+    });
+    document.getElementById('gp-enabled').checked = p.enabled !== false;
+    document.getElementById('gp-test-result').textContent = '';
+    syncGeoProviderModal();
+    openModal('geo-provider-modal');
+};
+
+function collectGeoProviderFromModal() {
+    const existingId = editingGeoIdx >= 0 ? state.geoProviders[editingGeoIdx].id : ('geo_' + Math.random().toString(36).slice(2, 8));
+    return {
+        id: existingId,
+        name: document.getElementById('gp-name').value.trim() || 'Custom GeoIP API',
+        enabled: document.getElementById('gp-enabled').checked,
+        type: document.getElementById('gp-type').value,
+        url: document.getElementById('gp-url').value.trim(),
+        headers: document.getElementById('gp-headers').value.trim(),
+        postBody: document.getElementById('gp-postBody').value.trim(),
+        timeoutMs: parseInt(document.getElementById('gp-timeoutMs').value, 10) || 3500,
+        ipField: document.getElementById('gp-ipField').value.trim(),
+        codeField: document.getElementById('gp-codeField').value.trim(),
+        countryField: document.getElementById('gp-countryField').value.trim(),
+        flagField: document.getElementById('gp-flagField').value.trim()
+    };
+}
+
+window.saveGeoProviderModal = () => {
+    const p = collectGeoProviderFromModal();
+    if (!p.url) return toast('API URL Template is required', 'error');
+    if (editingGeoIdx === -1) state.geoProviders.unshift(p);
+    else state.geoProviders[editingGeoIdx] = p;
+    markDirty(true);
+    renderGeoProviders();
+    closeModal('geo-provider-modal');
+};
+
+async function runGeoProviderTest(provider, target) {
+    const res = await fetch(ADMIN_PATH + '/geo-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, target })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+}
+
+window.testGeoProviderInModal = async () => {
+    const p = collectGeoProviderFromModal();
+    if (!p.url) return toast('Enter an API URL Template first', 'error');
+    const target = document.getElementById('gp-test-target').value.trim() || '8.8.8.8';
+    const btn = document.getElementById('gp-test-btn');
+    const out = document.getElementById('gp-test-result');
+    btn.disabled = true; btn.textContent = 'Testing...';
+    out.textContent = 'Querying provider...';
+    try {
+        const d = await runGeoProviderTest(p, target);
+        if (d.ok && d.result) {
+            out.innerHTML = '<span class="badge badge-success">Success (' + d.ms + ' ms)</span> <span class="mono">' + escapeHtml((d.result.flag ? d.result.flag + ' ' : '') + d.result.countryName + ' (' + d.result.countryCode + ') · IP: ' + (d.result.ip || d.resolvedIp)) + '</span>';
+        } else {
+            out.innerHTML = '<span class="badge badge-danger">Failed (' + d.ms + ' ms)</span> <span>Could not parse valid country_code from response.</span>';
+        }
+    } catch (e) {
+        out.innerHTML = '<span class="badge badge-danger">Error</span> <span>' + escapeHtml(e.message) + '</span>';
+    } finally {
+        btn.disabled = false; btn.textContent = 'Test';
+    }
+};
+
+window.testGeoProviderFromList = async (idx, btn) => {
+    const p = state.geoProviders[idx];
+    if (!p) return;
+    const prev = btn.textContent;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const d = await runGeoProviderTest(p, '8.8.8.8');
+        if (d.ok && d.result) toast(p.name + ': ' + (d.result.flag || '') + ' ' + d.result.countryCode + ' (' + d.ms + ' ms)');
+        else toast(p.name + ' failed to return valid GeoIP data (' + d.ms + ' ms)', 'error');
+    } catch (e) {
+        toast('Test error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = prev;
+    }
+};
+
 function openGeoModal(title, host, geo, customIdx = -1) {
     document.getElementById('geo-title').textContent = title || 'Server Location';
     document.getElementById('geo-subtitle').textContent = geo?.ip ? 'Resolved via Cloudflare DoH & Geo Lookup' : 'Could not resolve IP/Country';
@@ -5490,6 +6044,7 @@ function applyStateToUi() {
     renderSources();
     renderPresets();
     markDirty(false);
+    renderGeoProviders();
     populateQcSelects();
 }
 
@@ -5661,13 +6216,29 @@ window.runQuickConvert = async () => {
     const btn = document.getElementById('qc-run-btn');
     btn.disabled = true; btn.textContent = 'Converting...';
     try {
-        const res = await fetch(ADMIN_PATH + '/convert', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ rawInput, options, draftConfig: state })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const callConvert = async () => {
+            const r = await fetch(ADMIN_PATH + '/convert', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rawInput, options, draftConfig: state })
+            });
+            if (!r.ok) throw new Error(await r.text());
+            return r.json();
+        };
+        let data = await callConvert();
+        if (options.autoFlag && data.pendingGeoHosts?.length) {
+            const pending = data.pendingGeoHosts;
+            for (let i = 0; i < pending.length; i += 15) {
+                btn.textContent = 'Resolving GeoIP (' + Math.min(i + 15, pending.length) + '/' + pending.length + ')...';
+                await fetch(ADMIN_PATH + '/geo-lookup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ hosts: pending.slice(i, i + 15) })
+                }).catch(() => {});
+            }
+            btn.textContent = 'Finalizing...';
+            data = await callConvert();
+        }
         qcResult = data;
         renderQcResults(data);
         if (!data.tunnelableCount) toast('No tunnelable WebSocket servers found in input', 'info');

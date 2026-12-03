@@ -27,6 +27,7 @@ Instead of connecting directly to your origin server's IP address, **EdgeRelay**
 - **Cloudflare Workers & Pages Compatible:** Runs seamlessly on both platforms with a single script.
 - **WebSocket Relay:** Proxies `VLESS`, `VMess`, and `Trojan` WebSocket connections behind Cloudflare's edge.
 - **Fallback Website (Masquerade):** Proxies unmatched web traffic to any target URL (e.g., `https://www.w3schools.com`) to blend in.
+- **Revocable Proxy Access Token (Stealth Base62):** Optional global and per-subscription HMAC-SHA256 WebSocket relay authentication using patternless, variable-length Base62 tokens with isolate-memory key caching.
 
 ### 2. Subscriptions (Multi-Profile Output Engine)
 Create as many independent subscription endpoints as needed, each with its own URL path and settings:
@@ -45,12 +46,14 @@ Create as many independent subscription endpoints as needed, each with its own U
 
 ### 3. Sources (Server & Subscription Inputs)
 - **Custom Servers:** Add WebSocket `VMess`, `VLESS`, or `Trojan` links individually, edit fields through a visual modal editor, or import in bulk (non-WS configs are automatically filtered).
+- **Server GeoIP Lookup & Flags:** Inspect resolved IP and country per custom server and prepend country flag emojis in one click.
 - **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64 subscriptions, and Sing-box JSON `outbounds`), with automatic deduplication, 15-minute KV caching, and optional `?sublink=` query overrides.
 
 ### 4. Network & Pools
 - **IP / CIDR / Domain Pool:** Supports single IPv4/IPv6 addresses, IPv4 CIDR, IPv6 CIDR (using `BigInt`), and clean domains with live pool statistics and popup bulk-add tools.
 - **Cloudflare Domains:** Separate pools for **Worker Domains** (TLS & No-TLS) and **Pages Domains** (TLS only — automatically excluded from No-TLS variants).
 - **Global Pools:** Configurable Cloudflare TLS ports (`443, 8443, 2053, 2083, 2087, 2096`), No-TLS ports (`80, 8080, 8880, 2052, 2082, 2086, 2095`), `ALPN` pool, and `Fingerprint` pool.
+- **Interactive Duplicate Manager (`Dups`):** Detect case-insensitive and IPv6-normalized duplicate entries across all global and override pools and selectively choose which entries to remove or keep.
 
 ### 5. F&F Presets
 - Store and manage reusable **Cipher Suites (`cs`)** and **Final Masks (`fm`)** presets (preloaded with `Fragment v1` and `Fragment v2` defaults, live JSON validator, and Format/Minify tools) for Xray F&F clients such as **PattNG**, **PattN**, and **Throne**.
@@ -59,6 +62,7 @@ Create as many independent subscription endpoints as needed, each with its own U
 - **Zero-CDN Admin Panel:** Completely self-contained responsive web UI (mobile & desktop) with Dark/Light themes and no external CSS, JS, or font dependencies.
 - **Security & Maintenance:** HMAC-SHA256 signed `HttpOnly` session cookies, customizable admin panel path, password update support, and one-click upstream subscription cache clearing.
 - **Backup & Restore:** Export/import JSON configuration files locally and manage up to 10 snapshots in Cloudflare KV (passwords excluded).
+- **GeoIP Provider Manager:** Configure a priority fallback chain of custom or free GeoIP APIs with live testing, custom JSON field mapping, 7-day KV caching, and subrequest-budget batching.
 
 ### 7. Quick Convert (Instant Server Converter)
 - Paste single or multiple links (`VMess`, `VLESS`, `Trojan`, `http/https` subscription URLs, Base64, Sing-box JSON, or Xray JSON) to automatically isolate tunnelable WebSocket servers, deduplicate entries, and auto-prefix country flags.
