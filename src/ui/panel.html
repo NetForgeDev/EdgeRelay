@@ -617,6 +617,46 @@
     </main>
 </div>
 
+    <div id="floating-save-bar" class="floating-save-bar hidden">
+        <div class="fsb-info">
+            <span class="fsb-dot"></span>
+            <span>Unsaved changes</span>
+        </div>
+        <div class="fsb-actions">
+            <button class="btn btn-sm" type="button" onclick="discardChanges()">Discard</button>
+            <button id="float-save-btn" class="btn btn-primary btn-sm" type="button" onclick="saveAll()">Save Changes</button>
+        </div>
+    </div>
+
+    <nav class="bottom-nav" aria-label="Mobile Navigation">
+        <button class="bnav-btn active" type="button" data-tab="subscriptions">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m9.86-2.54a4.5 4.5 0 00-6.364-6.364L4.5 8.25"/></svg>
+            <span class="bnav-lbl">Subs</span>
+            <span id="bcnt-subs" class="bnav-badge hidden">0</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="convert">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            <span class="bnav-lbl">Convert</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="sources">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2"/></svg>
+            <span class="bnav-lbl">Sources</span>
+            <span id="bcnt-sources" class="bnav-badge hidden">0</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="network">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>
+            <span class="bnav-lbl">Network</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="fnf">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg>
+            <span class="bnav-lbl">F&amp;F</span>
+            <span id="bcnt-fnf" class="bnav-badge hidden">0</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="settings">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span class="bnav-lbl">Settings</span>
+        </button>
+    </nav>
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
     <div class="modal-dialog wide">

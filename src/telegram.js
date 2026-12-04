@@ -265,7 +265,7 @@ function tgBuildSubsListView(config, page = 0) {
     if (!subs.length) {
         return {
             text: '<b>📋 Subscriptions</b>\n\nNo subscription profiles configured yet.',
-            kb: { inline_keyboard: [[{ text: '🏠 Menu', callback_data: 'menu' }]] }
+            kb: { inline_keyboard: [[{ text: '➕ Create Subscription', callback_data: 'sub_new' }], [{ text: '🏠 Menu', callback_data: 'menu' }]] }
         };
     }
     const totalPages = Math.max(1, Math.ceil(subs.length / TG_PAGE_SIZE));
@@ -279,7 +279,7 @@ function tgBuildSubsListView(config, page = 0) {
         }];
     });
     rows.push(...tgPagerRow(p, totalPages, 'subs'));
-    rows.push([{ text: '🏠 Menu', callback_data: 'menu' }]);
+    rows.push([{ text: '➕ Create Subscription', callback_data: 'sub_new' }, { text: '🏠 Menu', callback_data: 'menu' }]);
     return { text: `<b>📋 Subscriptions (${subs.length})</b>\nSelect a profile to manage, export, or generate QR:`, kb: { inline_keyboard: rows } };
 }
 
@@ -302,6 +302,9 @@ function tgBuildSubDetailView(config, idx, host) {
             [
                 { text: sub.enabled !== false ? '⛔ Disable' : '✅ Enable', callback_data: `subtog:${idx}` },
                 { text: '📱 Send QR', callback_data: `subqr:${idx}` }
+            ],
+            [
+                { text: '⚙️ Edit All Settings', callback_data: `se:${idx}` }
             ],
             [
                 { text: '📄 Send File', callback_data: `subfile:${idx}` },
@@ -586,6 +589,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     const host = url.host;
 
     if (await handleManageCallback(cb, env, ctx, config)) return;
+    if (await handleSubEditorCallback(cb, env, config)) return;
 
     if (data === 'menu') {
         await tgClearState(env, chatId).catch(() => {});
@@ -975,6 +979,7 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
 
     const st = await tgGetState(env, chatId);
     if (await handleManageTextInput(st, text, chatId, env, config)) return;
+    if (await handleSubEditorTextInput(st, text, chatId, env, config)) return;
 
     if (st.mode === 'edit_web') {
         const webUrl = /^https?:\/\//i.test(text) ? text : ('https://' + text);

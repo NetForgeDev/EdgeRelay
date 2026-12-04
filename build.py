@@ -21,6 +21,7 @@ JS_MODULES = [
     "src/ui/qr.js",
     "src/telegram.js",
     "src/telegram-manage.js",
+    "src/telegram-sub-editor.js",
     "src/proxy.js",
     "src/admin-api.js",
     "src/index.js",

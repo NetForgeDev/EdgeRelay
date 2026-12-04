@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v2.0.0';
+const APP_VERSION = 'v2.5.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -2405,7 +2405,7 @@ function tgBuildSubsListView(config, page = 0) {
     if (!subs.length) {
         return {
             text: '<b>📋 Subscriptions</b>\n\nNo subscription profiles configured yet.',
-            kb: { inline_keyboard: [[{ text: '🏠 Menu', callback_data: 'menu' }]] }
+            kb: { inline_keyboard: [[{ text: '➕ Create Subscription', callback_data: 'sub_new' }], [{ text: '🏠 Menu', callback_data: 'menu' }]] }
         };
     }
     const totalPages = Math.max(1, Math.ceil(subs.length / TG_PAGE_SIZE));
@@ -2419,7 +2419,7 @@ function tgBuildSubsListView(config, page = 0) {
         }];
     });
     rows.push(...tgPagerRow(p, totalPages, 'subs'));
-    rows.push([{ text: '🏠 Menu', callback_data: 'menu' }]);
+    rows.push([{ text: '➕ Create Subscription', callback_data: 'sub_new' }, { text: '🏠 Menu', callback_data: 'menu' }]);
     return { text: `<b>📋 Subscriptions (${subs.length})</b>\nSelect a profile to manage, export, or generate QR:`, kb: { inline_keyboard: rows } };
 }
 
@@ -2442,6 +2442,9 @@ function tgBuildSubDetailView(config, idx, host) {
             [
                 { text: sub.enabled !== false ? '⛔ Disable' : '✅ Enable', callback_data: `subtog:${idx}` },
                 { text: '📱 Send QR', callback_data: `subqr:${idx}` }
+            ],
+            [
+                { text: '⚙️ Edit All Settings', callback_data: `se:${idx}` }
             ],
             [
                 { text: '📄 Send File', callback_data: `subfile:${idx}` },
@@ -2726,6 +2729,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     const host = url.host;
 
     if (await handleManageCallback(cb, env, ctx, config)) return;
+    if (await handleSubEditorCallback(cb, env, config)) return;
 
     if (data === 'menu') {
         await tgClearState(env, chatId).catch(() => {});
@@ -3115,6 +3119,7 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
 
     const st = await tgGetState(env, chatId);
     if (await handleManageTextInput(st, text, chatId, env, config)) return;
+    if (await handleSubEditorTextInput(st, text, chatId, env, config)) return;
 
     if (st.mode === 'edit_web') {
         const webUrl = /^https?:\/\//i.test(text) ? text : ('https://' + text);
@@ -3873,6 +3878,424 @@ async function handleManageTextInput(st, text, chatId, env, config) {
     return false;
 }
 
+// @edgerelay-module: src/telegram-sub-editor.js
+const TG_ECH_PRESETS = {
+    cf_udp: { label: 'CF + UDP 1.1.1.1', dom: 'crypto.cloudflare.com', dns: 'udp://1.1.1.1' },
+    cf_doh: { label: 'CF + DoH 1.1.1.1', dom: 'cloudflare-ech.com', dns: 'https://1.1.1.1/dns-query' },
+    cf_dot: { label: 'CF + DoT 1.1.1.1', dom: 'crypto.cloudflare.com', dns: 'tls://1.1.1.1' },
+    cf_gudp: { label: 'CF + UDP 8.8.8.8', dom: 'cloudflare-ech.com', dns: 'udp://8.8.8.8' },
+    cf_h3: { label: 'CF + H3 1.1.1.1', dom: 'cloudflare-ech.com', dns: 'h3://1.1.1.1/dns-query' }
+};
+
+function tgBuildNewSubMenu() {
+    return {
+        text: '<b>➕ Create New Subscription</b>\nChoose a starting template (you can customize every setting right after):',
+        kb: {
+            inline_keyboard: [
+                [{ text: '⚡ Sing-box Clean (JSON)', callback_data: 'sub_mk:sb' }],
+                [{ text: '🛡 Xray F&F (Patterniha)', callback_data: 'sub_mk:fnf' }],
+                [{ text: '🌐 Xray Standard (URIs)', callback_data: 'sub_mk:xr' }],
+                [{ text: '« Subscriptions', callback_data: 'subs:0' }, { text: '🏠 Menu', callback_data: 'menu' }]
+            ]
+        }
+    };
+}
+
+function tgBuildSubEditHub(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const echTxt = (sub.echConfig || sub.echDns) ? `${sub.echConfig || ''}${sub.echDns ? ' + ' + sub.echDns : ''}` : 'OFF';
+    const text =
+        `<b>⚙️ Edit: ${tgEscapeHtml(sub.name)}</b>\n` +
+        `───────────────────\n` +
+        `🔗 Path: <code>${tgEscapeHtml(sub.path)}</code>\n` +
+        `⚙️ Core: <b>${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `🔌 Sources: Custom <b>${sub.includeCustomServers ? 'ON' : 'OFF'}</b> · SubLinks <b>${sub.includeSubLinks ? 'ON' : 'OFF'}</b>\n` +
+        `🎛 Modes: <code>${tgEscapeHtml((sub.genModes || []).join(', ') || 'none')}</code>\n` +
+        `🛡 Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b> · ECH: <code>${tgEscapeHtml(tgShort(echTxt, 28))}</code>\n` +
+        `🔐 Auth: <b>${tgEscapeHtml(sub.proxyAuthMode || 'inherit')}</b> · Pools: IP=${sub.ipPoolMode}, Dom=${sub.domainsMode}, Port=${sub.portsMode}`;
+
+    return {
+        text,
+        kb: {
+            inline_keyboard: [
+                [{ text: '🏷 Rename', callback_data: `se_ren:${idx}` }, { text: '🔗 Edit Path', callback_data: `se_path:${idx}` }],
+                [{ text: '🎲 Random Path', callback_data: `se_rpath:${idx}` }, { text: `🎛 Gen Modes (${(sub.genModes || []).length})`, callback_data: `se_modes:${idx}` }],
+                [
+                    { text: `📝 Custom: ${sub.includeCustomServers ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeCustomServers` },
+                    { text: `🔗 SubLinks: ${sub.includeSubLinks ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeSubLinks` }
+                ],
+                [{ text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }, { text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }],
+                [{ text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }, { text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
+                [{ text: '➕ Extra Servers', callback_data: `se_extra:${idx}` }, { text: '« Profile View', callback_data: `sub:${idx}` }]
+            ]
+        }
+    };
+}
+
+function tgBuildSubModesView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const active = new Set(sub.genModes || []);
+    const modes = [
+        ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
+        ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
+        ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
+    ];
+    const rows = [];
+    for (let i = 0; i < modes.length; i += 2) {
+        rows.push(modes.slice(i, i + 2).map(([key, label]) => ({
+            text: `${active.has(key) ? '✅' : '⬜'} ${label}`,
+            callback_data: `se_m:${idx}:${key}`
+        })));
+    }
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return { text: `<b>🎛 Generation Modes — ${tgEscapeHtml(sub.name)}</b>\nTap to toggle output variants:`, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubFragView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const cur = sub.fragmentMode || 'none';
+    const methods = [['none', 'None'], ['tls_fragment', 'TLS Fragment'], ['tls_record_fragment', 'Record Frag'], ['fnf', 'F&F Patterniha']];
+    const rows = [
+        methods.slice(0, 2).map(([k, l]) => ({ text: `${cur === k ? '✓ ' : ''}${l}`, callback_data: `se_fm:${idx}:${k}` })),
+        methods.slice(2, 4).map(([k, l]) => ({ text: `${cur === k ? '✓ ' : ''}${l}`, callback_data: `se_fm:${idx}:${k}` }))
+    ];
+    let info = `<b>🛡 Fragment &amp; F&amp;F — ${tgEscapeHtml(sub.name)}</b>\nMethod: <b>${cur}</b>`;
+    if (cur === 'tls_fragment') {
+        info += `\nFallback Delay: <code>${tgEscapeHtml(sub.fragmentFallbackDelay || '450ms')}</code>`;
+        rows.push([{ text: '⏱ Edit Fallback Delay', callback_data: `se_fdel:${idx}` }]);
+    } else if (cur === 'fnf') {
+        const csList = config.csPresets || [];
+        const fmList = config.fmPresets || [];
+        const curCs = csList.find(p => p.id === sub.fnfCsId)?.name || 'None';
+        const curFm = fmList.find(p => p.id === sub.fnfFmId)?.name || 'None';
+        info += `\nCS Preset: <b>${tgEscapeHtml(curCs)}</b>\nFM Preset: <b>${tgEscapeHtml(curFm)}</b>`;
+        csList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfCsId === p.id ? '✓ ' : ''}CS: ${tgShort(p.name, 28)}`, callback_data: `se_cs:${idx}:${i}` }]));
+        fmList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfFmId === p.id ? '✓ ' : ''}FM: ${tgShort(p.name, 28)}`, callback_data: `se_fmp:${idx}:${i}` }]));
+    }
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return { text: info, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubEchView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const rows = Object.entries(TG_ECH_PRESETS).map(([k, p]) => [{ text: `🔒 ${p.label}`, callback_data: `se_echp:${idx}:${k}` }]);
+    const bottom = [{ text: '✏️ Custom ECH+DNS', callback_data: `se_echc:${idx}` }, { text: '✖ Disable ECH', callback_data: `se_echp:${idx}:off` }];
+    rows.push(bottom);
+    if (sub.coreType === 'singbox') {
+        rows.push([{ text: `📐 Sing-box Schema: ${sub.echSingboxMode || 'modern'}`, callback_data: `se_echs:${idx}` }]);
+    }
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return {
+        text:
+            `<b>🔒 ECH &amp; DNS — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `Domain/Config: <code>${tgEscapeHtml(sub.echConfig || '(disabled)')}</code>\n` +
+            `DNS Server: <code>${tgEscapeHtml(sub.echDns || '(none)')}</code>` +
+            (sub.coreType === 'singbox' ? `\nSing-box Schema: <b>${tgEscapeHtml(sub.echSingboxMode || 'modern')}</b>` : ''),
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildSubTlsView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const fpLabel = sub.fpMode === 'custom' ? (sub.fpCustom || 'custom') : (sub.fpMode || 'random_list');
+    const alpnLabel = sub.alpnMode === 'custom' ? (sub.alpnCustom || 'custom') : (sub.alpnMode || 'random_list');
+    return {
+        text:
+            `<b>🧬 TLS, Fingerprint &amp; Headers — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `Fingerprint: <code>${tgEscapeHtml(fpLabel)}</code> · ALPN: <code>${tgEscapeHtml(alpnLabel)}</code>\n` +
+            `Packet Encoding: <code>${tgEscapeHtml(sub.packetEncoding || 'xudp')}</code>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: `FP: ${fpLabel}`, callback_data: `se_t:${idx}:fpMode` }, { text: `ALPN: ${alpnLabel}`, callback_data: `se_t:${idx}:alpnMode` }],
+                [
+                    { text: `Insecure: ${sub.allowInsecure ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:allowInsecure` },
+                    { text: `Rand SNI: ${sub.randomizeSniPrefix ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:randomizeSniPrefix` }
+                ],
+                [
+                    { text: `DPI Headers: ${sub.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:randomizeHeaders` },
+                    { text: `PktEnc: ${sub.packetEncoding || 'xudp'}`, callback_data: `se_t:${idx}:packetEncoding` }
+                ],
+                [{ text: '« Edit Profile', callback_data: `se:${idx}` }]
+            ]
+        }
+    };
+}
+
+function tgBuildSubAdvView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const rows = [[{ text: `🔐 Auth Mode: ${sub.proxyAuthMode || 'inherit'}`, callback_data: `se_t:${idx}:proxyAuthMode` }]];
+    if (sub.proxyAuthMode === 'custom') {
+        rows.push([{ text: '🔄 Rotate Sub Proxy Token', callback_data: `se_rot:${idx}` }]);
+    }
+    rows.push([
+        { text: `🌐 IP Pool: ${sub.ipPoolMode}`, callback_data: `se_t:${idx}:ipPoolMode` },
+        ...(sub.ipPoolMode === 'custom' ? [{ text: `✏️ IPs (${(sub.customIpList || []).length})`, callback_data: `se_ips:${idx}` }] : [])
+    ]);
+    rows.push([
+        { text: `☁️ Domains: ${sub.domainsMode}`, callback_data: `se_t:${idx}:domainsMode` },
+        ...(sub.domainsMode === 'custom' ? [{ text: '✏️ Worker', callback_data: `se_dw:${idx}` }, { text: '✏️ Pages', callback_data: `se_dp:${idx}` }] : [])
+    ]);
+    rows.push([
+        { text: `🔌 Ports: ${sub.portsMode}`, callback_data: `se_t:${idx}:portsMode` },
+        ...(sub.portsMode === 'custom' ? [{ text: '🔌 Select Ports', callback_data: `se_pt:${idx}` }] : [])
+    ]);
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return {
+        text:
+            `<b>🌐 Auth &amp; Pool Overrides — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `Proxy Auth: <b>${tgEscapeHtml(sub.proxyAuthMode || 'inherit')}</b>` +
+            (sub.proxyAuthMode === 'custom' && sub.proxyAuthToken ? ` (<code>${tgEscapeHtml(sub.proxyAuthToken.slice(0, 6))}…</code>)` : '') + '\n' +
+            `Custom IPs: <b>${(sub.customIpList || []).length}</b> · Worker Dom: <b>${(sub.customDomainsWorker || []).length}</b> · Pages Dom: <b>${(sub.customDomainsPages || []).length}</b>`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildSubPortsView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const tlsSet = new Set(sub.customPortsTLS || []);
+    const noTlsSet = new Set(sub.customPortsNoTLS || []);
+    const rows = [[{ text: '── Custom TLS Ports ──', callback_data: 'noop' }]];
+    for (let i = 0; i < ALL_TLS_PORTS.length; i += 3) {
+        rows.push(ALL_TLS_PORTS.slice(i, i + 3).map(p => ({ text: `${tlsSet.has(p) ? '✅' : '⬜'} ${p}`, callback_data: `se_ptg:${idx}:t:${p}` })));
+    }
+    rows.push([{ text: '── Custom No-TLS Ports ──', callback_data: 'noop' }]);
+    for (let i = 0; i < ALL_NOTLS_PORTS.length; i += 3) {
+        rows.push(ALL_NOTLS_PORTS.slice(i, i + 3).map(p => ({ text: `${noTlsSet.has(p) ? '✅' : '⬜'} ${p}`, callback_data: `se_ptg:${idx}:n:${p}` })));
+    }
+    rows.push([{ text: '« Auth & Overrides', callback_data: `se_adv:${idx}` }]);
+    return { text: `<b>🔌 Custom Ports — ${tgEscapeHtml(sub.name)}</b>\nTap ports to toggle:`, kb: { inline_keyboard: rows } };
+}
+
+async function handleSubEditorCallback(cb, env, config) {
+    const token = config.telegramBotToken;
+    const chatId = String(cb.message?.chat?.id || '');
+    const msgId = cb.message?.message_id;
+    const data = String(cb.data || '');
+
+    if (data === 'sub_new') {
+        const v = tgBuildNewSubMenu();
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('sub_mk:')) {
+        const kind = data.slice(7);
+        const path = '/sub-' + generateRandomToken(6).toLowerCase();
+        const base = { ...BASE_SUB_DEFAULTS, id: 'sub_' + generateRandomToken(6), enabled: true, path };
+        if (kind === 'fnf') {
+            Object.assign(base, {
+                name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf',
+                fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '',
+                fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, randomizeHeaders: false
+            });
+        } else if (kind === 'xr') {
+            Object.assign(base, { name: 'Xray Standard', coreType: 'xray' });
+        } else {
+            Object.assign(base, { name: 'Sing-box Clean', coreType: 'singbox' });
+        }
+        config.subscriptions.push(normalizeSubscription(base));
+        config = await saveConfig(env, config);
+        const v = tgBuildSubEditHub(config, config.subscriptions.length - 1);
+        await tgEdit(token, chatId, msgId, '✅ Subscription created!\n\n' + v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Created!');
+        return true;
+    }
+
+    if (!data.startsWith('se')) return false;
+    const parts = data.split(':');
+    const cmd = parts[0];
+    const idx = parseInt(parts[1], 10);
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) { await tgAnswer(token, cb.id, 'Subscription not found', true); return true; }
+
+    if (cmd === 'se') { const v = tgBuildSubEditHub(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_modes') { const v = tgBuildSubModesView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_frag') { const v = tgBuildSubFragView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_ech') { const v = tgBuildSubEchView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_tls') { const v = tgBuildSubTlsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_adv') { const v = tgBuildSubAdvView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_pt') { const v = tgBuildSubPortsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+
+    if (cmd === 'se_rpath') {
+        sub.path = '/' + tgRandomSecret(16);
+        config = await saveConfig(env, config);
+        const v = tgBuildSubEditHub(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Random path generated!');
+        return true;
+    }
+    if (cmd === 'se_rot') {
+        sub.proxyAuthToken = tgRandomSecret(20);
+        config = await saveConfig(env, config);
+        const v = tgBuildSubAdvView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Sub token rotated!', true);
+        return true;
+    }
+    if (cmd === 'se_m') {
+        const mode = parts[2];
+        const set = new Set(sub.genModes || []);
+        if (set.has(mode)) {
+            if (set.size <= 1 && !cleanStr(sub.extraServers)) { await tgAnswer(token, cb.id, 'Keep at least 1 mode active', true); return true; }
+            set.delete(mode);
+        } else set.add(mode);
+        sub.genModes = [...set];
+        config = await saveConfig(env, config);
+        const v = tgBuildSubModesView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (cmd === 'se_fm') {
+        sub.fragmentMode = parts[2];
+        if (sub.fragmentMode === 'fnf') {
+            sub.coreType = 'xray';
+            if (!sub.fnfCsId) sub.fnfCsId = config.csPresets?.[0]?.id || '';
+            if (!sub.fnfFmId) sub.fnfFmId = config.fmPresets?.[0]?.id || '';
+            if (sub.fpMode === 'random_list') sub.fpMode = 'unsafe';
+        }
+        config = await saveConfig(env, config);
+        const v = tgBuildSubFragView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Method updated');
+        return true;
+    }
+    if (cmd === 'se_cs' || cmd === 'se_fmp') {
+        const pIdx = parseInt(parts[2], 10);
+        const list = cmd === 'se_cs' ? (config.csPresets || []) : (config.fmPresets || []);
+        if (list[pIdx]) {
+            if (cmd === 'se_cs') sub.fnfCsId = list[pIdx].id; else sub.fnfFmId = list[pIdx].id;
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildSubFragView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Preset selected');
+        return true;
+    }
+    if (cmd === 'se_echp' || cmd === 'se_echs') {
+        if (cmd === 'se_echp') {
+            const k = parts[2];
+            if (k === 'off') { sub.echConfig = ''; sub.echDns = ''; }
+            else if (TG_ECH_PRESETS[k]) { sub.echConfig = TG_ECH_PRESETS[k].dom; sub.echDns = TG_ECH_PRESETS[k].dns; }
+        } else {
+            const ord = ['modern', 'legacy', 'outbound_only'];
+            sub.echSingboxMode = ord[(ord.indexOf(sub.echSingboxMode || 'modern') + 1) % ord.length];
+        }
+        config = await saveConfig(env, config);
+        const v = tgBuildSubEchView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'ECH updated');
+        return true;
+    }
+    if (cmd === 'se_ptg') {
+        const kind = parts[2], port = parseInt(parts[3], 10);
+        const key = kind === 'n' ? 'customPortsNoTLS' : 'customPortsTLS';
+        const set = new Set(sub[key] || []);
+        if (set.has(port)) set.delete(port); else set.add(port);
+        sub[key] = [...set];
+        config = await saveConfig(env, config);
+        const v = tgBuildSubPortsView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (cmd === 'se_t') {
+        const field = parts[2];
+        const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
+        if (['includeCustomServers', 'includeSubLinks', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
+            sub[field] = !sub[field];
+        } else if (field === 'fpMode') {
+            sub.fpMode = cycle(['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
+        } else if (field === 'alpnMode') {
+            sub.alpnMode = cycle(['random_list', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
+        } else if (field === 'packetEncoding') {
+            sub.packetEncoding = cycle(['xudp', 'packet', 'none'], sub.packetEncoding || 'xudp');
+        } else if (field === 'proxyAuthMode') {
+            sub.proxyAuthMode = cycle(['inherit', 'disabled', 'global', 'custom'], sub.proxyAuthMode || 'inherit');
+            if (sub.proxyAuthMode === 'custom' && !cleanStr(sub.proxyAuthToken)) sub.proxyAuthToken = tgRandomSecret(20);
+        } else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
+            sub[field] = sub[field] === 'custom' ? 'global' : 'custom';
+            if (field === 'portsMode' && sub.portsMode === 'custom' && !sub.customPortsTLS?.length && !sub.customPortsNoTLS?.length) {
+                sub.customPortsTLS = [...(config.portListTLS || [443])];
+                sub.customPortsNoTLS = [...(config.portListNoTLS || [80])];
+            }
+        }
+        config = await saveConfig(env, config);
+        const isTls = ['fpMode', 'alpnMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders', 'packetEncoding'].includes(field);
+        const isAdv = ['proxyAuthMode', 'ipPoolMode', 'domainsMode', 'portsMode'].includes(field);
+        const v = isTls ? tgBuildSubTlsView(config, idx) : (isAdv ? tgBuildSubAdvView(config, idx) : tgBuildSubEditHub(config, idx));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Saved');
+        return true;
+    }
+
+    const promptMap = {
+        se_ren: { mode: 'se_ren', back: `se:${idx}`, msg: `🏷 Send new profile name for <b>${tgEscapeHtml(sub.name)}</b>:` },
+        se_path: { mode: 'se_path', back: `se:${idx}`, msg: `🔗 Current path: <code>${tgEscapeHtml(sub.path)}</code>\nSend new endpoint path (e.g. <code>/my-sub</code>):` },
+        se_extra: { mode: 'se_extra', back: `se:${idx}`, msg: `➕ Send Extra Servers (one <code>IP:Port</code> per line, or send <code>-</code> to clear):` },
+        se_fdel: { mode: 'se_fdel', back: `se_frag:${idx}`, msg: `⏱ Send TLS Fragment Fallback Delay (e.g. <code>450ms</code>):` },
+        se_echc: { mode: 'se_echc', back: `se_ech:${idx}`, msg: `🔒 Send ECH shorthand (e.g. <code>crypto.cloudflare.com+udp://1.1.1.1</code>) or <code>-</code> to disable:` },
+        se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Send custom IP/CIDR/Domain list for this subscription (comma/newline separated, or <code>-</code> to clear):` },
+        se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Send custom Worker domains for this subscription (comma/newline separated, or <code>-</code> to clear):` },
+        se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Send custom Pages domains for this subscription (comma/newline separated, or <code>-</code> to clear):` }
+    };
+    if (promptMap[cmd]) {
+        const p = promptMap[cmd];
+        const st = await tgGetState(env, chatId);
+        st.mode = p.mode; st.targetIdx = idx;
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, p.msg + '\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: p.back }]] });
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    return false;
+}
+
+async function handleSubEditorTextInput(st, text, chatId, env, config) {
+    const mode = st.mode || '';
+    if (!mode.startsWith('se_')) return false;
+    const token = config.telegramBotToken;
+    const idx = st.targetIdx;
+    const sub = (config.subscriptions || [])[idx];
+    const clear = async () => { delete st.mode; delete st.targetIdx; await tgSetState(env, chatId, st); };
+    if (!sub) { await clear(); return true; }
+
+    const val = cleanStr(text);
+    const isClear = val === '-';
+    let viewFn = () => tgBuildSubEditHub(config, idx);
+
+    if (mode === 'se_ren') sub.name = val || sub.name;
+    else if (mode === 'se_path') {
+        const nextP = normalizePath(val, sub.path);
+        if (nextP === normalizePath(config.adminPath, '/panel')) {
+            await tgSend(token, chatId, '⚠️ Path cannot match Admin Panel path. Try another or /cancel.');
+            return true;
+        }
+        sub.path = nextP;
+    } else if (mode === 'se_extra') sub.extraServers = isClear ? '' : text.trim();
+    else if (mode === 'se_fdel') { sub.fragmentFallbackDelay = val || '450ms'; viewFn = () => tgBuildSubFragView(config, idx); }
+    else if (mode === 'se_echc') {
+        if (isClear) { sub.echConfig = ''; sub.echDns = ''; }
+        else { const ech = splitEchInput(val, ''); sub.echConfig = ech.domain; sub.echDns = ech.dns; }
+        viewFn = () => tgBuildSubEchView(config, idx);
+    } else if (mode === 'se_ips') { sub.customIpList = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
+    else if (mode === 'se_dw') { sub.customDomainsWorker = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
+    else if (mode === 'se_dp') { sub.customDomainsPages = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
+
+    await clear();
+    config = await saveConfig(env, config);
+    const v = viewFn();
+    await tgSend(token, chatId, '✅ Updated!\n\n' + v.text, v.kb);
+    return true;
+}
+
 // @edgerelay-module: src/proxy.js
 async function handleWebSocketProxy(request, env) {
     const url = new URL(request.url);
@@ -4299,34 +4722,38 @@ function getAdminPanelHtml(adminPath) {
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
 <style>/* @edgerelay-start: src/ui/styles.css */
 :root {
-    --bg: #f3f5f9;
+    --bg: #f1f5f9;
     --surface: #ffffff;
     --surface-alt: #f8fafc;
+    --header-bg: rgba(255, 255, 255, 0.86);
+    --nav-bg: rgba(255, 255, 255, 0.92);
     --border: #e2e8f0;
     --border-focus: #6366f1;
     --text: #0f172a;
     --text-muted: #64748b;
     --primary: #4f46e5;
     --primary-hover: #4338ca;
-    --primary-soft: rgba(79, 70, 229, 0.1);
+    --primary-soft: rgba(79, 70, 229, 0.11);
     --success: #059669;
     --success-soft: rgba(5, 150, 105, 0.12);
     --warning: #d97706;
-    --warning-soft: rgba(217, 119, 6, 0.12);
+    --warning-soft: rgba(217, 119, 6, 0.13);
     --danger: #dc2626;
     --danger-soft: rgba(220, 38, 38, 0.1);
     --info: #0284c7;
     --info-soft: rgba(2, 132, 199, 0.12);
     --shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.06);
     --shadow-lg: 0 20px 45px -10px rgba(15, 23, 42, 0.18);
-    --radius: 14px;
-    --radius-sm: 9px;
+    --radius: 16px;
+    --radius-sm: 10px;
 }
 html.dark {
-    --bg: #0b1120;
+    --bg: #080d1a;
     --surface: #111827;
-    --surface-alt: #182235;
-    --border: #263248;
+    --surface-alt: #162033;
+    --header-bg: rgba(15, 23, 42, 0.84);
+    --nav-bg: rgba(15, 23, 42, 0.93);
+    --border: #233046;
     --border-focus: #818cf8;
     --text: #f1f5f9;
     --text-muted: #94a3b8;
@@ -4336,15 +4763,16 @@ html.dark {
     --success: #34d399;
     --success-soft: rgba(52, 211, 153, 0.14);
     --warning: #fbbf24;
-    --warning-soft: rgba(251, 191, 36, 0.14);
+    --warning-soft: rgba(251, 191, 36, 0.15);
     --danger: #f87171;
     --danger-soft: rgba(248, 113, 113, 0.14);
     --info: #38bdf8;
     --info-soft: rgba(56, 189, 248, 0.15);
-    --shadow: 0 4px 24px -4px rgba(0, 0, 0, 0.45);
-    --shadow-lg: 0 24px 50px -10px rgba(0, 0, 0, 0.7);
+    --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.5);
+    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.78);
 }
-* { box-sizing: border-box; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+button, a, label, input, select { touch-action: manipulation; }
 html, body {
     max-width: 100%;
     overflow-x: clip;
@@ -4364,7 +4792,10 @@ body {
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 
-.auth-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.auth-wrap {
+    min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    background: radial-gradient(circle at 50% 0%, rgba(99, 102, 241, 0.16), transparent 55%), var(--bg);
+}
 .auth-card {
     width: 100%; max-width: 390px; background: var(--surface); border: 1px solid var(--border);
     border-radius: 20px; padding: 34px 28px; box-shadow: var(--shadow-lg);
@@ -4378,7 +4809,13 @@ body {
 .auth-card h1 { margin: 0 0 6px; font-size: 22px; text-align: center; }
 .auth-card p { margin: 0 0 24px; font-size: 13px; color: var(--text-muted); text-align: center; }
 
-.app-header { position: sticky; top: 0; z-index: 40; background: var(--surface); border-bottom: 1px solid var(--border); width: 100%; }
+.app-header {
+    position: sticky; top: 0; z-index: 40; width: 100%;
+    background: var(--surface); background: var(--header-bg);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    padding-top: env(safe-area-inset-top, 0px);
+}
 .header-inner {
     max-width: 1240px; margin: 0 auto; padding: 12px 20px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -4657,6 +5094,10 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
 .sub-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
+    transition: border-color 0.18s ease, transform 0.18s ease;
+}
+@media (hover: hover) {
+    .sub-card:hover { border-color: var(--border-focus); }
 }
 .sub-card.disabled { opacity: 0.62; }
 .sub-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
@@ -4711,10 +5152,13 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
     overscroll-behavior: contain;
 }
 .modal-dialog {
-    width: 100%; max-width: 740px; max-height: 90vh; background: var(--surface);
+    width: 100%; max-width: 740px; max-height: 90dvh; background: var(--surface);
     border: 1px solid var(--border); border-radius: 18px; box-shadow: var(--shadow-lg);
     display: flex; flex-direction: column; overflow: hidden;
+    animation: modalPop 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
+@keyframes modalPop { from { opacity: 0; transform: scale(0.97) translateY(6px); } to { opacity: 1; transform: scale(1) translateY(0); } }
+@keyframes sheetUp { from { opacity: 0; transform: translateY(28px); } to { opacity: 1; transform: translateY(0); } }
 .modal-dialog.wide { max-width: 900px; }
 .modal-dialog.narrow { max-width: 520px; }
 .modal-dialog.confirm-dialog { max-width: 420px; }
@@ -4762,17 +5206,88 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 .input-group input { flex: 1; min-width: 0; }
 .divider-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
-@media (max-width: 600px) {
-    .header-inner { padding: 10px 12px; }
-    .tabs-bar { padding: 0 12px; }
-    .main-container { padding: 16px 12px 72px; }
-    .card, .sub-card { padding: 14px; }
+.bottom-nav {
+    display: none;
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 45;
+    background: var(--surface); background: var(--nav-bg);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid var(--border);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 2px;
+}
+.bnav-btn {
+    position: relative; border: none; background: transparent; color: var(--text-muted);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    padding: 5px 2px; border-radius: 10px; cursor: pointer; font-size: 10px; font-weight: 600;
+    transition: color 0.15s, background-color 0.15s; min-width: 0;
+}
+.bnav-btn svg { width: 20px; height: 20px; flex-shrink: 0; }
+.bnav-btn span.bnav-lbl { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bnav-btn.active { color: var(--primary); background: var(--primary-soft); }
+.bnav-badge {
+    position: absolute; top: 2px; right: calc(50% - 19px);
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    background: var(--primary); color: #fff; font-size: 9.5px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+}
+
+.floating-save-bar {
+    position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%); z-index: 50;
+    width: min(520px, calc(100% - 24px));
+    background: var(--surface); background: var(--nav-bg);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--border-focus); border-radius: 16px;
+    padding: 10px 14px; box-shadow: var(--shadow-lg);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    animation: sheetUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.fsb-info { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; min-width: 0; }
+.fsb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex-shrink: 0; box-shadow: 0 0 0 4px var(--warning-soft); }
+.fsb-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+
+@media (max-width: 760px) {
+    .tabs-bar { display: none; }
+    .bottom-nav { display: grid; }
+    .brand-sub { display: none; }
+    #unsaved-pill, #save-all-btn { display: none !important; }
+    .header-inner { padding: 9px 14px; flex-wrap: nowrap; }
+    .brand-icon { width: 34px; height: 34px; border-radius: 10px; }
+    .brand-title { font-size: 15px; }
+    .header-actions { gap: 6px; flex-wrap: nowrap; }
+    .main-container { padding: 16px 14px calc(132px + env(safe-area-inset-bottom, 0px)); }
+    .floating-save-bar { bottom: calc(70px + env(safe-area-inset-bottom, 0px)); padding: 9px 12px; }
+}
+
+@media (max-width: 640px) {
+    .main-container { padding: 14px 12px calc(132px + env(safe-area-inset-bottom, 0px)); }
+    .card, .sub-card { padding: 14px; border-radius: 14px; }
+    .section-head { margin-bottom: 14px; }
+    .section-head h2 { font-size: 17.5px; }
     .section-tools { width: 100%; }
-    .sub-search { flex: 1; width: auto !important; }
-    .modal-backdrop { padding: 10px; }
-    .modal-body, #sub-modal .modal-body { padding: 12px; }
-    .modal-section { padding: 11px; }
-    .toast-container { left: 12px; right: 12px; max-width: none; }
+    .sub-search { flex: 1; width: auto !important; height: 40px; }
+    input[type="text"], input[type="search"], input[type="password"], select, textarea { font-size: 16px; padding: 9px 11px; }
+    .btn { height: 38px; padding: 0 13px; }
+    .btn-sm { height: 34px; padding: 0 10px; font-size: 12.5px; }
+    .btn-icon { width: 34px; height: 34px; }
+    .modal-backdrop { padding: 0; align-items: flex-end; }
+    .modal-backdrop .modal-dialog:not(.confirm-dialog) {
+        max-width: 100%; max-height: 92dvh; border-radius: 20px 20px 0 0;
+        border-left: none; border-right: none; border-bottom: none;
+        animation: sheetUp 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .modal-backdrop .modal-dialog:not(.confirm-dialog)::before {
+        content: ""; display: block; width: 38px; height: 4px; border-radius: 999px;
+        background: var(--border); margin: 8px auto 0; flex-shrink: 0;
+    }
+    #confirm-modal { align-items: center; padding: 16px; }
+    .modal-dialog.confirm-dialog { max-width: calc(100% - 24px); border-radius: 18px; }
+    .modal-header { padding: 12px 16px; }
+    .modal-body, #sub-modal .modal-body { padding: 14px 16px; }
+    .modal-footer { padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+    .modal-section { padding: 12px; }
+    .toast-container { top: calc(12px + env(safe-area-inset-top, 0px)); left: 12px; right: 12px; max-width: none; }
     .item-row { flex-wrap: wrap; gap: 6px; padding: 10px; }
     .item-row .item-num { min-width: 18px; text-align: left; }
     .item-row .item-body { flex: 1 1 calc(100% - 28px); min-width: 0; }
@@ -5389,6 +5904,46 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </main>
 </div>
 
+    <div id="floating-save-bar" class="floating-save-bar hidden">
+        <div class="fsb-info">
+            <span class="fsb-dot"></span>
+            <span>Unsaved changes</span>
+        </div>
+        <div class="fsb-actions">
+            <button class="btn btn-sm" type="button" onclick="discardChanges()">Discard</button>
+            <button id="float-save-btn" class="btn btn-primary btn-sm" type="button" onclick="saveAll()">Save Changes</button>
+        </div>
+    </div>
+
+    <nav class="bottom-nav" aria-label="Mobile Navigation">
+        <button class="bnav-btn active" type="button" data-tab="subscriptions">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m9.86-2.54a4.5 4.5 0 00-6.364-6.364L4.5 8.25"/></svg>
+            <span class="bnav-lbl">Subs</span>
+            <span id="bcnt-subs" class="bnav-badge hidden">0</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="convert">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+            <span class="bnav-lbl">Convert</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="sources">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2"/></svg>
+            <span class="bnav-lbl">Sources</span>
+            <span id="bcnt-sources" class="bnav-badge hidden">0</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="network">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>
+            <span class="bnav-lbl">Network</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="fnf">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg>
+            <span class="bnav-lbl">F&amp;F</span>
+            <span id="bcnt-fnf" class="bnav-badge hidden">0</span>
+        </button>
+        <button class="bnav-btn" type="button" data-tab="settings">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span class="bnav-lbl">Settings</span>
+        </button>
+    </nav>
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
     <div class="modal-dialog wide">
@@ -6669,6 +7224,8 @@ function markDirty(flag = true) {
         dirty = !!flag;
     }
     document.getElementById('unsaved-pill').classList.toggle('hidden', !dirty);
+    const fsb = document.getElementById('floating-save-bar');
+    if (fsb) fsb.classList.toggle('hidden', !dirty);
 }
 
 function toast(msg, type = 'success') {
@@ -6684,30 +7241,57 @@ function copyText(txt) {
     navigator.clipboard.writeText(txt).then(() => toast('Copied to clipboard!')).catch(() => toast('Copy failed', 'error'));
 }
 
+function tgPostEvent(eventType, eventData) {
+    try {
+        const serialized = eventData === undefined ? '' : JSON.stringify(eventData);
+        if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {
+            window.TelegramWebviewProxy.postEvent(eventType, serialized);
+        } else if (window.external && 'notify' in window.external) {
+            window.external.notify(JSON.stringify({ eventType, eventData }));
+        } else if (window.parent && window.parent !== window) {
+            window.parent.postMessage(JSON.stringify({ eventType, eventData }), '*');
+        }
+    } catch {}
+}
+
+function syncTelegramWebAppTheme(dark) {
+    const bgHex = dark ? '#080d1a' : '#f1f5f9';
+    const hdrHex = dark ? '#0f172a' : '#ffffff';
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) metaTheme.setAttribute('content', bgHex);
+    tgPostEvent('web_app_set_header_color', { color: hdrHex });
+    tgPostEvent('web_app_set_background_color', { color: bgHex });
+    tgPostEvent('web_app_set_bottom_bar_color', { color: hdrHex });
+}
+
 function applyTheme(dark) {
     document.documentElement.classList.toggle('dark', dark);
     document.getElementById('theme-btn').textContent = dark ? 'Light' : 'Dark';
-    const metaTheme = document.getElementById('meta-theme-color');
-    if (metaTheme) metaTheme.setAttribute('content', dark ? '#0b1120' : '#f3f5f9');
+    syncTelegramWebAppTheme(dark);
     localStorage.setItem('darkMode', dark ? 'true' : 'false');
 }
+tgPostEvent('web_app_ready');
+tgPostEvent('web_app_expand');
 applyTheme(localStorage.getItem('darkMode') !== 'false');
 document.getElementById('theme-btn').onclick = () => applyTheme(!document.documentElement.classList.contains('dark'));
 
-document.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        const target = btn.dataset.tab;
-        ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
-            document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
-        });
-        if (target === 'network') {
-            ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
-        } else if (target === 'convert') {
-            populateQcSelects();
-        }
+function switchTab(target) {
+    document.querySelectorAll('.tab-btn, .bnav-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.tab === target);
     });
+    ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
+    });
+    if (target === 'network') {
+        ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+    } else if (target === 'convert') {
+        populateQcSelects();
+    }
+    if (window.innerWidth <= 760) window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+document.querySelectorAll('.tab-btn, .bnav-btn').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
 function syncBodyScrollLock() {
@@ -7063,9 +7647,16 @@ function updateCounts() {
     const subs = state.subscriptions || [];
     const activeSubs = subs.filter(s => s.enabled !== false).length;
     const srcTotal = (state.customServers || []).length + (state.defaultSublink || []).length;
+    const fnfTotal = (state.csPresets || []).length + (state.fmPresets || []).length;
     document.getElementById('cnt-subs').textContent = subs.length;
     document.getElementById('cnt-sources').textContent = srcTotal;
-    document.getElementById('cnt-fnf').textContent = (state.csPresets || []).length + (state.fmPresets || []).length;
+    document.getElementById('cnt-fnf').textContent = fnfTotal;
+    [['bcnt-subs', subs.length], ['bcnt-sources', srcTotal], ['bcnt-fnf', fnfTotal]].forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = val > 99 ? '99+' : val;
+        el.classList.toggle('hidden', val <= 0);
+    });
     const csLen = (state.csPresets || []).length;
     const fmLen = (state.fmPresets || []).length;
     const customAuthSubs = subs.filter(s => s.proxyAuthMode === 'custom' && s.proxyAuthToken).length;
@@ -8929,10 +9520,9 @@ async function saveAll() {
     const newPass = document.getElementById('cfg-newPassword').value.trim();
     if (newPass) payload.newAdminPassword = newPass;
 
+    const saveBtns = [document.getElementById('save-all-btn'), document.getElementById('float-save-btn')].filter(Boolean);
     try {
-        const btn = document.getElementById('save-all-btn');
-        btn.textContent = 'Saving...';
-        btn.disabled = true;
+        saveBtns.forEach(b => { b.textContent = 'Saving...'; b.disabled = true; });
         const res = await fetch(ADMIN_PATH + '/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -8955,9 +9545,7 @@ async function saveAll() {
     } catch (e) {
         toast('Save error: ' + e.message, 'error');
     } finally {
-        const btn = document.getElementById('save-all-btn');
-        btn.textContent = 'Save Changes';
-        btn.disabled = false;
+        saveBtns.forEach(b => { b.textContent = 'Save Changes'; b.disabled = false; });
     }
 }
 document.getElementById('save-all-btn').onclick = saveAll;

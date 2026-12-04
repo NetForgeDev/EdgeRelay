@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v2.0.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v2.5.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -19,6 +19,7 @@ Source code is organized modularly under `src/` and compiled into a single self-
 - `src/generator.js` — Sing-box / Xray / F&F / ECH builders, `generateServerVariants`, `formatVariantsOutput`, `buildSubscriptionContent`, `handleSubscriptionRequest`.
 - `src/telegram.js` — Optional Telegram Bot & Mini App webhook engine (`handleTelegramWebhook`), offline 1-bit PNG QR encoder (`encodeQrPng` reusing `generateQrMatrix`), Dashboard, paginated Subscriptions manager (toggle/core/format/duplicate/delete/QR/file), direct chat Quick Convert, Proxy Auth, Tools, KV Snapshots, Fallback URL editor, and Bot API webhook + `setChatMenuButton` (`Open Panel`) helpers.
 - `src/telegram-manage.js` — Paginated Telegram Bot CRUD managers for Input Sources (Custom Servers WS with GeoIP/rename/edit/delete/Auto-Flag + External Sub Links) and Network & Pools (IP/CIDR/Domain Pool with All/IPv4/IPv6/Dom filter & Dedupe, Worker/Pages Domains, and Global TLS/No-TLS Port toggle grid).
+- `src/telegram-sub-editor.js` — Full Telegram Bot Subscription Creator (`Sing-box Clean`, `Xray F&F`, `Xray Standard`) and 6-section interactive Subscription Profile Editor (Name/Path/Random Path, Sources, 6 Gen Modes, Extra Servers, Fragment/F&F + CS/FM presets, ECH+DNS presets & schema, TLS/FP/ALPN/Headers/PacketEncoding, Proxy Auth + token rotation, and Custom IP/Domain/Port overrides).
 - `src/proxy.js` — `handleWebSocketProxy` (pure `fetch()` WebSocket reverse proxy with 5-min `PROXY_CACHE_TTL` + 30s `FORCE_REFRESH_COOLDOWN`).
 - `src/admin-api.js` — `handleAdminPanel` (all Admin Panel REST API routes).
 - `src/index.js` — `export default { async fetch(...) }` top-level request router.
@@ -97,6 +98,7 @@ Other built-in UI components:
 - **Smart `Unsaved Changes` + `Discard`** (`buildComparableSnapshot` compares live DOM + `state` against `savedComparable`; manual reverts clear dirty state automatically).
 - **Unified Confirm Modal** (`confirmDelete` with `danger`/`primary`/`warning` variants; never use native `confirm()`/`prompt()`).
 - **Stacked Modal Scroll Lock** (`openModal`/`closeModal` + `syncBodyScrollLock()`).
+- **Mobile-First & Telegram Mini App UI (`v2.5.0`, Zero-CDN):** Dark Mode default, translucent Glassmorphic sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, active at `<= 760px` with live badges), animated **Floating Save Bar** (`.floating-save-bar`, slides up only when dirty), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs to prevent iOS WebView auto-zoom, `safe-area-inset` padding, and native Zero-CDN Telegram WebView bridge (`tgPostEvent` via `TelegramWebviewProxy.postEvent` / `postMessage` sending `web_app_ready`, `web_app_expand`, `web_app_set_header_color`, `web_app_set_background_color`, and `web_app_set_bottom_bar_color` live on Dark/Light toggle).
 
 ---
 

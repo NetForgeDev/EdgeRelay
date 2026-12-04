@@ -332,6 +332,8 @@ function markDirty(flag = true) {
         dirty = !!flag;
     }
     document.getElementById('unsaved-pill').classList.toggle('hidden', !dirty);
+    const fsb = document.getElementById('floating-save-bar');
+    if (fsb) fsb.classList.toggle('hidden', !dirty);
 }
 
 function toast(msg, type = 'success') {
@@ -347,30 +349,57 @@ function copyText(txt) {
     navigator.clipboard.writeText(txt).then(() => toast('Copied to clipboard!')).catch(() => toast('Copy failed', 'error'));
 }
 
+function tgPostEvent(eventType, eventData) {
+    try {
+        const serialized = eventData === undefined ? '' : JSON.stringify(eventData);
+        if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {
+            window.TelegramWebviewProxy.postEvent(eventType, serialized);
+        } else if (window.external && 'notify' in window.external) {
+            window.external.notify(JSON.stringify({ eventType, eventData }));
+        } else if (window.parent && window.parent !== window) {
+            window.parent.postMessage(JSON.stringify({ eventType, eventData }), '*');
+        }
+    } catch {}
+}
+
+function syncTelegramWebAppTheme(dark) {
+    const bgHex = dark ? '#080d1a' : '#f1f5f9';
+    const hdrHex = dark ? '#0f172a' : '#ffffff';
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) metaTheme.setAttribute('content', bgHex);
+    tgPostEvent('web_app_set_header_color', { color: hdrHex });
+    tgPostEvent('web_app_set_background_color', { color: bgHex });
+    tgPostEvent('web_app_set_bottom_bar_color', { color: hdrHex });
+}
+
 function applyTheme(dark) {
     document.documentElement.classList.toggle('dark', dark);
     document.getElementById('theme-btn').textContent = dark ? 'Light' : 'Dark';
-    const metaTheme = document.getElementById('meta-theme-color');
-    if (metaTheme) metaTheme.setAttribute('content', dark ? '#0b1120' : '#f3f5f9');
+    syncTelegramWebAppTheme(dark);
     localStorage.setItem('darkMode', dark ? 'true' : 'false');
 }
+tgPostEvent('web_app_ready');
+tgPostEvent('web_app_expand');
 applyTheme(localStorage.getItem('darkMode') !== 'false');
 document.getElementById('theme-btn').onclick = () => applyTheme(!document.documentElement.classList.contains('dark'));
 
-document.querySelectorAll('.tab-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        const target = btn.dataset.tab;
-        ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
-            document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
-        });
-        if (target === 'network') {
-            ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
-        } else if (target === 'convert') {
-            populateQcSelects();
-        }
+function switchTab(target) {
+    document.querySelectorAll('.tab-btn, .bnav-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.tab === target);
     });
+    ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
+        document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
+    });
+    if (target === 'network') {
+        ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+    } else if (target === 'convert') {
+        populateQcSelects();
+    }
+    if (window.innerWidth <= 760) window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+document.querySelectorAll('.tab-btn, .bnav-btn').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
 function syncBodyScrollLock() {
@@ -726,9 +755,16 @@ function updateCounts() {
     const subs = state.subscriptions || [];
     const activeSubs = subs.filter(s => s.enabled !== false).length;
     const srcTotal = (state.customServers || []).length + (state.defaultSublink || []).length;
+    const fnfTotal = (state.csPresets || []).length + (state.fmPresets || []).length;
     document.getElementById('cnt-subs').textContent = subs.length;
     document.getElementById('cnt-sources').textContent = srcTotal;
-    document.getElementById('cnt-fnf').textContent = (state.csPresets || []).length + (state.fmPresets || []).length;
+    document.getElementById('cnt-fnf').textContent = fnfTotal;
+    [['bcnt-subs', subs.length], ['bcnt-sources', srcTotal], ['bcnt-fnf', fnfTotal]].forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = val > 99 ? '99+' : val;
+        el.classList.toggle('hidden', val <= 0);
+    });
     const csLen = (state.csPresets || []).length;
     const fmLen = (state.fmPresets || []).length;
     const customAuthSubs = subs.filter(s => s.proxyAuthMode === 'custom' && s.proxyAuthToken).length;
@@ -2592,10 +2628,9 @@ async function saveAll() {
     const newPass = document.getElementById('cfg-newPassword').value.trim();
     if (newPass) payload.newAdminPassword = newPass;
 
+    const saveBtns = [document.getElementById('save-all-btn'), document.getElementById('float-save-btn')].filter(Boolean);
     try {
-        const btn = document.getElementById('save-all-btn');
-        btn.textContent = 'Saving...';
-        btn.disabled = true;
+        saveBtns.forEach(b => { b.textContent = 'Saving...'; b.disabled = true; });
         const res = await fetch(ADMIN_PATH + '/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2618,9 +2653,7 @@ async function saveAll() {
     } catch (e) {
         toast('Save error: ' + e.message, 'error');
     } finally {
-        const btn = document.getElementById('save-all-btn');
-        btn.textContent = 'Save Changes';
-        btn.disabled = false;
+        saveBtns.forEach(b => { b.textContent = 'Save Changes'; b.disabled = false; });
     }
 }
 document.getElementById('save-all-btn').onclick = saveAll;
