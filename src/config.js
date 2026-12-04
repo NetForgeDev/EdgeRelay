@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.9.1';
+const APP_VERSION = 'v2.0.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -107,6 +107,19 @@ const DEFAULT_GEO_PROVIDERS = [
     }
 ];
 
+const DEFAULT_TG_CONVERT_PREFS = {
+    presetSubId: '',
+    coreType: 'singbox',
+    outputFormat: 'plain',
+    fragmentMode: 'none',
+    genModes: ['ip_tls'],
+    autoFlag: true,
+    dedupe: true,
+    allowInsecure: true,
+    randomizeSniPrefix: true,
+    randomizeHeaders: true
+};
+
 const DEFAULT_CONFIG = {
     adminPassword: '0000',
     ipList: ['104.21.32.1', '172.66.210.0/24', 'www.speedtest.net'],
@@ -123,6 +136,12 @@ const DEFAULT_CONFIG = {
     adminPath: '/panel',
     enableProxyAuth: false,
     proxyAuthToken: '',
+    telegramEnabled: false,
+    telegramBotToken: '',
+    telegramAllowedChatIds: [],
+    telegramWebhookPath: '/tg-webhook',
+    telegramWebhookSecret: '',
+    telegramConvertPrefs: structuredClone(DEFAULT_TG_CONVERT_PREFS),
     geoProviders: structuredClone(DEFAULT_GEO_PROVIDERS),
     csPresets: [
         { id: 'cs_default_1', name: 'Patterniha Default (TLS 1.3 + 1.2)', value: DEFAULT_CS_VALUE }
@@ -322,6 +341,36 @@ function migrateLegacyConfig(config) {
         return normalizeSubscription(s);
     });
 
+    if (config.telegramEnabled === undefined) { config.telegramEnabled = false; changed = true; }
+    if (config.telegramBotToken === undefined) { config.telegramBotToken = ''; changed = true; }
+    if (!Array.isArray(config.telegramAllowedChatIds)) {
+        config.telegramAllowedChatIds = toStrArray(config.telegramAllowedChatIds);
+        changed = true;
+    }
+    const normTgPath = normalizePath(config.telegramWebhookPath, '/tg-webhook');
+    if (config.telegramWebhookPath !== normTgPath) { config.telegramWebhookPath = normTgPath; changed = true; }
+    if (config.telegramWebhookSecret === undefined) { config.telegramWebhookSecret = ''; changed = true; }
+    if (!config.telegramConvertPrefs || typeof config.telegramConvertPrefs !== 'object' || Array.isArray(config.telegramConvertPrefs)) {
+        config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
+        changed = true;
+    } else {
+        const p = config.telegramConvertPrefs;
+        config.telegramConvertPrefs = {
+            ...DEFAULT_TG_CONVERT_PREFS,
+            ...p,
+            presetSubId: cleanStr(p.presetSubId),
+            coreType: p.fragmentMode === 'fnf' ? 'xray' : (p.coreType === 'xray' ? 'xray' : 'singbox'),
+            outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
+            fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
+            genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
+            autoFlag: p.autoFlag !== false,
+            dedupe: p.dedupe !== false,
+            allowInsecure: p.allowInsecure !== false,
+            randomizeSniPrefix: p.randomizeSniPrefix !== false,
+            randomizeHeaders: p.randomizeHeaders !== false
+        };
+    }
+
     config.adminPath = normalizePath(config.adminPath, '/panel');
     return { config, changed };
 }
@@ -354,5 +403,13 @@ async function getConfig(env, forceRefresh = false, maxAge = CACHE_TTL) {
 
     cachedConfig = config;
     lastCacheFetch = now;
+    return config;
+}
+
+async function saveConfig(env, nextConfig) {
+    const { config } = migrateLegacyConfig(nextConfig);
+    await env.KV.put('worker_config', Base64.encode(JSON.stringify(config)));
+    cachedConfig = config;
+    lastCacheFetch = Date.now();
     return config;
 }

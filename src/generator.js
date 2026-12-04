@@ -517,3 +517,99 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
         }
     });
 }
+
+async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlHostname) {
+    const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
+    const parsedDirect = parseConfigSource(rawInput);
+    const rawTunnelable = [...parsedDirect.tunnelable];
+    let skippedCount = parsedDirect.skippedCount;
+    let fetchedSubsCount = 0;
+    let failedSubsCount = 0;
+
+    const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
+    if (uniqueSubLinks.length) {
+        const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
+            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
+            try {
+                const cached = await env.KV.get(cacheKey);
+                if (cached) return cached;
+            } catch {}
+            try {
+                const resp = await fetchWithTimeout(subLink, 2500);
+                if (!resp.ok) return null;
+                const txt = await resp.text();
+                ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
+                return txt;
+            } catch { return null; }
+        }));
+        for (const body of fetched) {
+            if (!body) { failedSubsCount++; continue; }
+            fetchedSubsCount++;
+            const subRes = parseConfigSource(body);
+            rawTunnelable.push(...subRes.tunnelable);
+            skippedCount += subRes.skippedCount;
+        }
+    }
+
+    const dedupe = options?.dedupe !== false;
+    const seenServers = new Set();
+    const tunnelable = [];
+    let dedupedCount = 0;
+    for (const item of rawTunnelable) {
+        const { parsed, type } = item;
+        const uuid = type === 'trojan' ? parsed.password : parsed.id;
+        const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+        if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
+        seenServers.add(dupKey);
+        tunnelable.push(item);
+    }
+
+    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, optSub);
+    const autoFlag = options?.autoFlag !== false;
+    const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
+    const pendingGeoSet = new Set();
+    const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
+    const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, config, geoBudget, pendingGeoSet) : {};
+
+    const allVariants = [];
+    const variantMeta = [];
+    let counter = 1;
+    for (const item of tunnelable) {
+        const { parsed, type } = item;
+        const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
+        const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
+        const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
+        const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
+        const finalBaseName = `${flagPrefix}${rawName}`.trim();
+        if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${finalBaseName}`;
+        else parsed.name = `⚡ [${counter}] ${finalBaseName}`;
+
+        const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, config, '', urlHostname, fnfCsValue, fnfFmValue);
+        if (variants.length) {
+            variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
+            counter++;
+        }
+    }
+
+    const { isSingbox, hasDnsBlock, plainText } = formatVariantsOutput(allVariants, optSub);
+    const plainAll = allVariants.length ? plainText : '';
+    const items = allVariants.map((v, i) => {
+        const uri = toStandardUri(v);
+        const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
+        return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
+    });
+
+    return {
+        tunnelableCount: tunnelable.length,
+        skippedCount,
+        dedupedCount,
+        fetchedSubsCount,
+        failedSubsCount,
+        pendingGeoHosts: [...pendingGeoSet],
+        convertedCount: allVariants.length,
+        coreType: isSingbox ? 'singbox' : 'xray',
+        plainAll,
+        base64All: plainAll ? Base64.encode(plainAll) : '',
+        items
+    };
+}

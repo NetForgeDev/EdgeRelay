@@ -85,7 +85,7 @@ function qrPenalty(m, sz) {
     return score;
 }
 
-function generateQrSvg(text) {
+function generateQrMatrix(text) {
     const bytes = Array.from(new TextEncoder().encode(String(text || '')));
     let ver = 0, capBytes = 0;
     for (let v = 1; v <= 40; v++) {
@@ -217,7 +217,11 @@ function generateQrSvg(text) {
     }
     applyMask(bestMask);
     drawFmt(bestMask);
+    return { size: sz, modules: mod };
+}
 
+function generateQrSvg(text) {
+    const { size: sz, modules: mod } = generateQrMatrix(text);
     const b = 4, total = sz + b * 2;
     let path = '';
     for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {

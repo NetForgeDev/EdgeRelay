@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v1.9.1)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v2.0.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -17,6 +17,8 @@ Source code is organized modularly under `src/` and compiled into a single self-
 - `src/parsers.js` — `cleanParsedServer`, `decodeUriConfig`, `extractOutboundFromJson`, `parseConfigSource`.
 - `src/geoip.js` — Cloudflare DoH, GeoIP provider chain, `lookupGeoBatch` with 50-subrequest budget protection.
 - `src/generator.js` — Sing-box / Xray / F&F / ECH builders, `generateServerVariants`, `formatVariantsOutput`, `buildSubscriptionContent`, `handleSubscriptionRequest`.
+- `src/telegram.js` — Optional Telegram Bot & Mini App webhook engine (`handleTelegramWebhook`), offline 1-bit PNG QR encoder (`encodeQrPng` reusing `generateQrMatrix`), Dashboard, paginated Subscriptions manager (toggle/core/format/duplicate/delete/QR/file), direct chat Quick Convert, Proxy Auth, Tools, KV Snapshots, Fallback URL editor, and Bot API webhook + `setChatMenuButton` (`Open Panel`) helpers.
+- `src/telegram-manage.js` — Paginated Telegram Bot CRUD managers for Input Sources (Custom Servers WS with GeoIP/rename/edit/delete/Auto-Flag + External Sub Links) and Network & Pools (IP/CIDR/Domain Pool with All/IPv4/IPv6/Dom filter & Dedupe, Worker/Pages Domains, and Global TLS/No-TLS Port toggle grid).
 - `src/proxy.js` — `handleWebSocketProxy` (pure `fetch()` WebSocket reverse proxy with 5-min `PROXY_CACHE_TTL` + 30s `FORCE_REFRESH_COOLDOWN`).
 - `src/admin-api.js` — `handleAdminPanel` (all Admin Panel REST API routes).
 - `src/index.js` — `export default { async fetch(...) }` top-level request router.
@@ -37,6 +39,8 @@ Binding name MUST remain `env.KV`:
 - `gh_update_cache` — GitHub latest release cache (`UPDATE_CACHE_TTL = 14400`, 4 hours; 15 min backoff on 403/429; 60s manual re-check cooldown).
 - `edgerelay_backups` — Single key holding up to 10 KV snapshots (excludes `adminPassword`).
 - `geo_cache_map` — Single compact JSON map (capped at 500 entries, 7-day TTL per entry) so batch GeoIP lookups use 1 KV read + 1 KV write instead of N writes.
+- `tg_state:<chatId>` — Ephemeral Telegram Bot conversation state (`expirationTtl: 300`, 5 min; only created during interactive Quick Add / Quick Convert preset selection).
+- `tg_last_conv:<chatId>` — Short-lived cache (`expirationTtl: 600`, 10 min) of the latest Telegram Quick Convert result to power instant post-convert actions (File, Base64, GeoIP details, QR, Re-run + Flag). Persistent Quick Convert preset & settings live in `config.telegramConvertPrefs`.
 
 ---
 
@@ -48,11 +52,16 @@ Requests are routed strictly in this order:
    - Strips `pathSegments[0]`, decodes target, and forwards WS stream to origin (`0%` throughput impact; `<0.2ms` warm handshake overhead via isolate-cached `CryptoKey` in `hmacKeyCache`).
 2. **Admin Panel (`config.adminPath`, default `/panel`) → `handleAdminPanel(...)`:**
    - Authenticated via stateless **HMAC-SHA256 `HttpOnly` cookie (`cf_sub_auth`)** signed with `config.adminPassword` (password rotation invalidates all old sessions).
-   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`.
-3. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
+   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`, `POST /telegram/set-webhook`, `POST /telegram/remove-webhook`, `POST /telegram/status`.
+3. **Optional Telegram Webhook (`POST config.telegramWebhookPath`, default `/tg-webhook`) → `handleTelegramWebhook(...)`:**
+   - Only active when `config.telegramEnabled && config.telegramBotToken` (zero overhead when disabled).
+   - Always reads fresh config (`getConfig(env, true)`) before handling webhook updates so multiple Workers/Pages sharing the same KV never suffer stale-cache overwrites.
+   - Verifies `X-Telegram-Bot-Api-Secret-Token` against `config.telegramWebhookSecret` and enforces `config.telegramAllowedChatIds` allowlist (fails closed; allows `/id` only when allowlist is empty for initial setup).
+   - `tgRegisterWebhook` automatically sets Telegram's persistent `Open Panel` Chat Menu Button (`setChatMenuButton` web_app) and bot commands.
+4. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
    - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath` (no `/64` or `/raw` URL suffixes; each profile defines its own `coreType` and `outputFormat`). Optional `?sublink=` query param supported.
    - Response headers ALWAYS include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url: GITHUB_REPO_URL`, and `Support-Url: GITHUB_REPO_URL` (mandatory attribution — do NOT make GitHub URL headers removable).
-4. **Fallback Masquerade Website:** Any unmatched normal HTTP request is proxied to `config.defaultWebsite` (never affected by Proxy Access Token).
+5. **Fallback Masquerade Website:** Any unmatched normal HTTP request is proxied to `config.defaultWebsite` (never affected by Proxy Access Token).
 
 ---
 
@@ -81,7 +90,7 @@ Six top-level tabs:
 3. **Sources:** Custom Servers (WS) & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`, `↑`/`↓` reordering), optional custom labels for External Sub Links (`config.sublinkNames` map, shown cleanly on rows & in `#source-picker-modal` search/list), visual WS server editor, Bulk import, per-row GeoIP inspect + prepend flag, persistent country/flag badges hydrated on panel load via `cacheOnly` KV lookup (`hostGeoCache`), and batch **Auto Flag** (with confirm modal + skips servers already starting with a flag emoji `0x1F1E6–0x1F1FF`).
 4. **Network & Pools:** IP/CIDR/Domain Pool (live `All / IPv4 / IPv6 / Domains` filter preserving hidden items & order), `Sep: ,` / `Sep: ↵` toggle, `Expand/Collapse`, `+ Add` modal (with optional duplicate skip), interactive **Duplicate Manager (`Dups` → `#dedupe-modal`)** across all 9 global & override pools, Worker/Pages domains, compact port grids, interactive ALPN/FP toggle chips.
 5. **F&F Presets:** Cipher Suites (`cs`) & Final Masks (`fm`) library (collapsible > 4 items, `Fragment v1` & `v2` defaults, live JSON validator + Format/Minify).
-6. **General & Security:** Fallback Masquerade URL, randomizable Admin Panel Path, password change, Proxy Access Token (`Require` toggle + `Rotate`/`Copy`), 6-tile live System Overview, Clear Sub Cache + Update Checker, **GeoIP API Providers** (priority `↑`/`↓`, live `Test`, `Clear Geo Cache`, `Reset Defaults`), and **Backup & Restore** (local JSON Export/Import + up to 10 KV Snapshots).
+6. **General & Security:** Fallback Masquerade URL, randomizable Admin Panel Path, password change, Proxy Access Token (`Require` toggle + `Rotate`/`Copy`), 6-tile live System Overview, Clear Sub Cache + Update Checker, **Telegram Bot & Mini App (Optional)** (Enable toggle, Bot Token, Allowed Chat IDs, randomizable Webhook Path, rotatable Secret Token, `Save & Set Webhook`, `Remove Webhook`, `Check Status`), **GeoIP API Providers** (priority `↑`/`↓`, live `Test`, `Clear Geo Cache`, `Reset Defaults`), and **Backup & Restore** (local JSON Export/Import + up to 10 KV Snapshots).
 
 Other built-in UI components:
 - **Pure-SVG Offline QR Engine** (`generateQrSvg`, ISO/IEC 18004 Versions 1–40, PNG & SVG download).

@@ -222,3 +222,77 @@ async function fetchWithTimeout(url, timeout = 2500, options = {}) {
         throw e;
     }
 }
+
+async function checkLatestRelease(env, ctx, force = false) {
+    let cached = null;
+    try {
+        const raw = await env.KV.get(UPDATE_CACHE_KEY);
+        if (raw) cached = JSON.parse(raw);
+    } catch {}
+
+    if (cached && (!force || (Date.now() - (cached.fetchedAt || 0) < 60000))) {
+        if (cached.rateLimited && !cached.data) {
+            return { currentVersion: APP_VERSION, updateAvailable: false, rateLimited: true, cached: true };
+        }
+        if (cached.data) {
+            return {
+                ...cached.data,
+                currentVersion: APP_VERSION,
+                updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
+                cached: true
+            };
+        }
+    }
+
+    try {
+        const resp = await fetchWithTimeout(GITHUB_LATEST_RELEASE_API, 4000, {
+            headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'EdgeRelay/' + APP_VERSION }
+        });
+
+        if (!resp.ok) {
+            if (resp.status === 403 || resp.status === 429) {
+                ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({
+                    fetchedAt: Date.now(),
+                    rateLimited: true,
+                    data: cached?.data || null
+                }), { expirationTtl: 900 }));
+            }
+            if (cached?.data) {
+                return {
+                    ...cached.data,
+                    currentVersion: APP_VERSION,
+                    updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
+                    cached: true
+                };
+            }
+            return {
+                currentVersion: APP_VERSION,
+                updateAvailable: false,
+                rateLimited: resp.status === 403 || resp.status === 429,
+                error: 'GitHub API returned HTTP ' + resp.status
+            };
+        }
+
+        const rel = await resp.json();
+        const data = {
+            tagName: cleanStr(rel.tag_name),
+            name: cleanStr(rel.name) || cleanStr(rel.tag_name),
+            body: rel.body || '',
+            htmlUrl: cleanStr(rel.html_url) || `${GITHUB_REPO_URL}/releases/latest`,
+            publishedAt: cleanStr(rel.published_at),
+            assets: Array.isArray(rel.assets)
+                ? rel.assets.slice(0, 6).map(a => ({ name: cleanStr(a.name), url: cleanStr(a.browser_download_url) }))
+                : []
+        };
+
+        ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({ fetchedAt: Date.now(), data }), { expirationTtl: UPDATE_CACHE_TTL }));
+        return {
+            ...data,
+            currentVersion: APP_VERSION,
+            updateAvailable: compareVersions(data.tagName, APP_VERSION) > 0,
+            cached: false
+        };
+    } catch (e) {
+        return { currentVersion: APP_VERSION, updateAvailable: false, error: e.message };
+    }
+}

@@ -188,6 +188,9 @@ window.generateRandomPathFor = (target) => {
 
     if (target === 'sub') {
         document.getElementById('sm-path').value = path;
+    } else if (target === 'tg') {
+        document.getElementById('cfg-telegramWebhookPath').value = path;
+        markDirty(true);
     } else {
         document.getElementById('cfg-adminPath').value = path;
         markDirty(true);
@@ -261,6 +264,11 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let adminPath = src.adminPath || '/panel';
     let enableProxyAuth = !!src.enableProxyAuth;
     let proxyAuthToken = src.proxyAuthToken || '';
+    let telegramEnabled = !!src.telegramEnabled;
+    let telegramBotToken = src.telegramBotToken || '';
+    let telegramAllowedChatIds = src.telegramAllowedChatIds || [];
+    let telegramWebhookPath = src.telegramWebhookPath || '/tg-webhook';
+    let telegramWebhookSecret = src.telegramWebhookSecret || '';
 
     if (readFromDom) {
         const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
@@ -282,6 +290,11 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
         enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
         proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
+        telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
+        telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
+        telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
+        telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
+        telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
     }
 
     return JSON.stringify({
@@ -298,6 +311,11 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         adminPath: String(adminPath).trim() || '/panel',
         enableProxyAuth: !!enableProxyAuth,
         proxyAuthToken: String(proxyAuthToken).trim(),
+        telegramEnabled: !!telegramEnabled,
+        telegramBotToken: String(telegramBotToken).trim(),
+        telegramAllowedChatIds: (telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean),
+        telegramWebhookPath: String(telegramWebhookPath).trim() || '/tg-webhook',
+        telegramWebhookSecret: String(telegramWebhookSecret).trim(),
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
@@ -332,9 +350,11 @@ function copyText(txt) {
 function applyTheme(dark) {
     document.documentElement.classList.toggle('dark', dark);
     document.getElementById('theme-btn').textContent = dark ? 'Light' : 'Dark';
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) metaTheme.setAttribute('content', dark ? '#0b1120' : '#f3f5f9');
     localStorage.setItem('darkMode', dark ? 'true' : 'false');
 }
-applyTheme(localStorage.getItem('darkMode') === 'true');
+applyTheme(localStorage.getItem('darkMode') !== 'false');
 document.getElementById('theme-btn').onclick = () => applyTheme(!document.documentElement.classList.contains('dark'));
 
 document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -1964,6 +1984,11 @@ function syncNetworkAndSettingsToState() {
     state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
     state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
     state.proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
+    state.telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
+    state.telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
+    state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
+    state.telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
+    state.telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
 
     renderIpPoolTextarea();
     document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\n' : ', ');
@@ -2012,6 +2037,11 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
     document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
     document.getElementById('cfg-proxyAuthToken').value = state.proxyAuthToken || '';
+    document.getElementById('cfg-telegramEnabled').checked = !!state.telegramEnabled;
+    document.getElementById('cfg-telegramBotToken').value = state.telegramBotToken || '';
+    document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
+    document.getElementById('cfg-telegramWebhookPath').value = state.telegramWebhookPath || '/tg-webhook';
+    document.getElementById('cfg-telegramWebhookSecret').value = state.telegramWebhookSecret || '';
 
     renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
@@ -2063,7 +2093,94 @@ document.getElementById('cfg-enableProxyAuth').addEventListener('change', (e) =>
     updateCounts();
     renderSubscriptions();
 });
-['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken'].forEach(id => {
+document.getElementById('cfg-telegramEnabled').addEventListener('change', (e) => {
+    if (e.target.checked && !document.getElementById('cfg-telegramWebhookSecret').value.trim()) {
+        document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
+    }
+    markDirty(true);
+});
+
+window.toggleTgTokenVisibility = () => {
+    const inp = document.getElementById('cfg-telegramBotToken');
+    const btn = document.getElementById('tg-token-eye');
+    const isPwd = inp.type === 'password';
+    inp.type = isPwd ? 'text' : 'password';
+    btn.textContent = isPwd ? 'Hide' : 'Show';
+};
+
+window.rotateTgSecret = () => {
+    document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
+    markDirty(true);
+    toast('Webhook secret rotated — click "Save & Set Webhook" to apply');
+};
+
+window.runTelegramAction = async (action) => {
+    const token = document.getElementById('cfg-telegramBotToken').value.trim();
+    if (!token) return toast('Enter your Telegram Bot Token first', 'error');
+
+    const statusBox = document.getElementById('tg-status-box');
+    if (action === 'set') {
+        const whPathInp = document.getElementById('cfg-telegramWebhookPath');
+        let whPath = (whPathInp.value.trim() || '/tg-webhook');
+        if (!whPath.startsWith('/')) whPath = '/' + whPath;
+        whPathInp.value = whPath;
+        if (whPath === (document.getElementById('cfg-adminPath').value.trim() || '/panel')) {
+            return toast('Webhook Path cannot match Admin Panel Path', 'error');
+        }
+        if (!document.getElementById('cfg-telegramWebhookSecret').value.trim()) {
+            document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
+        }
+        document.getElementById('cfg-telegramEnabled').checked = true;
+        markDirty(true);
+        await saveAll();
+    }
+
+    const endpointMap = { set: '/telegram/set-webhook', remove: '/telegram/remove-webhook', status: '/telegram/status' };
+    const btnMap = { set: 'tg-set-btn', remove: 'tg-rem-btn', status: 'tg-stat-btn' };
+    const btn = document.getElementById(btnMap[action]);
+    const prevTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Working...';
+    statusBox.textContent = 'Contacting Telegram API...';
+
+    try {
+        const res = await fetch(ADMIN_PATH + endpointMap[action], {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token,
+                webhookPath: document.getElementById('cfg-telegramWebhookPath').value.trim(),
+                webhookSecret: document.getElementById('cfg-telegramWebhookSecret').value.trim()
+            })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            const err = data.error || data.description || 'Telegram API error';
+            statusBox.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(err);
+            return toast(err, 'error');
+        }
+        if (action === 'set') {
+            statusBox.innerHTML = '<span class="badge badge-success">Webhook Active</span> <span class="mono">' + escapeHtml(data.webhookUrl) + '</span>';
+            toast('Telegram Webhook registered successfully!');
+        } else if (action === 'remove') {
+            statusBox.innerHTML = '<span class="badge badge-neutral">Webhook Removed</span>';
+            toast('Telegram Webhook removed');
+        } else {
+            const botName = data.bot?.username ? ('@' + data.bot.username) : 'Bot';
+            const whUrl = data.webhook?.url || '(not set)';
+            const errTxt = data.webhook?.lastError ? (' · Last error: ' + data.webhook.lastError) : '';
+            statusBox.innerHTML = '<span class="badge badge-success">' + escapeHtml(botName) + '</span> <span class="mono">' + escapeHtml(whUrl) + '</span>' + escapeHtml(errTxt);
+        }
+    } catch (e) {
+        statusBox.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(e.message);
+        toast('Telegram request failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = prevTxt;
+    }
+};
+
+['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken', 'cfg-telegramBotToken', 'cfg-telegramAllowedChatIds', 'cfg-telegramWebhookPath', 'cfg-telegramWebhookSecret'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'cfg-ipList') commitIpPoolTextareaToState();
         if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) {

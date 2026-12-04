@@ -56,12 +56,17 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
                 updatedConfig.subscriptions = (updatedConfig.subscriptions || []).map(normalizeSubscription);
                 updatedConfig.geoProviders = (updatedConfig.geoProviders || []).map(normalizeGeoProvider);
+                updatedConfig.telegramEnabled = !!updatedConfig.telegramEnabled;
+                updatedConfig.telegramBotToken = cleanStr(updatedConfig.telegramBotToken);
+                updatedConfig.telegramAllowedChatIds = toStrArray(updatedConfig.telegramAllowedChatIds);
+                updatedConfig.telegramWebhookPath = normalizePath(updatedConfig.telegramWebhookPath, '/tg-webhook');
+                updatedConfig.telegramWebhookSecret = cleanStr(updatedConfig.telegramWebhookSecret);
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
                 }
@@ -118,84 +123,8 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         if (!(await isAuthenticated(request, config))) {
             return new Response('Unauthorized', { status: 401 });
         }
-        const force = url.searchParams.get('force') === '1';
-        let cached = null;
-        try {
-            const raw = await env.KV.get(UPDATE_CACHE_KEY);
-            if (raw) cached = JSON.parse(raw);
-        } catch {}
-
-        if (cached && (!force || (Date.now() - (cached.fetchedAt || 0) < 60000))) {
-            if (cached.rateLimited && !cached.data) {
-                return new Response(JSON.stringify({ currentVersion: APP_VERSION, updateAvailable: false, rateLimited: true, cached: true }), {
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-            if (cached.data) {
-                return new Response(JSON.stringify({
-                    ...cached.data,
-                    currentVersion: APP_VERSION,
-                    updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
-                    cached: true
-                }), { headers: { 'Content-Type': 'application/json' } });
-            }
-        }
-
-        try {
-            const resp = await fetchWithTimeout(GITHUB_LATEST_RELEASE_API, 4000, {
-                headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'EdgeRelay/' + APP_VERSION }
-            });
-
-            if (!resp.ok) {
-                if (resp.status === 403 || resp.status === 429) {
-                    ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({
-                        fetchedAt: Date.now(),
-                        rateLimited: true,
-                        data: cached?.data || null
-                    }), { expirationTtl: 900 }));
-                }
-                if (cached?.data) {
-                    return new Response(JSON.stringify({
-                        ...cached.data,
-                        currentVersion: APP_VERSION,
-                        updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
-                        cached: true
-                    }), { headers: { 'Content-Type': 'application/json' } });
-                }
-                return new Response(JSON.stringify({
-                    currentVersion: APP_VERSION,
-                    updateAvailable: false,
-                    rateLimited: resp.status === 403 || resp.status === 429,
-                    error: 'GitHub API returned HTTP ' + resp.status
-                }), { headers: { 'Content-Type': 'application/json' } });
-            }
-
-            const rel = await resp.json();
-            const data = {
-                tagName: cleanStr(rel.tag_name),
-                name: cleanStr(rel.name) || cleanStr(rel.tag_name),
-                body: rel.body || '',
-                htmlUrl: cleanStr(rel.html_url) || `${GITHUB_REPO_URL}/releases/latest`,
-                publishedAt: cleanStr(rel.published_at),
-                assets: Array.isArray(rel.assets)
-                    ? rel.assets.slice(0, 6).map(a => ({ name: cleanStr(a.name), url: cleanStr(a.browser_download_url) }))
-                    : []
-            };
-
-            ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({ fetchedAt: Date.now(), data }), { expirationTtl: UPDATE_CACHE_TTL }));
-            return new Response(JSON.stringify({
-                ...data,
-                currentVersion: APP_VERSION,
-                updateAvailable: compareVersions(data.tagName, APP_VERSION) > 0,
-                cached: false
-            }), { headers: { 'Content-Type': 'application/json' } });
-        } catch (e) {
-            return new Response(JSON.stringify({
-                currentVersion: APP_VERSION,
-                updateAvailable: false,
-                error: e.message
-            }), { headers: { 'Content-Type': 'application/json' } });
-        }
+        const result = await checkLatestRelease(env, ctx, url.searchParams.get('force') === '1');
+        return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
     }
 
     if (relativePath === '/backups') {
@@ -331,101 +260,57 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         try {
             const { rawInput, options, draftConfig } = await request.json();
             const mergedConfig = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
-            const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
-            const parsedDirect = parseConfigSource(rawInput);
-            const rawTunnelable = [...parsedDirect.tunnelable];
-            let skippedCount = parsedDirect.skippedCount;
-            let fetchedSubsCount = 0;
-            let failedSubsCount = 0;
-
-            const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
-            if (uniqueSubLinks.length) {
-                const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
-                    const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
-                    try {
-                        const cached = await env.KV.get(cacheKey);
-                        if (cached) return cached;
-                    } catch {}
-                    try {
-                        const resp = await fetchWithTimeout(subLink, 2500);
-                        if (!resp.ok) return null;
-                        const txt = await resp.text();
-                        ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
-                        return txt;
-                    } catch { return null; }
-                }));
-                for (const body of fetched) {
-                    if (!body) { failedSubsCount++; continue; }
-                    fetchedSubsCount++;
-                    const subRes = parseConfigSource(body);
-                    rawTunnelable.push(...subRes.tunnelable);
-                    skippedCount += subRes.skippedCount;
-                }
-            }
-
-            const dedupe = options?.dedupe !== false;
-            const seenServers = new Set();
-            const tunnelable = [];
-            let dedupedCount = 0;
-            for (const item of rawTunnelable) {
-                const { parsed, type } = item;
-                const uuid = type === 'trojan' ? parsed.password : parsed.id;
-                const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
-                if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
-                seenServers.add(dupKey);
-                tunnelable.push(item);
-            }
-
-            const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(mergedConfig, optSub);
-            const autoFlag = options?.autoFlag !== false;
-            const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
-            const pendingGeoSet = new Set();
-            const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
-            const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, mergedConfig, geoBudget, pendingGeoSet) : {};
-
-            const allVariants = [];
-            const variantMeta = [];
-            let counter = 1;
-            for (const item of tunnelable) {
-                const { parsed, type } = item;
-                const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
-                const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
-                const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
-                const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
-                const finalBaseName = `${flagPrefix}${rawName}`.trim();
-                if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${finalBaseName}`;
-                else parsed.name = `⚡ [${counter}] ${finalBaseName}`;
-
-                const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, mergedConfig, '', url.hostname, fnfCsValue, fnfFmValue);
-                if (variants.length) {
-                    variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
-                    counter++;
-                }
-            }
-
-            const { isSingbox, hasDnsBlock, plainText } = formatVariantsOutput(allVariants, optSub);
-            const plainAll = allVariants.length ? plainText : '';
-            const items = allVariants.map((v, i) => {
-                const uri = toStandardUri(v);
-                const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
-                return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
-            });
-
-            return new Response(JSON.stringify({
-                tunnelableCount: tunnelable.length,
-                skippedCount,
-                dedupedCount,
-                fetchedSubsCount,
-                failedSubsCount,
-                pendingGeoHosts: [...pendingGeoSet],
-                convertedCount: allVariants.length,
-                coreType: isSingbox ? 'singbox' : 'xray',
-                plainAll,
-                base64All: plainAll ? Base64.encode(plainAll) : '',
-                items
-            }), { headers: { 'Content-Type': 'application/json' } });
+            const result = await runQuickConvertPipeline(rawInput, options, env, ctx, mergedConfig, url.hostname);
+            return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/telegram/set-webhook' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const body = await request.json().catch(() => ({}));
+            const token = cleanStr(body.token) || cleanStr(config.telegramBotToken);
+            if (!token) return new Response(JSON.stringify({ ok: false, error: 'Bot Token is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const whPath = normalizePath(body.webhookPath || config.telegramWebhookPath, '/tg-webhook');
+            const whSecret = cleanStr(body.webhookSecret !== undefined ? body.webhookSecret : config.telegramWebhookSecret);
+            const webhookUrl = `https://${url.host}${whPath}`;
+            const panelUrl = `https://${url.host}${adminPath}`;
+            const res = await tgRegisterWebhook(token, webhookUrl, whSecret, panelUrl);
+            return new Response(JSON.stringify({ ok: !!res?.ok, webhookUrl, description: res?.description || '' }), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/telegram/remove-webhook' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const body = await request.json().catch(() => ({}));
+            const token = cleanStr(body.token) || cleanStr(config.telegramBotToken);
+            if (!token) return new Response(JSON.stringify({ ok: false, error: 'Bot Token is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const res = await tgDeleteWebhook(token);
+            return new Response(JSON.stringify({ ok: !!res?.ok, description: res?.description || '' }), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/telegram/status' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const body = await request.json().catch(() => ({}));
+            const token = cleanStr(body.token) || cleanStr(config.telegramBotToken);
+            if (!token) return new Response(JSON.stringify({ ok: false, error: 'Bot Token is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const status = await tgFetchStatus(token);
+            return new Response(JSON.stringify(status), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
     }
 

@@ -15,6 +15,11 @@ export default {
             return handleAdminPanel(request, env, ctx, config, adminPath);
         }
 
+        if (config.telegramEnabled && config.telegramBotToken && request.method === 'POST' && reqPath === normalizePath(config.telegramWebhookPath, '/tg-webhook')) {
+            const freshConfig = await getConfig(env, true);
+            return handleTelegramWebhook(request, env, ctx, freshConfig);
+        }
+
         const matchedSub = (config.subscriptions || []).find(s => s.enabled !== false && normalizePath(s.path, '/sub') === reqPath);
         if (matchedSub) {
             return handleSubscriptionRequest(request, env, ctx, config, matchedSub);

@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.9.1';
+const APP_VERSION = 'v2.0.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -108,6 +108,19 @@ const DEFAULT_GEO_PROVIDERS = [
     }
 ];
 
+const DEFAULT_TG_CONVERT_PREFS = {
+    presetSubId: '',
+    coreType: 'singbox',
+    outputFormat: 'plain',
+    fragmentMode: 'none',
+    genModes: ['ip_tls'],
+    autoFlag: true,
+    dedupe: true,
+    allowInsecure: true,
+    randomizeSniPrefix: true,
+    randomizeHeaders: true
+};
+
 const DEFAULT_CONFIG = {
     adminPassword: '0000',
     ipList: ['104.21.32.1', '172.66.210.0/24', 'www.speedtest.net'],
@@ -124,6 +137,12 @@ const DEFAULT_CONFIG = {
     adminPath: '/panel',
     enableProxyAuth: false,
     proxyAuthToken: '',
+    telegramEnabled: false,
+    telegramBotToken: '',
+    telegramAllowedChatIds: [],
+    telegramWebhookPath: '/tg-webhook',
+    telegramWebhookSecret: '',
+    telegramConvertPrefs: structuredClone(DEFAULT_TG_CONVERT_PREFS),
     geoProviders: structuredClone(DEFAULT_GEO_PROVIDERS),
     csPresets: [
         { id: 'cs_default_1', name: 'Patterniha Default (TLS 1.3 + 1.2)', value: DEFAULT_CS_VALUE }
@@ -323,6 +342,36 @@ function migrateLegacyConfig(config) {
         return normalizeSubscription(s);
     });
 
+    if (config.telegramEnabled === undefined) { config.telegramEnabled = false; changed = true; }
+    if (config.telegramBotToken === undefined) { config.telegramBotToken = ''; changed = true; }
+    if (!Array.isArray(config.telegramAllowedChatIds)) {
+        config.telegramAllowedChatIds = toStrArray(config.telegramAllowedChatIds);
+        changed = true;
+    }
+    const normTgPath = normalizePath(config.telegramWebhookPath, '/tg-webhook');
+    if (config.telegramWebhookPath !== normTgPath) { config.telegramWebhookPath = normTgPath; changed = true; }
+    if (config.telegramWebhookSecret === undefined) { config.telegramWebhookSecret = ''; changed = true; }
+    if (!config.telegramConvertPrefs || typeof config.telegramConvertPrefs !== 'object' || Array.isArray(config.telegramConvertPrefs)) {
+        config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
+        changed = true;
+    } else {
+        const p = config.telegramConvertPrefs;
+        config.telegramConvertPrefs = {
+            ...DEFAULT_TG_CONVERT_PREFS,
+            ...p,
+            presetSubId: cleanStr(p.presetSubId),
+            coreType: p.fragmentMode === 'fnf' ? 'xray' : (p.coreType === 'xray' ? 'xray' : 'singbox'),
+            outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
+            fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
+            genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
+            autoFlag: p.autoFlag !== false,
+            dedupe: p.dedupe !== false,
+            allowInsecure: p.allowInsecure !== false,
+            randomizeSniPrefix: p.randomizeSniPrefix !== false,
+            randomizeHeaders: p.randomizeHeaders !== false
+        };
+    }
+
     config.adminPath = normalizePath(config.adminPath, '/panel');
     return { config, changed };
 }
@@ -355,6 +404,14 @@ async function getConfig(env, forceRefresh = false, maxAge = CACHE_TTL) {
 
     cachedConfig = config;
     lastCacheFetch = now;
+    return config;
+}
+
+async function saveConfig(env, nextConfig) {
+    const { config } = migrateLegacyConfig(nextConfig);
+    await env.KV.put('worker_config', Base64.encode(JSON.stringify(config)));
+    cachedConfig = config;
+    lastCacheFetch = Date.now();
     return config;
 }
 
@@ -581,6 +638,80 @@ async function fetchWithTimeout(url, timeout = 2500, options = {}) {
     } catch (e) {
         clearTimeout(id);
         throw e;
+    }
+}
+
+async function checkLatestRelease(env, ctx, force = false) {
+    let cached = null;
+    try {
+        const raw = await env.KV.get(UPDATE_CACHE_KEY);
+        if (raw) cached = JSON.parse(raw);
+    } catch {}
+
+    if (cached && (!force || (Date.now() - (cached.fetchedAt || 0) < 60000))) {
+        if (cached.rateLimited && !cached.data) {
+            return { currentVersion: APP_VERSION, updateAvailable: false, rateLimited: true, cached: true };
+        }
+        if (cached.data) {
+            return {
+                ...cached.data,
+                currentVersion: APP_VERSION,
+                updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
+                cached: true
+            };
+        }
+    }
+
+    try {
+        const resp = await fetchWithTimeout(GITHUB_LATEST_RELEASE_API, 4000, {
+            headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'EdgeRelay/' + APP_VERSION }
+        });
+
+        if (!resp.ok) {
+            if (resp.status === 403 || resp.status === 429) {
+                ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({
+                    fetchedAt: Date.now(),
+                    rateLimited: true,
+                    data: cached?.data || null
+                }), { expirationTtl: 900 }));
+            }
+            if (cached?.data) {
+                return {
+                    ...cached.data,
+                    currentVersion: APP_VERSION,
+                    updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
+                    cached: true
+                };
+            }
+            return {
+                currentVersion: APP_VERSION,
+                updateAvailable: false,
+                rateLimited: resp.status === 403 || resp.status === 429,
+                error: 'GitHub API returned HTTP ' + resp.status
+            };
+        }
+
+        const rel = await resp.json();
+        const data = {
+            tagName: cleanStr(rel.tag_name),
+            name: cleanStr(rel.name) || cleanStr(rel.tag_name),
+            body: rel.body || '',
+            htmlUrl: cleanStr(rel.html_url) || `${GITHUB_REPO_URL}/releases/latest`,
+            publishedAt: cleanStr(rel.published_at),
+            assets: Array.isArray(rel.assets)
+                ? rel.assets.slice(0, 6).map(a => ({ name: cleanStr(a.name), url: cleanStr(a.browser_download_url) }))
+                : []
+        };
+
+        ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({ fetchedAt: Date.now(), data }), { expirationTtl: UPDATE_CACHE_TTL }));
+        return {
+            ...data,
+            currentVersion: APP_VERSION,
+            updateAvailable: compareVersions(data.tagName, APP_VERSION) > 0,
+            cached: false
+        };
+    } catch (e) {
+        return { currentVersion: APP_VERSION, updateAvailable: false, error: e.message };
     }
 }
 
@@ -1677,6 +1808,2071 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
     });
 }
 
+async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlHostname) {
+    const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
+    const parsedDirect = parseConfigSource(rawInput);
+    const rawTunnelable = [...parsedDirect.tunnelable];
+    let skippedCount = parsedDirect.skippedCount;
+    let fetchedSubsCount = 0;
+    let failedSubsCount = 0;
+
+    const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
+    if (uniqueSubLinks.length) {
+        const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
+            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
+            try {
+                const cached = await env.KV.get(cacheKey);
+                if (cached) return cached;
+            } catch {}
+            try {
+                const resp = await fetchWithTimeout(subLink, 2500);
+                if (!resp.ok) return null;
+                const txt = await resp.text();
+                ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
+                return txt;
+            } catch { return null; }
+        }));
+        for (const body of fetched) {
+            if (!body) { failedSubsCount++; continue; }
+            fetchedSubsCount++;
+            const subRes = parseConfigSource(body);
+            rawTunnelable.push(...subRes.tunnelable);
+            skippedCount += subRes.skippedCount;
+        }
+    }
+
+    const dedupe = options?.dedupe !== false;
+    const seenServers = new Set();
+    const tunnelable = [];
+    let dedupedCount = 0;
+    for (const item of rawTunnelable) {
+        const { parsed, type } = item;
+        const uuid = type === 'trojan' ? parsed.password : parsed.id;
+        const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+        if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
+        seenServers.add(dupKey);
+        tunnelable.push(item);
+    }
+
+    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, optSub);
+    const autoFlag = options?.autoFlag !== false;
+    const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
+    const pendingGeoSet = new Set();
+    const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
+    const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, config, geoBudget, pendingGeoSet) : {};
+
+    const allVariants = [];
+    const variantMeta = [];
+    let counter = 1;
+    for (const item of tunnelable) {
+        const { parsed, type } = item;
+        const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
+        const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
+        const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
+        const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
+        const finalBaseName = `${flagPrefix}${rawName}`.trim();
+        if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${finalBaseName}`;
+        else parsed.name = `⚡ [${counter}] ${finalBaseName}`;
+
+        const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, config, '', urlHostname, fnfCsValue, fnfFmValue);
+        if (variants.length) {
+            variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
+            counter++;
+        }
+    }
+
+    const { isSingbox, hasDnsBlock, plainText } = formatVariantsOutput(allVariants, optSub);
+    const plainAll = allVariants.length ? plainText : '';
+    const items = allVariants.map((v, i) => {
+        const uri = toStandardUri(v);
+        const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
+        return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
+    });
+
+    return {
+        tunnelableCount: tunnelable.length,
+        skippedCount,
+        dedupedCount,
+        fetchedSubsCount,
+        failedSubsCount,
+        pendingGeoHosts: [...pendingGeoSet],
+        convertedCount: allVariants.length,
+        coreType: isSingbox ? 'singbox' : 'xray',
+        plainAll,
+        base64All: plainAll ? Base64.encode(plainAll) : '',
+        items
+    };
+}
+
+// @edgerelay-module: src/ui/qr.js
+const QR_ECC_L = [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30];
+const QR_BLK_L = [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25];
+
+function qrRawModules(v) {
+    let r = (16 * v + 128) * v + 64;
+    if (v >= 2) {
+        const n = Math.floor(v / 7) + 2;
+        r -= (25 * n - 10) * n - 55;
+        if (v >= 7) r -= 36;
+    }
+    return r;
+}
+
+function qrRsMul(x, y) {
+    let z = 0;
+    for (let i = 7; i >= 0; i--) {
+        z = (z << 1) ^ ((z >>> 7) * 0x11D);
+        z ^= ((y >>> i) & 1) * x;
+    }
+    return z;
+}
+
+function qrRsDivisor(deg) {
+    const res = new Array(deg - 1).fill(0);
+    res.push(1);
+    let root = 1;
+    for (let i = 0; i < deg; i++) {
+        for (let j = 0; j < res.length; j++) {
+            res[j] = qrRsMul(res[j], root);
+            if (j + 1 < res.length) res[j] ^= res[j + 1];
+        }
+        root = qrRsMul(root, 0x02);
+    }
+    return res;
+}
+
+function qrRsRemainder(data, div) {
+    const res = new Array(div.length).fill(0);
+    for (let k = 0; k < data.length; k++) {
+        const factor = data[k] ^ res.shift();
+        res.push(0);
+        for (let i = 0; i < div.length; i++) res[i] ^= qrRsMul(div[i], factor);
+    }
+    return res;
+}
+
+function qrPenalty(m, sz) {
+    let score = 0;
+    const pat = (h) => {
+        const n = h[1];
+        const ok = n > 0 && h[2] === n && h[3] === n * 3 && h[4] === n && h[5] === n;
+        return ((ok && h[0] >= n * 4 && h[6] >= n) ? 1 : 0) + ((ok && h[6] >= n * 4 && h[0] >= n) ? 1 : 0);
+    };
+    for (let dir = 0; dir < 2; dir++) {
+        for (let a = 0; a < sz; a++) {
+            let runC = false, runL = 0, hist = [0, 0, 0, 0, 0, 0, 0];
+            for (let b = 0; b < sz; b++) {
+                const c = dir ? m[b][a] : m[a][b];
+                if (c === runC) {
+                    runL++;
+                    if (runL === 5) score += 3;
+                    else if (runL > 5) score++;
+                } else {
+                    if (hist[0] === 0) runL += sz;
+                    hist.pop(); hist.unshift(runL);
+                    if (!runC) score += pat(hist) * 40;
+                    runC = c; runL = 1;
+                }
+            }
+            if (runC) { if (hist[0] === 0) runL += sz; hist.pop(); hist.unshift(runL); runL = 0; }
+            runL += sz;
+            if (hist[0] === 0) runL += sz;
+            hist.pop(); hist.unshift(runL);
+            score += pat(hist) * 40;
+        }
+    }
+    let dark = 0;
+    for (let y = 0; y < sz; y++) {
+        for (let x = 0; x < sz; x++) {
+            if (m[y][x]) dark++;
+            if (x < sz - 1 && y < sz - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) score += 3;
+        }
+    }
+    score += (Math.ceil(Math.abs(dark * 20 - sz * sz * 10) / (sz * sz)) - 1) * 10;
+    return score;
+}
+
+function generateQrMatrix(text) {
+    const bytes = Array.from(new TextEncoder().encode(String(text || '')));
+    let ver = 0, capBytes = 0;
+    for (let v = 1; v <= 40; v++) {
+        const dcw = Math.floor(qrRawModules(v) / 8) - QR_ECC_L[v] * QR_BLK_L[v];
+        const needed = 4 + (v < 10 ? 8 : 16) + bytes.length * 8;
+        if (needed <= dcw * 8) { ver = v; capBytes = dcw; break; }
+    }
+    if (!ver) throw new Error('Data too long for QR Code (max 2953 bytes)');
+
+    const bb = [];
+    const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bb.push((val >>> i) & 1); };
+    pushBits(4, 4);
+    pushBits(bytes.length, ver < 10 ? 8 : 16);
+    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    const capBits = capBytes * 8;
+    pushBits(0, Math.min(4, capBits - bb.length));
+    pushBits(0, (8 - (bb.length % 8)) % 8);
+    for (let pad = 0xEC; bb.length < capBits; pad ^= 0xFD) pushBits(pad, 8);
+
+    const dataCw = new Array(capBytes).fill(0);
+    for (let i = 0; i < bb.length; i++) dataCw[i >>> 3] |= bb[i] << (7 - (i & 7));
+
+    const numBlk = QR_BLK_L[ver], eccLen = QR_ECC_L[ver];
+    const rawCw = Math.floor(qrRawModules(ver) / 8);
+    const shortBlks = numBlk - (rawCw % numBlk), shortLen = Math.floor(rawCw / numBlk);
+    const rsDiv = qrRsDivisor(eccLen), blocks = [];
+    for (let i = 0, k = 0; i < numBlk; i++) {
+        const d = dataCw.slice(k, k + shortLen - eccLen + (i < shortBlks ? 0 : 1));
+        k += d.length;
+        const ecc = qrRsRemainder(d, rsDiv);
+        if (i < shortBlks) d.push(0);
+        blocks.push(d.concat(ecc));
+    }
+    const allCw = [];
+    for (let i = 0; i < blocks[0].length; i++) {
+        for (let j = 0; j < numBlk; j++) {
+            if (i !== shortLen - eccLen || j >= shortBlks) allCw.push(blocks[j][i]);
+        }
+    }
+
+    const sz = ver * 4 + 17;
+    const mod = Array.from({ length: sz }, () => new Array(sz).fill(false));
+    const fn = Array.from({ length: sz }, () => new Array(sz).fill(false));
+    const setFn = (x, y, dark) => { mod[y][x] = dark; fn[y][x] = true; };
+
+    for (let i = 0; i < sz; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
+    [[3, 3], [sz - 4, 3], [3, sz - 4]].forEach(([cx, cy]) => {
+        for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+            const x = cx + dx, y = cy + dy;
+            if (x >= 0 && x < sz && y >= 0 && y < sz) {
+                const dist = Math.max(Math.abs(dx), Math.abs(dy));
+                setFn(x, y, dist !== 2 && dist !== 4);
+            }
+        }
+    });
+    if (ver >= 2) {
+        const nAl = Math.floor(ver / 7) + 2;
+        const step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (nAl * 2 - 2)) * 2;
+        const pos = [6];
+        for (let p = sz - 7; pos.length < nAl; p -= step) pos.splice(1, 0, p);
+        for (let i = 0; i < nAl; i++) for (let j = 0; j < nAl; j++) {
+            if (!((i === 0 && j === 0) || (i === 0 && j === nAl - 1) || (i === nAl - 1 && j === 0))) {
+                for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+                    setFn(pos[i] + dx, pos[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+                }
+            }
+        }
+    }
+    if (ver >= 7) {
+        let rem = ver;
+        for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+        const vbits = (ver << 12) | rem;
+        for (let i = 0; i < 18; i++) {
+            const c = ((vbits >>> i) & 1) !== 0, a = sz - 11 + (i % 3), b = Math.floor(i / 3);
+            setFn(a, b, c); setFn(b, a, c);
+        }
+    }
+    const drawFmt = (msk) => {
+        const d = (1 << 3) | msk;
+        let rem = d;
+        for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+        const bits = ((d << 10) | rem) ^ 0x5412;
+        for (let i = 0; i <= 5; i++) setFn(8, i, ((bits >>> i) & 1) !== 0);
+        setFn(8, 7, ((bits >>> 6) & 1) !== 0);
+        setFn(8, 8, ((bits >>> 7) & 1) !== 0);
+        setFn(7, 8, ((bits >>> 8) & 1) !== 0);
+        for (let i = 9; i < 15; i++) setFn(14 - i, 8, ((bits >>> i) & 1) !== 0);
+        for (let i = 0; i < 8; i++) setFn(sz - 1 - i, 8, ((bits >>> i) & 1) !== 0);
+        for (let i = 8; i < 15; i++) setFn(8, sz - 15 + i, ((bits >>> i) & 1) !== 0);
+        setFn(8, sz - 8, true);
+    };
+    drawFmt(0);
+
+    let bitIdx = 0;
+    for (let right = sz - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (let vert = 0; vert < sz; vert++) {
+            for (let j = 0; j < 2; j++) {
+                const x = right - j, y = ((right + 1) & 2) === 0 ? sz - 1 - vert : vert;
+                if (!fn[y][x] && bitIdx < allCw.length * 8) {
+                    mod[y][x] = ((allCw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1) !== 0;
+                    bitIdx++;
+                }
+            }
+        }
+    }
+
+    const applyMask = (msk) => {
+        for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+            if (fn[y][x]) continue;
+            let inv = false;
+            if (msk === 0) inv = (x + y) % 2 === 0;
+            else if (msk === 1) inv = y % 2 === 0;
+            else if (msk === 2) inv = x % 3 === 0;
+            else if (msk === 3) inv = (x + y) % 3 === 0;
+            else if (msk === 4) inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+            else if (msk === 5) inv = (x * y) % 2 + (x * y) % 3 === 0;
+            else if (msk === 6) inv = ((x * y) % 2 + (x * y) % 3) % 2 === 0;
+            else inv = ((x + y) % 2 + (x * y) % 3) % 2 === 0;
+            if (inv) mod[y][x] = !mod[y][x];
+        }
+    };
+    let bestMask = 0, minPen = 1e9;
+    for (let m = 0; m < 8; m++) {
+        applyMask(m); drawFmt(m);
+        const p = qrPenalty(mod, sz);
+        if (p < minPen) { minPen = p; bestMask = m; }
+        applyMask(m);
+    }
+    applyMask(bestMask);
+    drawFmt(bestMask);
+    return { size: sz, modules: mod };
+}
+
+function generateQrSvg(text) {
+    const { size: sz, modules: mod } = generateQrMatrix(text);
+    const b = 4, total = sz + b * 2;
+    let path = '';
+    for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+        if (mod[y][x]) path += 'M' + (x + b) + ',' + (y + b) + 'h1v1h-1z';
+    }
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + total + ' ' + total + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path d="' + path + '" fill="#0f172a"/></svg>';
+}
+
+// @edgerelay-module: src/telegram.js
+const TG_API_BASE = 'https://api.telegram.org/bot';
+const TG_STATE_TTL = 300;
+const PNG_SIG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+let crc32Table = null;
+function getCrc32Table() {
+    if (crc32Table) return crc32Table;
+    crc32Table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        crc32Table[i] = c >>> 0;
+    }
+    return crc32Table;
+}
+
+function pngCrc32(bytes) {
+    const tbl = getCrc32Table();
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++) crc = tbl[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function pngChunk(type, data) {
+    const out = new Uint8Array(12 + data.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, data.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(data, 8);
+    dv.setUint32(8 + data.length, pngCrc32(out.subarray(4, 8 + data.length)), false);
+    return out;
+}
+
+function zlibStore(raw) {
+    const maxBlk = 65535;
+    const numBlk = Math.max(1, Math.ceil(raw.length / maxBlk));
+    const out = new Uint8Array(2 + raw.length + numBlk * 5 + 4);
+    out[0] = 0x78;
+    out[1] = 0x01;
+    let pos = 2;
+    for (let off = 0; off < raw.length || off === 0; off += maxBlk) {
+        const len = Math.min(maxBlk, raw.length - off);
+        const isLast = (off + len) >= raw.length;
+        out[pos++] = isLast ? 1 : 0;
+        out[pos++] = len & 0xFF;
+        out[pos++] = (len >> 8) & 0xFF;
+        const nlen = (~len) & 0xFFFF;
+        out[pos++] = nlen & 0xFF;
+        out[pos++] = (nlen >> 8) & 0xFF;
+        if (len > 0) {
+            out.set(raw.subarray(off, off + len), pos);
+            pos += len;
+        }
+        if (isLast) break;
+    }
+    let s1 = 1, s2 = 0;
+    for (let i = 0; i < raw.length; i++) {
+        s1 = (s1 + raw[i]) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    new DataView(out.buffer).setUint32(pos, ((s2 << 16) | s1) >>> 0, false);
+    return out;
+}
+
+function encodeQrPng(text) {
+    const { size, modules } = generateQrMatrix(text);
+    const border = 4;
+    const grid = size + border * 2;
+    const scale = Math.max(4, Math.min(10, Math.floor(320 / grid)));
+    const width = grid * scale;
+    const height = width;
+    const rowBytes = Math.ceil(width / 8);
+    const raw = new Uint8Array(height * (1 + rowBytes));
+
+    for (let py = 0; py < height; py++) {
+        const rowOff = py * (1 + rowBytes);
+        const my = Math.floor(py / scale) - border;
+        for (let px = 0; px < width; px++) {
+            const mx = Math.floor(px / scale) - border;
+            const isDark = mx >= 0 && mx < size && my >= 0 && my < size && modules[my][mx];
+            if (!isDark) raw[rowOff + 1 + (px >> 3)] |= 1 << (7 - (px & 7));
+        }
+    }
+
+    const ihdr = new Uint8Array(13);
+    const idv = new DataView(ihdr.buffer);
+    idv.setUint32(0, width, false);
+    idv.setUint32(4, height, false);
+    ihdr[8] = 1; // 1-bit grayscale
+    const c1 = pngChunk('IHDR', ihdr);
+    const c2 = pngChunk('IDAT', zlibStore(raw));
+    const c3 = pngChunk('IEND', new Uint8Array(0));
+
+    const png = new Uint8Array(PNG_SIG.length + c1.length + c2.length + c3.length);
+    let p = 0;
+    for (const part of [PNG_SIG, c1, c2, c3]) { png.set(part, p); p += part.length; }
+    return png;
+}
+
+function tgEscapeHtml(str) {
+    return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function tgRandomSecret(len = 24) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const buf = new Uint8Array(len);
+    crypto.getRandomValues(buf);
+    let out = '';
+    for (let i = 0; i < len; i++) out += chars[buf[i] % chars.length];
+    return out;
+}
+
+async function tgApi(token, method, payload = {}) {
+    const resp = await fetchWithTimeout(`${TG_API_BASE}${token}/${method}`, 8000, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    return resp.json().catch(() => ({ ok: false, description: `HTTP ${resp.status}` }));
+}
+
+async function tgApiMultipart(token, method, form) {
+    const resp = await fetchWithTimeout(`${TG_API_BASE}${token}/${method}`, 10000, {
+        method: 'POST',
+        body: form
+    });
+    return resp.json().catch(() => ({ ok: false, description: `HTTP ${resp.status}` }));
+}
+
+const tgSend = (token, chatId, text, replyMarkup = null) => tgApi(token, 'sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+});
+
+const tgEdit = (token, chatId, messageId, text, replyMarkup = null) => tgApi(token, 'editMessageText', {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+});
+
+const tgAnswer = (token, cbId, text = '', showAlert = false) => tgApi(token, 'answerCallbackQuery', {
+    callback_query_id: cbId,
+    ...(text ? { text } : {}),
+    show_alert: showAlert
+});
+
+async function tgSendDocument(token, chatId, filename, content, mime, caption = '', replyMarkup = null) {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('document', new Blob([content], { type: mime }), filename);
+    if (caption) {
+        form.append('caption', caption);
+        form.append('parse_mode', 'HTML');
+    }
+    if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
+    return tgApiMultipart(token, 'sendDocument', form);
+}
+
+async function tgSendPhoto(token, chatId, filename, pngBytes, caption = '', replyMarkup = null) {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('photo', new Blob([pngBytes], { type: 'image/png' }), filename);
+    if (caption) {
+        form.append('caption', caption);
+        form.append('parse_mode', 'HTML');
+    }
+    if (replyMarkup) form.append('reply_markup', JSON.stringify(replyMarkup));
+    return tgApiMultipart(token, 'sendPhoto', form);
+}
+
+async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') {
+    const res = await tgApi(token, 'setWebhook', {
+        url: webhookUrl,
+        ...(secretToken ? { secret_token: secretToken } : {}),
+        allowed_updates: ['message', 'callback_query'],
+        drop_pending_updates: true
+    });
+    if (res?.ok) {
+        const tasks = [
+            tgApi(token, 'setMyCommands', {
+                commands: [
+                    { command: 'start', description: 'Open EdgeRelay Dashboard' },
+                    { command: 'subs', description: 'Manage Subscriptions' },
+                    { command: 'sources', description: 'Custom Servers & Sub Links' },
+                    { command: 'network', description: 'IP Pool, Domains & Ports' },
+                    { command: 'convert', description: 'Quick Convert WS Servers' },
+                    { command: 'auth', description: 'Proxy Access Tokens' },
+                    { command: 'tools', description: 'Cache, Snapshots & Updates' },
+                    { command: 'cancel', description: 'Cancel current input prompt' }
+                ]
+            }).catch(() => {})
+        ];
+        if (panelUrl && panelUrl.startsWith('https://')) {
+            tasks.push(tgApi(token, 'setChatMenuButton', {
+                menu_button: { type: 'web_app', text: 'Open Panel', web_app: { url: panelUrl } }
+            }).catch(() => {}));
+        }
+        await Promise.all(tasks);
+    }
+    return res;
+}
+
+async function tgDeleteWebhook(token) {
+    const res = await tgApi(token, 'deleteWebhook', { drop_pending_updates: true });
+    await tgApi(token, 'setChatMenuButton', { menu_button: { type: 'default' } }).catch(() => {});
+    return res;
+}
+
+async function tgFetchStatus(token) {
+    const [me, hook] = await Promise.all([tgApi(token, 'getMe', {}), tgApi(token, 'getWebhookInfo', {})]);
+    return {
+        ok: !!(me?.ok && hook?.ok),
+        bot: me?.ok ? { id: me.result.id, username: me.result.username, firstName: me.result.first_name } : null,
+        webhook: hook?.ok ? {
+            url: hook.result.url || '',
+            pending: hook.result.pending_update_count || 0,
+            lastError: hook.result.last_error_message || ''
+        } : null,
+        error: !me?.ok ? (me?.description || 'Invalid Bot Token') : (!hook?.ok ? (hook?.description || 'Webhook error') : '')
+    };
+}
+
+async function tgGetState(env, chatId) {
+    try {
+        const raw = await env.KV.get(`tg_state:${chatId}`);
+        return raw ? JSON.parse(raw) : {};
+    } catch { return {}; }
+}
+
+const tgSetState = (env, chatId, st) => env.KV.put(`tg_state:${chatId}`, JSON.stringify(st), { expirationTtl: TG_STATE_TTL });
+const tgClearState = (env, chatId) => env.KV.delete(`tg_state:${chatId}`);
+
+function tgBuildMainView(config, host) {
+    const subs = config.subscriptions || [];
+    const activeSubs = subs.filter(s => s.enabled !== false).length;
+    const panelUrl = `https://${host}${normalizePath(config.adminPath, '/panel')}`;
+    const text =
+        `<b>⚡ EdgeRelay ${tgEscapeHtml(APP_VERSION)}</b>\n` +
+        `───────────────────\n` +
+        `📋 Subscriptions: <b>${activeSubs} / ${subs.length}</b> active\n` +
+        `🔌 Sources: <b>${(config.customServers || []).length}</b> WS · <b>${(config.defaultSublink || []).length}</b> sub links\n` +
+        `🌐 IP / Domain Pool: <b>${(config.ipList || []).length}</b>\n` +
+        `🔐 Global Proxy Auth: <b>${config.enableProxyAuth ? 'ON' : 'OFF'}</b>\n\n` +
+        `<i>Tip: Paste any WS link or subscription URL directly here for instant Quick Convert.</i>`;
+
+    const kb = {
+        inline_keyboard: [
+            [{ text: '📋 Subscriptions', callback_data: 'subs:0' }, { text: '⚡ Quick Convert', callback_data: 'conv' }],
+            [{ text: '🔌 Sources (WS & Links)', callback_data: 'src' }, { text: '🌐 Network & Pools', callback_data: 'net' }],
+            [{ text: '🔐 Proxy Auth', callback_data: 'auth' }, { text: '🛠 Tools & Snapshots', callback_data: 'tools' }],
+            [{ text: '🌐 Open Full Panel (Mini App)', web_app: { url: panelUrl } }]
+        ]
+    };
+    return { text, kb };
+}
+
+function tgBuildSubsListView(config, page = 0) {
+    const subs = config.subscriptions || [];
+    if (!subs.length) {
+        return {
+            text: '<b>📋 Subscriptions</b>\n\nNo subscription profiles configured yet.',
+            kb: { inline_keyboard: [[{ text: '🏠 Menu', callback_data: 'menu' }]] }
+        };
+    }
+    const totalPages = Math.max(1, Math.ceil(subs.length / TG_PAGE_SIZE));
+    const p = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = subs.slice(p * TG_PAGE_SIZE, (p + 1) * TG_PAGE_SIZE);
+    const rows = slice.map((s, i) => {
+        const idx = p * TG_PAGE_SIZE + i;
+        return [{
+            text: `${s.enabled !== false ? '✅' : '⛔'} ${tgShort(s.name, 24)} (${s.coreType === 'xray' ? 'Xray' : 'SB'} · ${s.path})`,
+            callback_data: `sub:${idx}`
+        }];
+    });
+    rows.push(...tgPagerRow(p, totalPages, 'subs'));
+    rows.push([{ text: '🏠 Menu', callback_data: 'menu' }]);
+    return { text: `<b>📋 Subscriptions (${subs.length})</b>\nSelect a profile to manage, export, or generate QR:`, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubDetailView(config, idx, host) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const page = Math.floor(idx / TG_PAGE_SIZE);
+    const fullUrl = `https://${host}${sub.path}${sub.name ? '#' + encodeURIComponent(sub.name) : ''}`;
+    const status = sub.enabled !== false ? '✅ Enabled' : '⛔ Disabled';
+    const isFnf = sub.fragmentMode === 'fnf';
+    const text =
+        `<b>📋 ${tgEscapeHtml(sub.name)}</b>\n` +
+        `Status: <b>${status}</b>\n` +
+        `Core: <b>${sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b> · Modes: <b>${(sub.genModes || []).join(', ') || 'extra'}</b>\n\n` +
+        `🔗 <b>Subscription URL:</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`;
+
+    const kb = {
+        inline_keyboard: [
+            [
+                { text: sub.enabled !== false ? '⛔ Disable' : '✅ Enable', callback_data: `subtog:${idx}` },
+                { text: '📱 Send QR', callback_data: `subqr:${idx}` }
+            ],
+            [
+                { text: '📄 Send File', callback_data: `subfile:${idx}` },
+                { text: '⚡ Use for Convert', callback_data: `conv_set:${sub.id}` }
+            ],
+            [
+                { text: isFnf ? '🔒 Core: Xray (F&F)' : `🔄 Core: ${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}`, callback_data: `subcore:${idx}` },
+                { text: `📦 Format: ${sub.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: `subfmt:${idx}` }
+            ],
+            [
+                { text: '📑 Duplicate', callback_data: `subdup:${idx}` },
+                { text: '🗑 Delete', callback_data: `subdel:${idx}` }
+            ],
+            [{ text: '« Subscriptions', callback_data: `subs:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
+        ]
+    };
+    return { text, kb };
+}
+
+function tgGetConvertPrefs(config) {
+    return { ...DEFAULT_TG_CONVERT_PREFS, ...(config.telegramConvertPrefs || {}) };
+}
+
+function tgResolveConvertOptions(config, forceAutoFlag = null) {
+    const prefs = tgGetConvertPrefs(config);
+    const presetSub = prefs.presetSubId ? (config.subscriptions || []).find(s => s.id === prefs.presetSubId) : null;
+    const autoFlag = forceAutoFlag !== null ? forceAutoFlag : (prefs.autoFlag !== false);
+    if (presetSub) {
+        return {
+            presetSub,
+            prefs,
+            options: { ...presetSub, autoFlag, dedupe: prefs.dedupe !== false, outputFormat: prefs.outputFormat || presetSub.outputFormat || 'plain' }
+        };
+    }
+    const isFnf = prefs.fragmentMode === 'fnf';
+    return {
+        presetSub: null,
+        prefs,
+        options: {
+            coreType: isFnf ? 'xray' : prefs.coreType,
+            outputFormat: prefs.outputFormat,
+            fragmentMode: prefs.fragmentMode,
+            fnfCsId: isFnf ? (config.csPresets?.[0]?.id || '') : '',
+            fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
+            fpMode: isFnf ? 'unsafe' : 'random_list',
+            genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
+            autoFlag,
+            dedupe: prefs.dedupe !== false,
+            allowInsecure: prefs.allowInsecure !== false,
+            randomizeSniPrefix: prefs.randomizeSniPrefix !== false,
+            randomizeHeaders: prefs.randomizeHeaders !== false
+        }
+    };
+}
+
+function tgBuildConvertView(config) {
+    const { presetSub, prefs, options } = tgResolveConvertOptions(config);
+    const modeName = presetSub
+        ? `Sub Preset: ${presetSub.name} (${presetSub.coreType === 'xray' ? 'Xray' : 'Sing-box'})`
+        : `Custom (${options.coreType === 'xray' ? 'Xray' : 'Sing-box'} · ${options.fragmentMode})`;
+    const text =
+        `<b>⚡ Quick Convert (Saved)</b>\n` +
+        `───────────────────\n` +
+        `📌 Mode: <b>${tgEscapeHtml(modeName)}</b>\n` +
+        `📦 Output: <b>${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}</b> · ` +
+        `🚩 Auto Flag: <b>${prefs.autoFlag ? 'ON' : 'OFF'}</b> · ` +
+        `🧹 Dedupe: <b>${prefs.dedupe ? 'ON' : 'OFF'}</b>\n` +
+        `🎛 Modes: <code>${tgEscapeHtml((options.genModes || []).join(', '))}</code>\n\n` +
+        `<i>Saved permanently — paste any WS server link, subscription URL, Base64, or JSON anywhere in chat to convert instantly!</i>`;
+
+    const rows = [
+        [{ text: '📌 Select Preset', callback_data: 'conv_presets' }, { text: '⚙️ Custom Settings', callback_data: 'conv_cfg' }],
+        [
+            { text: `🚩 Auto Flag: ${prefs.autoFlag ? 'ON' : 'OFF'}`, callback_data: 'conv_t:autoFlag' },
+            { text: `🧹 Dedupe: ${prefs.dedupe ? 'ON' : 'OFF'}`, callback_data: 'conv_t:dedupe' }
+        ],
+        [
+            { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' },
+            { text: '🏠 Menu', callback_data: 'menu' }
+        ]
+    ];
+    return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildConvertPresetsView(config) {
+    const prefs = tgGetConvertPrefs(config);
+    const subs = config.subscriptions || [];
+    const rows = [[{ text: `${!prefs.presetSubId ? '✓ ' : ''}⚙️ Custom Settings`, callback_data: 'conv_set:custom' }]];
+    subs.slice(0, 10).forEach(s => {
+        rows.push([{ text: `${prefs.presetSubId === s.id ? '✓ ' : ''}📋 ${tgShort(s.name, 26)} (${s.coreType === 'xray' ? 'Xray' : 'SB'})`, callback_data: `conv_set:${s.id}` }]);
+    });
+    rows.push([{ text: '« Quick Convert', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    return { text: '<b>📌 Quick Convert Preset</b>\nChoose a saved preset (persists across sessions):', kb: { inline_keyboard: rows } };
+}
+
+function tgBuildConvertSettingsView(config) {
+    const p = tgGetConvertPrefs(config);
+    const fragLabel = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Rec Frag', fnf: 'F&F' }[p.fragmentMode] || 'None';
+    const text =
+        `<b>⚙️ Quick Convert — Custom Settings</b>\n` +
+        (p.presetSubId ? `<i>Note: Changing any setting below switches mode from Sub Preset to Custom Settings.</i>\n\n` : '\n') +
+        `Core: <b>${p.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b>\n` +
+        `Method: <b>${fragLabel}</b> · Modes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
+
+    const rows = [
+        [
+            { text: `Core: ${p.coreType === 'xray' ? 'Xray' : 'Sing-box'}`, callback_data: 'conv_t:coreType' },
+            { text: `Method: ${fragLabel}`, callback_data: 'conv_t:fragmentMode' }
+        ],
+        [
+            { text: `🎛 Gen Modes (${(p.genModes || []).length})`, callback_data: 'conv_modes' },
+            { text: `📦 ${p.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }
+        ],
+        [
+            { text: `🚩 Flag: ${p.autoFlag ? 'ON' : 'OFF'}`, callback_data: 'conv_t:autoFlag' },
+            { text: `🧹 Dedupe: ${p.dedupe ? 'ON' : 'OFF'}`, callback_data: 'conv_t:dedupe' }
+        ],
+        [
+            { text: `Insecure: ${p.allowInsecure ? 'ON' : 'OFF'}`, callback_data: 'conv_t:allowInsecure' },
+            { text: `Rand SNI: ${p.randomizeSniPrefix ? 'ON' : 'OFF'}`, callback_data: 'conv_t:randomizeSniPrefix' }
+        ],
+        [
+            { text: `DPI Headers: ${p.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: 'conv_t:randomizeHeaders' },
+            { text: '↺ Reset Default', callback_data: 'conv_reset' }
+        ],
+        [{ text: '« Quick Convert', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]
+    ];
+    return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildConvertModesView(config) {
+    const p = tgGetConvertPrefs(config);
+    const active = new Set(p.genModes || []);
+    const modes = [
+        ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
+        ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
+        ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
+    ];
+    const rows = [];
+    for (let i = 0; i < modes.length; i += 2) {
+        rows.push(modes.slice(i, i + 2).map(([key, label]) => ({
+            text: `${active.has(key) ? '✅' : '⬜'} ${label}`,
+            callback_data: `conv_m:${key}`
+        })));
+    }
+    rows.push([{ text: '« Settings', callback_data: 'conv_cfg' }, { text: '« Quick Convert', callback_data: 'conv' }]);
+    return { text: '<b>🎛 Quick Convert — Generation Modes</b>\nTap to toggle output variants:', kb: { inline_keyboard: rows } };
+}
+
+function tgBuildAuthView(config) {
+    const subs = config.subscriptions || [];
+    const customSubs = subs.map((s, idx) => ({ s, idx })).filter(({ s }) => s.proxyAuthMode === 'custom');
+    const tokenPreview = config.proxyAuthToken ? `${config.proxyAuthToken.slice(0, 6)}...${config.proxyAuthToken.slice(-4)}` : '(not set)';
+    const text =
+        `<b>🔐 Proxy Access Tokens</b>\n` +
+        `Global Auth: <b>${config.enableProxyAuth ? 'ON (Required)' : 'OFF (Open)'}</b>\n` +
+        `Global Token: <code>${tgEscapeHtml(tokenPreview)}</code>\n` +
+        `Custom Sub Tokens: <b>${customSubs.length}</b>\n\n` +
+        `<i>Rotating a token revokes old WS relay links (~30s cache TTL).</i>`;
+
+    const rows = [[
+        { text: config.enableProxyAuth ? '🔓 Disable Global' : '🔒 Enable Global', callback_data: 'auth_tog' },
+        { text: '🔄 Rotate Global', callback_data: 'auth_rot_global' }
+    ]];
+    customSubs.slice(0, 8).forEach(({ s, idx }) => {
+        rows.push([{ text: `🔄 Rotate: ${s.name}`, callback_data: `auth_rot_sub:${idx}` }]);
+    });
+    rows.push([{ text: '🏠 Menu', callback_data: 'menu' }]);
+    return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildToolsView(config) {
+    return {
+        text:
+            `<b>🛠 Tools, Snapshots &amp; Maintenance</b>\n` +
+            `Fallback Website: <code>${tgEscapeHtml(config?.defaultWebsite || 'https://www.w3schools.com')}</code>\n\n` +
+            `Select an action:`,
+        kb: {
+            inline_keyboard: [
+                [{ text: '🧹 Clear Sub Cache', callback_data: 'clear_sub' }, { text: '🗺 Clear Geo Cache', callback_data: 'clear_geo' }],
+                [{ text: '🗂 KV Snapshots', callback_data: 'snaps' }, { text: '📤 Export Backup JSON', callback_data: 'backup' }],
+                [{ text: '🌐 Fallback Website', callback_data: 'edit_web' }, { text: '🔄 Check Updates', callback_data: 'check_upd' }],
+                [{ text: '🏠 Menu', callback_data: 'menu' }]
+            ]
+        }
+    };
+}
+
+async function tgReadSnapshots(env) {
+    try {
+        const raw = await env.KV.get('edgerelay_backups');
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+    } catch { return []; }
+}
+
+async function tgBuildSnapshotsView(env) {
+    const list = await tgReadSnapshots(env);
+    const rows = list.slice(0, 8).map((bk, idx) => [
+        { text: `♻️ ${tgShort(bk.name || 'Snapshot', 24)}`, callback_data: `snap_res:${idx}` },
+        { text: '🗑', callback_data: `snap_del:${idx}` }
+    ]);
+    rows.push([{ text: '➕ Create Snapshot Now', callback_data: 'snap_new' }]);
+    rows.push([{ text: '« Tools', callback_data: 'tools' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    return {
+        text: `<b>🗂 KV Snapshots (${list.length} / 10)</b>\n${list.length ? 'Tap a snapshot to restore it, or create a new backup:' : 'No KV snapshots saved yet.'}`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function looksLikeConvertInput(text) {
+    const t = cleanStr(text);
+    if (!t || t.startsWith('/')) return false;
+    if (/(vless|vmess|trojan|https?):\/\//i.test(t)) return true;
+    if (t.startsWith('{') || t.startsWith('[')) return true;
+    return !t.includes(' ') && /^[A-Za-z0-9+/\-_]{28,}={0,2}$/.test(t);
+}
+
+async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, host, forceAutoFlag = null) {
+    const { presetSub, prefs, options } = tgResolveConvertOptions(config, forceAutoFlag);
+    const res = await runQuickConvertPipeline(rawInput, options, env, ctx, config, host);
+
+    if (!res.convertedCount) {
+        return tgSend(token, chatId, `ℹ️ No tunnelable WebSocket servers found (${res.skippedCount} non-WS/unsupported skipped).`, {
+            inline_keyboard: [[{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]]
+        });
+    }
+
+    const lastPayload = {
+        rawInput: String(rawInput).slice(0, 12000),
+        plainAll: res.plainAll.slice(0, 60000),
+        base64All: res.base64All.slice(0, 80000),
+        coreType: res.coreType,
+        firstUri: res.items[0]?.uri || '',
+        firstTag: res.items[0]?.tag || '',
+        geoItems: res.items.slice(0, 20).map(it => ({
+            host: it.originHost || '',
+            ip: it.geo?.ip || '',
+            flag: it.geo?.flag || '',
+            cc: it.geo?.countryCode || '',
+            country: it.geo?.countryName || ''
+        }))
+    };
+    ctx.waitUntil(env.KV.put(`tg_last_conv:${chatId}`, JSON.stringify(lastPayload), { expirationTtl: 600 }));
+
+    const isBase64 = prefs.outputFormat === 'base64';
+    const outText = isBase64 ? res.base64All : res.plainAll;
+    const parts = [`<b>⚡ Converted ${res.convertedCount}</b> from ${res.tunnelableCount} WS server(s)`];
+    if (res.fetchedSubsCount) parts.push(`${res.fetchedSubsCount} sub(s) fetched`);
+    if (res.dedupedCount) parts.push(`${res.dedupedCount} dup(s) removed`);
+    if (res.skippedCount) parts.push(`${res.skippedCount} skipped`);
+    const summary = parts.join(' · ') +
+        `\nCore: <b>${res.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b>` +
+        (presetSub ? ` (${tgEscapeHtml(presetSub.name)})` : ' (Custom)') +
+        ` · <b>${isBase64 ? 'Base64' : 'Plain'}</b> · Flag: <b>${options.autoFlag ? 'ON' : 'OFF'}</b>`;
+
+    const row2 = [{ text: '🌍 Server GeoIP', callback_data: 'conv_geo' }];
+    if (!options.autoFlag) row2.push({ text: '🚩 Re-run + Flag', callback_data: 'conv_reflag' });
+    else if (res.items.length === 1 && res.items[0]?.uri) row2.push({ text: '📱 Send QR', callback_data: 'conv_qr' });
+
+    const kb = {
+        inline_keyboard: [
+            [{ text: '📄 Send File', callback_data: 'conv_file' }, { text: '📦 Base64', callback_data: 'conv_b64' }],
+            row2,
+            [{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]
+        ]
+    };
+
+    if ((res.coreType === 'xray' || isBase64) && outText.length <= 3200) {
+        return tgSend(token, chatId, `${summary}\n\n<pre>${tgEscapeHtml(outText)}</pre>`, kb);
+    }
+    const ext = (!isBase64 && res.coreType === 'singbox') ? 'json' : 'txt';
+    const mime = (!isBase64 && res.coreType === 'singbox') ? 'application/json' : 'text/plain';
+    return tgSendDocument(token, chatId, `edgerelay-converted.${ext}`, outText, mime, summary, kb);
+}
+
+async function handleTelegramCallback(cb, env, ctx, config, url) {
+    const token = config.telegramBotToken;
+    const chatId = String(cb.message?.chat?.id || '');
+    const msgId = cb.message?.message_id;
+    const data = String(cb.data || '');
+    const host = url.host;
+
+    if (await handleManageCallback(cb, env, ctx, config)) return;
+
+    if (data === 'menu') {
+        await tgClearState(env, chatId).catch(() => {});
+        const v = tgBuildMainView(config, host);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'subs' || data.startsWith('subs:')) {
+        const page = data.startsWith('subs:') ? (parseInt(data.slice(5), 10) || 0) : 0;
+        const v = tgBuildSubsListView(config, page);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('sub:')) {
+        const v = tgBuildSubDetailView(config, parseInt(data.slice(4), 10), host);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('subtog:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Subscription not found', true);
+        sub.enabled = sub.enabled === false;
+        const saved = await saveConfig(env, config);
+        const v = tgBuildSubDetailView(saved, idx, host);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, sub.enabled ? 'Enabled!' : 'Disabled!');
+    }
+    if (data.startsWith('subcore:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
+        if (sub.fragmentMode === 'fnf') return tgAnswer(token, cb.id, 'Locked to Xray while F&F mode is active', true);
+        sub.coreType = sub.coreType === 'xray' ? 'singbox' : 'xray';
+        const saved = await saveConfig(env, config);
+        const v = tgBuildSubDetailView(saved, idx, host);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, `Core switched to ${sub.coreType}`);
+    }
+    if (data.startsWith('subfmt:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
+        sub.outputFormat = sub.outputFormat === 'base64' ? 'plain' : 'base64';
+        const saved = await saveConfig(env, config);
+        const v = tgBuildSubDetailView(saved, idx, host);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, `Format switched to ${sub.outputFormat}`);
+    }
+    if (data.startsWith('subdup:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const orig = (config.subscriptions || [])[idx];
+        if (!orig) return tgAnswer(token, cb.id, 'Not found', true);
+        const copy = structuredClone(orig);
+        copy.id = 'sub_' + generateRandomToken(6);
+        copy.name = orig.name + ' (Copy)';
+        copy.path = orig.path + '-copy';
+        config.subscriptions.push(copy);
+        const saved = await saveConfig(env, config);
+        const v = tgBuildSubDetailView(saved, saved.subscriptions.length - 1, host);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Subscription duplicated!');
+    }
+    if (data.startsWith('subdel:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
+        await tgEdit(token, chatId, msgId, `⚠️ Delete subscription <b>${tgEscapeHtml(sub.name)}</b> (<code>${tgEscapeHtml(sub.path)}</code>)?`, {
+            inline_keyboard: [[{ text: '🗑 Yes, Delete', callback_data: `subdelok:${idx}` }, { text: 'Cancel', callback_data: `sub:${idx}` }]]
+        });
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('subdelok:')) {
+        const idx = parseInt(data.slice(9), 10);
+        if (config.subscriptions?.[idx]) {
+            config.subscriptions.splice(idx, 1);
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildSubsListView(config, Math.floor(idx / TG_PAGE_SIZE));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Subscription deleted!');
+    }
+    if (data.startsWith('subfile:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
+        await tgAnswer(token, cb.id, 'Generating config file...');
+        const fakeReq = new Request(`https://${host}${sub.path}`);
+        const built = await buildSubscriptionContent(fakeReq, env, ctx, config, sub);
+        const ext = (sub.coreType === 'singbox' && sub.outputFormat === 'plain') ? 'json' : 'txt';
+        const safeName = (sub.name || 'sub').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'sub';
+        return tgSendDocument(token, chatId, `${safeName}.${ext}`, built.output || '', built.contentType, `📄 <b>${tgEscapeHtml(sub.name)}</b> (${built.count} nodes)`);
+    }
+    if (data.startsWith('subqr:')) {
+        const idx = parseInt(data.slice(6), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
+        const fullUrl = `https://${host}${sub.path}${sub.name ? '#' + encodeURIComponent(sub.name) : ''}`;
+        await tgAnswer(token, cb.id, 'Generating QR...');
+        const png = encodeQrPng(fullUrl);
+        return tgSendPhoto(token, chatId, 'subscription-qr.png', png, `<b>${tgEscapeHtml(sub.name)}</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`);
+    }
+    if (data === 'conv') {
+        const v = tgBuildConvertView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_presets') {
+        const v = tgBuildConvertPresetsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_cfg') {
+        const v = tgBuildConvertSettingsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_modes') {
+        const v = tgBuildConvertModesView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('conv_set:')) {
+        const id = data.slice(9);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.presetSubId = id === 'custom' ? '' : id;
+        config.telegramConvertPrefs = prefs;
+        config = await saveConfig(env, config);
+        const v = tgBuildConvertView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Preset saved permanently!');
+    }
+    if (data.startsWith('conv_t:')) {
+        const key = data.slice(7);
+        const prefs = tgGetConvertPrefs(config);
+        const isCustomOnly = ['coreType', 'fragmentMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key);
+        if (isCustomOnly) prefs.presetSubId = '';
+        if (key === 'coreType') {
+            if (prefs.fragmentMode === 'fnf') return tgAnswer(token, cb.id, 'Core is locked to Xray in F&F mode', true);
+            prefs.coreType = prefs.coreType === 'xray' ? 'singbox' : 'xray';
+        } else if (key === 'outputFormat') {
+            prefs.outputFormat = prefs.outputFormat === 'base64' ? 'plain' : 'base64';
+        } else if (key === 'fragmentMode') {
+            const order = ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'];
+            prefs.fragmentMode = order[(order.indexOf(prefs.fragmentMode) + 1) % order.length];
+            if (prefs.fragmentMode === 'fnf') prefs.coreType = 'xray';
+        } else if (['autoFlag', 'dedupe', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key)) {
+            prefs[key] = !prefs[key];
+        }
+        config.telegramConvertPrefs = prefs;
+        config = await saveConfig(env, config);
+        const v = isCustomOnly ? tgBuildConvertSettingsView(config) : tgBuildConvertView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Saved!');
+    }
+    if (data.startsWith('conv_m:')) {
+        const m = data.slice(7);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.presetSubId = '';
+        const set = new Set(prefs.genModes || ['ip_tls']);
+        if (set.has(m)) {
+            if (set.size <= 1) return tgAnswer(token, cb.id, 'Keep at least 1 generation mode active', true);
+            set.delete(m);
+        } else set.add(m);
+        prefs.genModes = [...set];
+        config.telegramConvertPrefs = prefs;
+        config = await saveConfig(env, config);
+        const v = tgBuildConvertModesView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Modes updated!');
+    }
+    if (data === 'conv_reset') {
+        config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
+        config = await saveConfig(env, config);
+        const v = tgBuildConvertSettingsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Reset to defaults!');
+    }
+    if (data === 'conv_file' || data === 'conv_b64' || data === 'conv_geo' || data === 'conv_qr' || data === 'conv_reflag') {
+        const rawLast = await env.KV.get(`tg_last_conv:${chatId}`);
+        if (!rawLast) return tgAnswer(token, cb.id, 'Last conversion expired (10m). Paste links again.', true);
+        const last = JSON.parse(rawLast);
+        if (data === 'conv_reflag') {
+            await tgAnswer(token, cb.id, 'Re-converting with country flags...');
+            return tgRunConvertAndReply(token, chatId, last.rawInput, env, ctx, config, host, true);
+        }
+        if (data === 'conv_file') {
+            await tgAnswer(token, cb.id, 'Sending file...');
+            const isSb = last.coreType === 'singbox';
+            return tgSendDocument(token, chatId, `edgerelay-converted.${isSb ? 'json' : 'txt'}`, last.plainAll, isSb ? 'application/json' : 'text/plain', '📄 Converted Output (Plain)');
+        }
+        if (data === 'conv_b64') {
+            await tgAnswer(token, cb.id);
+            if (last.base64All.length <= 3400) return tgSend(token, chatId, `<b>📦 Base64 Output</b>\n\n<pre>${tgEscapeHtml(last.base64All)}</pre>`);
+            return tgSendDocument(token, chatId, 'edgerelay-converted-b64.txt', last.base64All, 'text/plain', '📦 Converted Output (Base64)');
+        }
+        if (data === 'conv_qr') {
+            if (!last.firstUri) return tgAnswer(token, cb.id, 'No single URI available for QR', true);
+            await tgAnswer(token, cb.id, 'Generating QR...');
+            const png = encodeQrPng(last.firstUri);
+            return tgSendPhoto(token, chatId, 'server-qr.png', png, `<b>${tgEscapeHtml(last.firstTag || 'Converted Server')}</b>`);
+        }
+        if (data === 'conv_geo') {
+            await tgAnswer(token, cb.id);
+            const seen = new Set();
+            const lines = [];
+            for (const g of (last.geoItems || [])) {
+                const k = (g.host || '').toLowerCase();
+                if (!k || seen.has(k)) continue;
+                seen.add(k);
+                const loc = g.cc ? `${g.flag ? g.flag + ' ' : ''}${g.country || g.cc} (${g.cc})` : 'Unknown';
+                lines.push(`• <code>${tgEscapeHtml(g.host)}</code> → <code>${tgEscapeHtml(g.ip || '?')}</code> · <b>${tgEscapeHtml(loc)}</b>`);
+            }
+            return tgSend(token, chatId, `<b>🌍 Origin Server GeoIP (${lines.length})</b>\n\n${lines.join('\n') || 'No GeoIP data available (enable Auto Flag first).'}`);
+        }
+    }
+    if (data === 'auth') {
+        const v = tgBuildAuthView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'auth_tog') {
+        config.enableProxyAuth = !config.enableProxyAuth;
+        if (config.enableProxyAuth && !cleanStr(config.proxyAuthToken)) config.proxyAuthToken = tgRandomSecret(24);
+        const saved = await saveConfig(env, config);
+        const v = tgBuildAuthView(saved);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, saved.enableProxyAuth ? 'Global Proxy Auth ON' : 'Global Proxy Auth OFF');
+    }
+    if (data === 'auth_rot_global') {
+        config.proxyAuthToken = tgRandomSecret(24);
+        const saved = await saveConfig(env, config);
+        const v = tgBuildAuthView(saved);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Global token rotated!', true);
+    }
+    if (data.startsWith('auth_rot_sub:')) {
+        const idx = parseInt(data.slice(13), 10);
+        const sub = (config.subscriptions || [])[idx];
+        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
+        sub.proxyAuthToken = tgRandomSecret(20);
+        const saved = await saveConfig(env, config);
+        const v = tgBuildAuthView(saved);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, `Rotated token for ${sub.name}!`, true);
+    }
+    if (data === 'tools') {
+        const v = tgBuildToolsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'edit_web') {
+        const st = await tgGetState(env, chatId);
+        st.mode = 'edit_web';
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, `🌐 Current Fallback Website:\n<code>${tgEscapeHtml(config.defaultWebsite || '')}</code>\n\nSend the new URL (e.g. <code>https://example.com</code>) or /cancel:`, {
+            inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'tools' }]]
+        });
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'snaps') {
+        const v = await tgBuildSnapshotsView(env);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'snap_new') {
+        const { adminPassword, ...safeCfg } = config;
+        const list = await tgReadSnapshots(env);
+        list.unshift({
+            id: 'bk_' + generateRandomToken(8),
+            name: 'TG ' + new Date().toISOString().slice(0, 16).replace('T', ' '),
+            createdAt: new Date().toISOString(),
+            version: APP_VERSION,
+            summary: { subs: (safeCfg.subscriptions || []).length, sources: (safeCfg.customServers || []).length + (safeCfg.defaultSublink || []).length, ips: (safeCfg.ipList || []).length },
+            config: safeCfg
+        });
+        await env.KV.put('edgerelay_backups', JSON.stringify(list.slice(0, 10)));
+        const v = await tgBuildSnapshotsView(env);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Snapshot saved!');
+    }
+    if (data.startsWith('snap_res:')) {
+        const idx = parseInt(data.slice(9), 10);
+        const list = await tgReadSnapshots(env);
+        const bk = list[idx];
+        if (!bk) return tgAnswer(token, cb.id, 'Snapshot not found', true);
+        await tgEdit(token, chatId, msgId, `⚠️ Restore snapshot <b>${tgEscapeHtml(bk.name)}</b>?\nThis overwrites your current config (Admin Password is preserved).`, {
+            inline_keyboard: [[{ text: '♻️ Yes, Restore', callback_data: `snap_resok:${idx}` }, { text: 'Cancel', callback_data: 'snaps' }]]
+        });
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('snap_resok:')) {
+        const idx = parseInt(data.slice(11), 10);
+        const list = await tgReadSnapshots(env);
+        const bk = list[idx];
+        if (!bk?.config) return tgAnswer(token, cb.id, 'Snapshot not found', true);
+        await saveConfig(env, { ...DEFAULT_CONFIG, ...bk.config, adminPassword: config.adminPassword });
+        const v = await tgBuildSnapshotsView(env);
+        await tgEdit(token, chatId, msgId, '✅ Configuration restored!\n\n' + v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Restored!', true);
+    }
+    if (data.startsWith('snap_del:')) {
+        const idx = parseInt(data.slice(9), 10);
+        const list = await tgReadSnapshots(env);
+        if (list[idx]) {
+            list.splice(idx, 1);
+            await env.KV.put('edgerelay_backups', JSON.stringify(list));
+        }
+        const v = await tgBuildSnapshotsView(env);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Snapshot deleted!');
+    }
+    if (data === 'clear_sub') {
+        let cleared = 0;
+        const list = await env.KV.list({ prefix: 'sub_cache:' });
+        await Promise.all(list.keys.map(k => { cleared++; return env.KV.delete(k.name); }));
+        return tgAnswer(token, cb.id, `Cleared ${cleared} cached sub(s)!`, true);
+    }
+    if (data === 'clear_geo') {
+        await env.KV.delete('geo_cache_map');
+        return tgAnswer(token, cb.id, 'GeoIP cache cleared!', true);
+    }
+    if (data === 'backup') {
+        await tgAnswer(token, cb.id, 'Preparing backup JSON...');
+        const { adminPassword, ...safeCfg } = config;
+        const bundle = { app: 'EdgeRelay', version: APP_VERSION, exportedAt: new Date().toISOString(), config: safeCfg };
+        const fname = `edgerelay-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        return tgSendDocument(token, chatId, fname, JSON.stringify(bundle, null, 2), 'application/json', `💾 EdgeRelay Backup (${APP_VERSION}, password excluded)`);
+    }
+    if (data === 'check_upd') {
+        await tgAnswer(token, cb.id, 'Checking GitHub...');
+        const info = await checkLatestRelease(env, ctx, true);
+        if (info.error) return tgSend(token, chatId, `⚠️ Update check failed: ${tgEscapeHtml(info.error)}`);
+        if (info.updateAvailable) {
+            return tgSend(token, chatId, `🆕 <b>Update Available!</b>\nCurrent: <code>${tgEscapeHtml(APP_VERSION)}</code> → Latest: <code>${tgEscapeHtml(info.tagName)}</code>\n\n🔗 ${tgEscapeHtml(info.htmlUrl || GITHUB_REPO_URL)}`);
+        }
+        return tgSend(token, chatId, `✅ You are running the latest version (<code>${tgEscapeHtml(APP_VERSION)}</code>).`);
+    }
+    return tgAnswer(token, cb.id);
+}
+
+async function handleTelegramMessage(msg, env, ctx, config, url) {
+    const token = config.telegramBotToken;
+    const chatId = String(msg.chat?.id || '');
+    const text = cleanStr(msg.text || msg.caption || '');
+    const host = url.host;
+    if (!text) return;
+
+    const cmd = text.split(/\s+/)[0].toLowerCase().replace(/@[a-z0-9_]+$/i, '');
+    if (cmd === '/start' || cmd === '/menu') {
+        await tgClearState(env, chatId).catch(() => {});
+        const v = tgBuildMainView(config, host);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/cancel') {
+        await tgClearState(env, chatId).catch(() => {});
+        const v = tgBuildMainView(config, host);
+        return tgSend(token, chatId, '✖ Cancelled.\n\n' + v.text, v.kb);
+    }
+    if (cmd === '/subs') {
+        const v = tgBuildSubsListView(config);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/convert') {
+        const v = tgBuildConvertView(config);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/sources' || cmd === '/add') {
+        const v = tgBuildSourcesHub(config);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/network') {
+        const v = tgBuildNetworkHub(config);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/auth') {
+        const v = tgBuildAuthView(config);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/tools') {
+        const v = tgBuildToolsView(config);
+        return tgSend(token, chatId, v.text, v.kb);
+    }
+    if (cmd === '/id') {
+        return tgSend(token, chatId, `🆔 Your Chat ID: <code>${tgEscapeHtml(chatId)}</code>`);
+    }
+
+    const st = await tgGetState(env, chatId);
+    if (await handleManageTextInput(st, text, chatId, env, config)) return;
+
+    if (st.mode === 'edit_web') {
+        const webUrl = /^https?:\/\//i.test(text) ? text : ('https://' + text);
+        config.defaultWebsite = webUrl;
+        delete st.mode;
+        await tgSetState(env, chatId, st);
+        const saved = await saveConfig(env, config);
+        const v = tgBuildToolsView(saved);
+        return tgSend(token, chatId, `✅ Fallback Website updated!\n\n${v.text}`, v.kb);
+    }
+    if (st.mode === 'add_srv') {
+        const lines = text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
+        const existing = new Set((config.customServers || []).map(x => x.trim()));
+        let added = 0, skipped = 0;
+        for (const line of lines) {
+            const parsed = parseConfigSource(line);
+            if (parsed.tunnelable.length && /^(vmess|vless|trojan):\/\//i.test(line)) {
+                if (!existing.has(line)) { config.customServers.push(line); existing.add(line); added++; }
+                else skipped++;
+            } else skipped++;
+        }
+        delete st.mode;
+        await tgSetState(env, chatId, st);
+        if (added > 0) config = await saveConfig(env, config);
+        const v = tgBuildCustomServersView(config, 0);
+        return tgSend(token, chatId, `✅ Added <b>${added}</b> WS custom server(s)` + (skipped ? ` (${skipped} invalid/duplicate skipped)` : '') + `.\n\n${v.text}`, v.kb);
+    }
+    if (st.mode === 'add_sub') {
+        const lines = text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
+        const existing = new Set((config.defaultSublink || []).map(x => x.trim()));
+        let added = 0, skipped = 0;
+        for (const line of lines) {
+            const [rawUrl, ...nameParts] = line.split('|');
+            const subUrl = cleanStr(rawUrl);
+            const label = cleanStr(nameParts.join('|'));
+            if (/^https?:\/\/\S+$/i.test(subUrl) && !existing.has(subUrl)) {
+                config.defaultSublink.push(subUrl);
+                existing.add(subUrl);
+                if (label) config.sublinkNames[subUrl] = label;
+                added++;
+            } else skipped++;
+        }
+        delete st.mode;
+        await tgSetState(env, chatId, st);
+        if (added > 0) config = await saveConfig(env, config);
+        const v = tgBuildSubLinksView(config, 0);
+        return tgSend(token, chatId, `✅ Added <b>${added}</b> external sub link(s)` + (skipped ? ` (${skipped} invalid/duplicate skipped)` : '') + `.\n\n${v.text}`, v.kb);
+    }
+    if (st.mode === 'add_ip') {
+        const entries = toStrArray(text);
+        const seen = new Set((config.ipList || []).map(tgPoolNormalize));
+        let added = 0, skipped = 0;
+        for (const e of entries) {
+            const k = tgPoolNormalize(e);
+            if (!seen.has(k)) { config.ipList.push(e); seen.add(k); added++; }
+            else skipped++;
+        }
+        delete st.mode;
+        await tgSetState(env, chatId, st);
+        if (added > 0) config = await saveConfig(env, config);
+        const v = tgBuildIpPoolView(config, 'all', 0);
+        return tgSend(token, chatId, `✅ Added <b>${added}</b> IP/CIDR/Domain entry(s)` + (skipped ? ` (${skipped} duplicate skipped)` : '') + `.\n\n${v.text}`, v.kb);
+    }
+
+    if (looksLikeConvertInput(text)) {
+        return tgRunConvertAndReply(token, chatId, text, env, ctx, config, host);
+    }
+
+    const v = tgBuildMainView(config, host);
+    return tgSend(token, chatId, v.text, v.kb);
+}
+
+async function handleTelegramWebhook(request, env, ctx, config) {
+    const secret = cleanStr(config.telegramWebhookSecret);
+    if (secret && request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== secret) {
+        return new Response('Forbidden', { status: 403 });
+    }
+
+    let update;
+    try { update = await request.json(); }
+    catch { return new Response('Bad Request', { status: 400 }); }
+
+    const msg = update.message;
+    const cb = update.callback_query;
+    const chatId = String(msg?.chat?.id || cb?.message?.chat?.id || '');
+    const fromId = String(msg?.from?.id || cb?.from?.id || '');
+    if (!chatId) return new Response('OK', { status: 200 });
+
+    const allowed = (config.telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean);
+    if (!allowed.length) {
+        const txt = cleanStr(msg?.text);
+        if (txt === '/start' || txt === '/id') {
+            await tgSend(config.telegramBotToken, chatId, `⛔ Bot is locked. Add your Chat ID to <b>Allowed Admin Chat IDs</b> in EdgeRelay Panel:\n<code>${tgEscapeHtml(chatId)}</code>`);
+        }
+        return new Response('OK', { status: 200 });
+    }
+    if (!allowed.includes(chatId) && !allowed.includes(fromId)) {
+        return new Response('OK', { status: 200 });
+    }
+
+    const url = new URL(request.url);
+    try {
+        if (cb) await handleTelegramCallback(cb, env, ctx, config, url);
+        else if (msg) await handleTelegramMessage(msg, env, ctx, config, url);
+    } catch (e) {
+        await tgSend(config.telegramBotToken, chatId, `⚠️ Error: <code>${tgEscapeHtml(e.message)}</code>`).catch(() => {});
+    }
+    return new Response('OK', { status: 200 });
+}
+
+// @edgerelay-module: src/telegram-manage.js
+const TG_PAGE_SIZE = 6;
+const TG_POOL_PAGE_SIZE = 8;
+
+function tgShort(str, max = 32) {
+    const s = cleanStr(str);
+    return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
+function tgParseCustomMeta(link) {
+    const s = cleanStr(link);
+    if (!s) return null;
+    try {
+        if (s.toLowerCase().startsWith('vmess://')) {
+            const o = cleanParsedServer(JSON.parse(Base64.decode(s.slice(8))));
+            return { proto: 'VMess', name: o.ps || '', addr: o.add || '', port: String(o.port || ''), host: o.host || '', path: o.path || '/', tls: ['tls', true, '1'].includes(o.tls) };
+        }
+        if (/^(vless|trojan):\/\//i.test(s)) {
+            const p = decodeUriConfig(s);
+            return { proto: p.protocol.toUpperCase(), name: p.name || '', addr: p.add || '', port: p.port || '', host: p.host || '', path: p.path || '/', tls: !!p.tls };
+        }
+    } catch {}
+    return null;
+}
+
+function tgRenameCustomLink(link, newName) {
+    const s = cleanStr(link);
+    const label = cleanStr(newName);
+    if (s.toLowerCase().startsWith('vmess://')) {
+        const o = JSON.parse(Base64.decode(s.slice(8)));
+        o.ps = label;
+        return 'vmess://' + Base64.encode(JSON.stringify(o));
+    }
+    const base = s.split('#')[0];
+    return label ? `${base}#${encodeURIComponent(label)}` : base;
+}
+
+function tgClassifyPool(item) {
+    if (isIpv4(item)) return 'v4';
+    if (isIpv6(item)) return 'v6';
+    return 'dom';
+}
+
+function tgPoolNormalize(item) {
+    const s = cleanStr(item).toLowerCase();
+    return s.includes(':') ? s.replace(/[\[\]]/g, '') : s;
+}
+
+function tgPagerRow(page, totalPages, prefix) {
+    if (totalPages <= 1) return [];
+    const row = [];
+    if (page > 0) row.push({ text: '◀ Prev', callback_data: `${prefix}:${page - 1}` });
+    row.push({ text: `${page + 1} / ${totalPages}`, callback_data: 'noop' });
+    if (page + 1 < totalPages) row.push({ text: 'Next ▶', callback_data: `${prefix}:${page + 1}` });
+    return [row];
+}
+
+function tgBuildSourcesHub(config) {
+    const csCount = (config.customServers || []).length;
+    const slCount = (config.defaultSublink || []).length;
+    return {
+        text:
+            `<b>🔌 Input Sources</b>\n` +
+            `───────────────────\n` +
+            `📝 Custom Servers (WS): <b>${csCount}</b>\n` +
+            `🔗 External Sub Links: <b>${slCount}</b>\n\n` +
+            `Select a category to view, add, edit, or delete:`,
+        kb: {
+            inline_keyboard: [
+                [{ text: `📝 Custom Servers (${csCount})`, callback_data: 'cs:0' }],
+                [{ text: `🔗 External Sub Links (${slCount})`, callback_data: 'sl:0' }],
+                [{ text: '🏠 Menu', callback_data: 'menu' }]
+            ]
+        }
+    };
+}
+
+function tgBuildCustomServersView(config, page = 0) {
+    const list = config.customServers || [];
+    const totalPages = Math.max(1, Math.ceil(list.length / TG_PAGE_SIZE));
+    const p = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = list.slice(p * TG_PAGE_SIZE, (p + 1) * TG_PAGE_SIZE);
+    const rows = slice.map((raw, i) => {
+        const idx = p * TG_PAGE_SIZE + i;
+        const m = tgParseCustomMeta(raw);
+        const label = m ? `${m.proto} · ${m.name || m.host || m.addr}` : raw;
+        return [{ text: `#${idx + 1} ${tgShort(label, 38)}`, callback_data: `cs_v:${idx}` }];
+    });
+    rows.push(...tgPagerRow(p, totalPages, 'cs'));
+    rows.push([
+        { text: '➕ Add Server', callback_data: 'cs_add' },
+        { text: '🚩 Auto Flag All', callback_data: 'cs_flagall' }
+    ]);
+    rows.push([{ text: '« Sources', callback_data: 'src' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    return {
+        text: `<b>📝 Custom Servers (WS) — ${list.length}</b>\n${list.length ? 'Tap a server to inspect, edit, rename, GeoIP-check, or delete:' : 'No custom WS servers added yet.'}`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildCustomServerDetail(config, idx, geoInfo = null) {
+    const raw = (config.customServers || [])[idx];
+    if (!raw) return tgBuildCustomServersView(config, 0);
+    const m = tgParseCustomMeta(raw);
+    const page = Math.floor(idx / TG_PAGE_SIZE);
+    let text = `<b>📝 Custom Server #${idx + 1}</b>\n`;
+    if (m) {
+        text +=
+            `Protocol: <b>${tgEscapeHtml(m.proto)}</b> (${m.tls ? 'TLS' : 'No-TLS'})\n` +
+            `Name: <b>${tgEscapeHtml(m.name || '(none)')}</b>\n` +
+            `Address: <code>${tgEscapeHtml(m.addr)}:${tgEscapeHtml(m.port)}</code>\n` +
+            `WS Host: <code>${tgEscapeHtml(m.host || '-')}</code>\n` +
+            `WS Path: <code>${tgEscapeHtml(m.path || '/')}</code>\n`;
+    }
+    if (geoInfo) {
+        text += `Location: <b>${geoInfo.flag ? geoInfo.flag + ' ' : ''}${tgEscapeHtml(geoInfo.countryName || geoInfo.countryCode || 'Unknown')}</b>` +
+            (geoInfo.ip ? ` (<code>${tgEscapeHtml(geoInfo.ip)}</code>)` : '') + '\n';
+    }
+    text += `\n<b>Link:</b>\n<code>${tgEscapeHtml(tgShort(raw, 400))}</code>`;
+
+    const rows = [
+        [{ text: '🌍 GeoIP Info', callback_data: `cs_geo:${idx}` }, { text: '🚩 Add Flag', callback_data: `cs_flag:${idx}` }],
+        [{ text: '🏷 Rename', callback_data: `cs_ren:${idx}` }, { text: '✏️ Edit Link', callback_data: `cs_ed:${idx}` }],
+        [{ text: '🗑 Delete', callback_data: `cs_del:${idx}` }, { text: '« Back', callback_data: `cs:${page}` }]
+    ];
+    return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubLinksView(config, page = 0) {
+    const list = config.defaultSublink || [];
+    const names = config.sublinkNames || {};
+    const totalPages = Math.max(1, Math.ceil(list.length / TG_PAGE_SIZE));
+    const p = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = list.slice(p * TG_PAGE_SIZE, (p + 1) * TG_PAGE_SIZE);
+    const rows = slice.map((urlStr, i) => {
+        const idx = p * TG_PAGE_SIZE + i;
+        const label = names[urlStr] || urlStr.replace(/^https?:\/\//i, '');
+        return [{ text: `#${idx + 1} ${tgShort(label, 38)}`, callback_data: `sl_v:${idx}` }];
+    });
+    rows.push(...tgPagerRow(p, totalPages, 'sl'));
+    rows.push([{ text: '➕ Add Sub Link', callback_data: 'sl_add' }]);
+    rows.push([{ text: '« Sources', callback_data: 'src' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    return {
+        text: `<b>🔗 External Subscription Links — ${list.length}</b>\n${list.length ? 'Tap a link to view, rename, or delete:' : 'No external subscription links added yet.'}`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildSubLinkDetail(config, idx) {
+    const urlStr = (config.defaultSublink || [])[idx];
+    if (!urlStr) return tgBuildSubLinksView(config, 0);
+    const label = (config.sublinkNames || {})[urlStr] || '';
+    const page = Math.floor(idx / TG_PAGE_SIZE);
+    return {
+        text:
+            `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
+            `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n\n` +
+            `URL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
+                [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
+            ]
+        }
+    };
+}
+
+function tgBuildNetworkHub(config) {
+    const ips = config.ipList || [];
+    const v4 = ips.filter(isIpv4).length;
+    const v6 = ips.filter(isIpv6).length;
+    const dom = ips.length - v4 - v6;
+    const wDom = (config.domainsWorker || []).length;
+    const pDom = (config.domainsPages || []).length;
+    return {
+        text:
+            `<b>🌐 Network, Pools &amp; Ports</b>\n` +
+            `───────────────────\n` +
+            `🌐 IP / Domain Pool: <b>${ips.length}</b> (${v4} IPv4 · ${v6} IPv6 · ${dom} Dom)\n` +
+            `☁️ Cloudflare Domains: <b>${wDom}</b> Worker · <b>${pDom}</b> Pages\n` +
+            `🔌 TLS Ports: <code>${(config.portListTLS || []).join(', ') || 'none'}</code>\n` +
+            `🔌 No-TLS Ports: <code>${(config.portListNoTLS || []).join(', ') || 'none'}</code>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: `🌐 IP / CIDR / Domain Pool (${ips.length})`, callback_data: 'ip:all:0' }],
+                [{ text: `☁️ Cloudflare Domains (${wDom + pDom})`, callback_data: 'dom' }],
+                [{ text: '🔌 Global TLS / No-TLS Ports', callback_data: 'ports' }],
+                [{ text: '🏠 Menu', callback_data: 'menu' }]
+            ]
+        }
+    };
+}
+
+function tgBuildIpPoolView(config, filter = 'all', page = 0) {
+    const all = config.ipList || [];
+    const entries = all.map((val, idx) => ({ val, idx, kind: tgClassifyPool(val) }));
+    const filtered = filter === 'all' ? entries : entries.filter(e => e.kind === filter);
+    const uniqueCount = new Set(all.map(tgPoolNormalize)).size;
+    const dupCount = all.length - uniqueCount;
+
+    const totalPages = Math.max(1, Math.ceil(filtered.length / TG_POOL_PAGE_SIZE));
+    const p = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = filtered.slice(p * TG_POOL_PAGE_SIZE, (p + 1) * TG_POOL_PAGE_SIZE);
+
+    const rows = [[
+        { text: `${filter === 'all' ? '• ' : ''}All`, callback_data: 'ip:all:0' },
+        { text: `${filter === 'v4' ? '• ' : ''}IPv4`, callback_data: 'ip:v4:0' },
+        { text: `${filter === 'v6' ? '• ' : ''}IPv6`, callback_data: 'ip:v6:0' },
+        { text: `${filter === 'dom' ? '• ' : ''}Dom`, callback_data: 'ip:dom:0' }
+    ]];
+    for (let i = 0; i < slice.length; i += 2) {
+        const pair = slice.slice(i, i + 2).map(e => ({
+            text: `#${e.idx + 1} ${tgShort(e.val, 18)}`,
+            callback_data: `ip_v:${e.idx}:${filter}:${p}`
+        }));
+        rows.push(pair);
+    }
+    rows.push(...tgPagerRow(p, totalPages, `ip:${filter}`));
+    const actionRow = [{ text: '➕ Add IPs', callback_data: 'ip_add' }];
+    if (dupCount > 0) actionRow.push({ text: `🧹 Dedupe (${dupCount})`, callback_data: 'ip_dedup' });
+    rows.push(actionRow);
+    rows.push([{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+
+    const filterName = { all: 'All', v4: 'IPv4', v6: 'IPv6', dom: 'Domains' }[filter] || 'All';
+    return {
+        text: `<b>🌐 IP / CIDR / Domain Pool</b>\nFilter: <b>${filterName}</b> (${filtered.length} shown / ${all.length} total)` +
+            (dupCount ? `\n⚠️ <b>${dupCount}</b> duplicate(s) detected.` : '') +
+            `\n\nTap any item to edit or delete:`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildIpDetail(config, idx, filter, page) {
+    const val = (config.ipList || [])[idx];
+    if (val === undefined) return tgBuildIpPoolView(config, filter, page);
+    const kind = { v4: 'IPv4 / CIDR', v6: 'IPv6 / CIDR', dom: 'Clean Domain' }[tgClassifyPool(val)];
+    return {
+        text: `<b>🌐 Pool Entry #${idx + 1}</b>\nType: <b>${kind}</b>\nValue: <code>${tgEscapeHtml(val)}</code>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: '✏️ Edit Value', callback_data: `ip_ed:${idx}` }, { text: '🗑 Delete', callback_data: `ip_del:${idx}:${filter}:${page}` }],
+                [{ text: '« Back to Pool', callback_data: `ip:${filter}:${page}` }]
+            ]
+        }
+    };
+}
+
+function tgBuildDomainsHub(config) {
+    const w = config.domainsWorker || [];
+    const p = config.domainsPages || [];
+    return {
+        text:
+            `<b>☁️ Cloudflare Domains</b>\n` +
+            `Worker Domains (TLS &amp; No-TLS): <b>${w.length}</b>\n` +
+            `Pages Domains (TLS Only): <b>${p.length}</b>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: `⚙️ Worker Domains (${w.length})`, callback_data: 'dom_l:w:0' }],
+                [{ text: `📄 Pages Domains (${p.length})`, callback_data: 'dom_l:p:0' }],
+                [{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]
+            ]
+        }
+    };
+}
+
+function tgBuildDomainListView(config, kind, page = 0) {
+    const list = kind === 'p' ? (config.domainsPages || []) : (config.domainsWorker || []);
+    const title = kind === 'p' ? 'Pages Domains (TLS Only)' : 'Worker Domains (TLS & No-TLS)';
+    const totalPages = Math.max(1, Math.ceil(list.length / TG_POOL_PAGE_SIZE));
+    const p = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = list.slice(p * TG_POOL_PAGE_SIZE, (p + 1) * TG_POOL_PAGE_SIZE);
+
+    const rows = slice.map((d, i) => {
+        const idx = p * TG_POOL_PAGE_SIZE + i;
+        return [{ text: `🗑 ${tgShort(d, 36)}`, callback_data: `dom_del:${kind}:${idx}:${p}` }];
+    });
+    rows.push(...tgPagerRow(p, totalPages, `dom_l:${kind}`));
+    rows.push([{ text: '➕ Add Domain(s)', callback_data: `dom_add:${kind}` }]);
+    rows.push([{ text: '« Domains', callback_data: 'dom' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    return {
+        text: `<b>☁️ ${title} (${list.length})</b>\n${list.length ? 'Tap a domain to remove it, or add new ones:' : 'No custom domains set (falls back to current host).'}`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildPortsView(config) {
+    const tlsSet = new Set(config.portListTLS || []);
+    const noTlsSet = new Set(config.portListNoTLS || []);
+    const rows = [[{ text: '── TLS Ports ──', callback_data: 'noop' }]];
+    for (let i = 0; i < ALL_TLS_PORTS.length; i += 3) {
+        rows.push(ALL_TLS_PORTS.slice(i, i + 3).map(p => ({
+            text: `${tlsSet.has(p) ? '✅' : '⬜'} ${p}`,
+            callback_data: `pt:t:${p}`
+        })));
+    }
+    rows.push([{ text: '── No-TLS Ports ──', callback_data: 'noop' }]);
+    for (let i = 0; i < ALL_NOTLS_PORTS.length; i += 3) {
+        rows.push(ALL_NOTLS_PORTS.slice(i, i + 3).map(p => ({
+            text: `${noTlsSet.has(p) ? '✅' : '⬜'} ${p}`,
+            callback_data: `pt:n:${p}`
+        })));
+    }
+    rows.push([{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    return {
+        text: '<b>🔌 Global Ports</b>\nTap any port to toggle it on/off:',
+        kb: { inline_keyboard: rows }
+    };
+}
+
+async function handleManageCallback(cb, env, ctx, config) {
+    const token = config.telegramBotToken;
+    const chatId = String(cb.message?.chat?.id || '');
+    const msgId = cb.message?.message_id;
+    const data = String(cb.data || '');
+
+    if (data === 'noop') { await tgAnswer(token, cb.id); return true; }
+    if (data === 'src') { const v = tgBuildSourcesHub(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (data === 'net') { const v = tgBuildNetworkHub(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (data === 'dom') { const v = tgBuildDomainsHub(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (data === 'ports') { const v = tgBuildPortsView(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+
+    if (data.startsWith('cs:')) {
+        const v = tgBuildCustomServersView(config, parseInt(data.slice(3), 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_v:')) {
+        const v = tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_geo:') || data.startsWith('cs_flag:')) {
+        const isFlag = data.startsWith('cs_flag:');
+        const idx = parseInt(data.slice(isFlag ? 8 : 7), 10);
+        const raw = (config.customServers || [])[idx];
+        const m = tgParseCustomMeta(raw);
+        if (!m?.addr) { await tgAnswer(token, cb.id, 'Invalid server address', true); return true; }
+        await tgAnswer(token, cb.id, 'Looking up GeoIP...');
+        const host = m.addr.replace(/[\[\]]/g, '');
+        const res = await lookupGeoBatch(env, ctx, [host], config, 12);
+        const geo = res[host] || null;
+        if (isFlag && geo?.flag) {
+            const cur = cleanStr(m.name);
+            const cleaned = startsWithFlagEmoji(cur) ? cur.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') : cur;
+            config.customServers[idx] = tgRenameCustomLink(raw, `${geo.flag} ${cleaned}`.trim());
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildCustomServerDetail(config, idx, geo);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return true;
+    }
+    if (data === 'cs_flagall') {
+        const targets = [];
+        (config.customServers || []).forEach((raw, idx) => {
+            const m = tgParseCustomMeta(raw);
+            if (m?.addr && !startsWithFlagEmoji(m.name)) targets.push({ idx, raw, m, host: m.addr.replace(/[\[\]]/g, '') });
+        });
+        if (!targets.length) { await tgAnswer(token, cb.id, 'All servers already have flags!', true); return true; }
+        await tgAnswer(token, cb.id, `Detecting countries for ${targets.length} server(s)...`);
+        const geoMap = await lookupGeoBatch(env, ctx, targets.map(t => t.host), config, 34);
+        let updated = 0;
+        for (const t of targets) {
+            const geo = geoMap[t.host];
+            if (geo?.flag) {
+                config.customServers[t.idx] = tgRenameCustomLink(t.raw, `${geo.flag} ${t.m.name}`.trim());
+                updated++;
+            }
+        }
+        if (updated > 0) config = await saveConfig(env, config);
+        const v = tgBuildCustomServersView(config, 0);
+        await tgEdit(token, chatId, msgId, `✅ Flagged <b>${updated}</b> / ${targets.length} server(s).\n\n` + v.text, v.kb);
+        return true;
+    }
+    if (data === 'cs_add' || data.startsWith('cs_ed:') || data.startsWith('cs_ren:')) {
+        const st = await tgGetState(env, chatId);
+        if (data === 'cs_add') {
+            st.mode = 'add_srv';
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, '📝 Send one or more <b>WebSocket</b> server links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>) to add.\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'cs:0' }]] });
+        } else if (data.startsWith('cs_ed:')) {
+            const idx = parseInt(data.slice(6), 10);
+            st.mode = 'ed_srv'; st.targetIdx = idx;
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, `✏️ Send the new <b>WebSocket</b> link to replace Custom Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
+        } else {
+            const idx = parseInt(data.slice(7), 10);
+            st.mode = 'ren_srv'; st.targetIdx = idx;
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, `🏷 Send the new name/remarks for Custom Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
+        }
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_del:')) {
+        const idx = parseInt(data.slice(7), 10);
+        await tgEdit(token, chatId, msgId, `⚠️ Delete Custom Server <b>#${idx + 1}</b>?`, {
+            inline_keyboard: [[{ text: '🗑 Yes, Delete', callback_data: `cs_delok:${idx}` }, { text: 'Cancel', callback_data: `cs_v:${idx}` }]]
+        });
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_delok:')) {
+        const idx = parseInt(data.slice(9), 10);
+        if (config.customServers?.[idx] !== undefined) {
+            config.customServers.splice(idx, 1);
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildCustomServersView(config, Math.floor(idx / TG_PAGE_SIZE));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Server deleted!');
+        return true;
+    }
+
+    if (data.startsWith('sl:')) {
+        const v = tgBuildSubLinksView(config, parseInt(data.slice(3), 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('sl_v:')) {
+        const v = tgBuildSubLinkDetail(config, parseInt(data.slice(5), 10));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data === 'sl_add' || data.startsWith('sl_ren:')) {
+        const st = await tgGetState(env, chatId);
+        if (data === 'sl_add') {
+            st.mode = 'add_sub';
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'sl:0' }]] });
+        } else {
+            const idx = parseInt(data.slice(7), 10);
+            st.mode = 'ren_sub'; st.targetIdx = idx;
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, `🏷 Send a new label for External Sub Link <b>#${idx + 1}</b> (send <code>-</code> to clear).\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `sl_v:${idx}` }]] });
+        }
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('sl_del:')) {
+        const idx = parseInt(data.slice(7), 10);
+        await tgEdit(token, chatId, msgId, `⚠️ Delete External Sub Link <b>#${idx + 1}</b>?`, {
+            inline_keyboard: [[{ text: '🗑 Yes, Delete', callback_data: `sl_delok:${idx}` }, { text: 'Cancel', callback_data: `sl_v:${idx}` }]]
+        });
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('sl_delok:')) {
+        const idx = parseInt(data.slice(9), 10);
+        const removed = config.defaultSublink?.[idx];
+        if (removed !== undefined) {
+            config.defaultSublink.splice(idx, 1);
+            if (config.sublinkNames?.[removed] && !config.defaultSublink.includes(removed)) delete config.sublinkNames[removed];
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Sub link deleted!');
+        return true;
+    }
+
+    if (data.startsWith('ip:')) {
+        const [, filter, pageStr] = data.split(':');
+        const v = tgBuildIpPoolView(config, filter || 'all', parseInt(pageStr, 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('ip_v:')) {
+        const [, idxStr, filter, pageStr] = data.split(':');
+        const v = tgBuildIpDetail(config, parseInt(idxStr, 10), filter || 'all', parseInt(pageStr, 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data === 'ip_add' || data.startsWith('ip_ed:')) {
+        const st = await tgGetState(env, chatId);
+        if (data === 'ip_add') {
+            st.mode = 'add_ip';
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, '🌐 Send IP(s), CIDR(s), or domain(s) (comma or newline separated) to add to Global Pool.\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'ip:all:0' }]] });
+        } else {
+            const idx = parseInt(data.slice(6), 10);
+            st.mode = 'ed_ip'; st.targetIdx = idx;
+            await tgSetState(env, chatId, st);
+            await tgEdit(token, chatId, msgId, `✏️ Current: <code>${tgEscapeHtml(config.ipList?.[idx] || '')}</code>\nSend the new IP / CIDR / Domain value:\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `ip_v:${idx}:all:0` }]] });
+        }
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('ip_del:')) {
+        const [, idxStr, filter, pageStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
+        if (config.ipList?.[idx] !== undefined) {
+            config.ipList.splice(idx, 1);
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildIpPoolView(config, filter || 'all', parseInt(pageStr, 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Removed from pool!');
+        return true;
+    }
+    if (data === 'ip_dedup') {
+        const seen = new Set();
+        const before = (config.ipList || []).length;
+        config.ipList = (config.ipList || []).filter(item => {
+            const k = tgPoolNormalize(item);
+            if (!k || seen.has(k)) return false;
+            seen.add(k);
+            return true;
+        });
+        const removed = before - config.ipList.length;
+        if (removed > 0) config = await saveConfig(env, config);
+        const v = tgBuildIpPoolView(config, 'all', 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, removed ? `Removed ${removed} duplicate(s)!` : 'No duplicates found');
+        return true;
+    }
+
+    if (data.startsWith('dom_l:')) {
+        const [, kind, pageStr] = data.split(':');
+        const v = tgBuildDomainListView(config, kind, parseInt(pageStr, 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('dom_add:')) {
+        const kind = data.slice(8);
+        const st = await tgGetState(env, chatId);
+        st.mode = kind === 'p' ? 'add_dom_p' : 'add_dom_w';
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, `☁️ Send ${kind === 'p' ? 'Pages' : 'Worker'} domain(s) (comma or newline separated).\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `dom_l:${kind}:0` }]] });
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('dom_del:')) {
+        const [, kind, idxStr, pageStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
+        const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
+        if (arr?.[idx] !== undefined) {
+            arr.splice(idx, 1);
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildDomainListView(config, kind, parseInt(pageStr, 10) || 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Domain removed!');
+        return true;
+    }
+
+    if (data.startsWith('pt:')) {
+        const [, kind, portStr] = data.split(':');
+        const port = parseInt(portStr, 10);
+        const key = kind === 'n' ? 'portListNoTLS' : 'portListTLS';
+        const cur = new Set(config[key] || []);
+        if (cur.has(port)) cur.delete(port); else cur.add(port);
+        config[key] = [...cur];
+        config = await saveConfig(env, config);
+        const v = tgBuildPortsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, `Port ${port} ${cur.has(port) ? 'enabled' : 'disabled'}`);
+        return true;
+    }
+
+    return false;
+}
+
+async function handleManageTextInput(st, text, chatId, env, config) {
+    const token = config.telegramBotToken;
+    const mode = st.mode;
+    if (!mode) return false;
+
+    const clearMode = async () => { delete st.mode; delete st.targetIdx; await tgSetState(env, chatId, st); };
+
+    if (mode === 'ed_srv') {
+        const idx = st.targetIdx;
+        const link = cleanStr(text.split(/[\r\n]+/)[0]);
+        const parsed = parseConfigSource(link);
+        if (!parsed.tunnelable.length || !/^(vmess|vless|trojan):\/\//i.test(link)) {
+            await tgSend(token, chatId, '⚠️ Not a valid WebSocket VMess/VLESS/Trojan link. Try again or send /cancel.');
+            return true;
+        }
+        if (config.customServers?.[idx] !== undefined) {
+            config.customServers[idx] = link;
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildCustomServerDetail(config, idx);
+        await tgSend(token, chatId, '✅ Server link updated!\n\n' + v.text, v.kb);
+        return true;
+    }
+    if (mode === 'ren_srv') {
+        const idx = st.targetIdx;
+        if (config.customServers?.[idx] !== undefined) {
+            config.customServers[idx] = tgRenameCustomLink(config.customServers[idx], text);
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildCustomServerDetail(config, idx);
+        await tgSend(token, chatId, '✅ Server renamed!\n\n' + v.text, v.kb);
+        return true;
+    }
+    if (mode === 'ren_sub') {
+        const idx = st.targetIdx;
+        const subUrl = config.defaultSublink?.[idx];
+        if (subUrl) {
+            const label = cleanStr(text);
+            if (!label || label === '-') delete config.sublinkNames[subUrl];
+            else config.sublinkNames[subUrl] = label;
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgSend(token, chatId, '✅ Sub link label updated!\n\n' + v.text, v.kb);
+        return true;
+    }
+    if (mode === 'ed_ip') {
+        const idx = st.targetIdx;
+        const val = toStrArray(text)[0];
+        if (!val) { await tgSend(token, chatId, '⚠️ Send a valid IP, CIDR, or domain (or /cancel).'); return true; }
+        if (config.ipList?.[idx] !== undefined) {
+            config.ipList[idx] = val;
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildIpPoolView(config, 'all', Math.floor(idx / TG_POOL_PAGE_SIZE));
+        await tgSend(token, chatId, '✅ Pool entry updated!\n\n' + v.text, v.kb);
+        return true;
+    }
+    if (mode === 'add_dom_w' || mode === 'add_dom_p') {
+        const kind = mode === 'add_dom_p' ? 'p' : 'w';
+        const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
+        const seen = new Set(arr.map(x => x.toLowerCase()));
+        let added = 0;
+        for (const d of toStrArray(text)) {
+            if (!seen.has(d.toLowerCase())) { arr.push(d); seen.add(d.toLowerCase()); added++; }
+        }
+        await clearMode();
+        if (added > 0) config = await saveConfig(env, config);
+        const v = tgBuildDomainListView(config, kind, 0);
+        await tgSend(token, chatId, `✅ Added <b>${added}</b> domain(s).\n\n` + v.text, v.kb);
+        return true;
+    }
+    return false;
+}
+
 // @edgerelay-module: src/proxy.js
 async function handleWebSocketProxy(request, env) {
     const url = new URL(request.url);
@@ -1789,12 +3985,17 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
                 updatedConfig.subscriptions = (updatedConfig.subscriptions || []).map(normalizeSubscription);
                 updatedConfig.geoProviders = (updatedConfig.geoProviders || []).map(normalizeGeoProvider);
+                updatedConfig.telegramEnabled = !!updatedConfig.telegramEnabled;
+                updatedConfig.telegramBotToken = cleanStr(updatedConfig.telegramBotToken);
+                updatedConfig.telegramAllowedChatIds = toStrArray(updatedConfig.telegramAllowedChatIds);
+                updatedConfig.telegramWebhookPath = normalizePath(updatedConfig.telegramWebhookPath, '/tg-webhook');
+                updatedConfig.telegramWebhookSecret = cleanStr(updatedConfig.telegramWebhookSecret);
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
                 }
@@ -1851,84 +4052,8 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         if (!(await isAuthenticated(request, config))) {
             return new Response('Unauthorized', { status: 401 });
         }
-        const force = url.searchParams.get('force') === '1';
-        let cached = null;
-        try {
-            const raw = await env.KV.get(UPDATE_CACHE_KEY);
-            if (raw) cached = JSON.parse(raw);
-        } catch {}
-
-        if (cached && (!force || (Date.now() - (cached.fetchedAt || 0) < 60000))) {
-            if (cached.rateLimited && !cached.data) {
-                return new Response(JSON.stringify({ currentVersion: APP_VERSION, updateAvailable: false, rateLimited: true, cached: true }), {
-                    headers: { 'Content-Type': 'application/json' }
-                });
-            }
-            if (cached.data) {
-                return new Response(JSON.stringify({
-                    ...cached.data,
-                    currentVersion: APP_VERSION,
-                    updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
-                    cached: true
-                }), { headers: { 'Content-Type': 'application/json' } });
-            }
-        }
-
-        try {
-            const resp = await fetchWithTimeout(GITHUB_LATEST_RELEASE_API, 4000, {
-                headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'EdgeRelay/' + APP_VERSION }
-            });
-
-            if (!resp.ok) {
-                if (resp.status === 403 || resp.status === 429) {
-                    ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({
-                        fetchedAt: Date.now(),
-                        rateLimited: true,
-                        data: cached?.data || null
-                    }), { expirationTtl: 900 }));
-                }
-                if (cached?.data) {
-                    return new Response(JSON.stringify({
-                        ...cached.data,
-                        currentVersion: APP_VERSION,
-                        updateAvailable: compareVersions(cached.data.tagName, APP_VERSION) > 0,
-                        cached: true
-                    }), { headers: { 'Content-Type': 'application/json' } });
-                }
-                return new Response(JSON.stringify({
-                    currentVersion: APP_VERSION,
-                    updateAvailable: false,
-                    rateLimited: resp.status === 403 || resp.status === 429,
-                    error: 'GitHub API returned HTTP ' + resp.status
-                }), { headers: { 'Content-Type': 'application/json' } });
-            }
-
-            const rel = await resp.json();
-            const data = {
-                tagName: cleanStr(rel.tag_name),
-                name: cleanStr(rel.name) || cleanStr(rel.tag_name),
-                body: rel.body || '',
-                htmlUrl: cleanStr(rel.html_url) || `${GITHUB_REPO_URL}/releases/latest`,
-                publishedAt: cleanStr(rel.published_at),
-                assets: Array.isArray(rel.assets)
-                    ? rel.assets.slice(0, 6).map(a => ({ name: cleanStr(a.name), url: cleanStr(a.browser_download_url) }))
-                    : []
-            };
-
-            ctx.waitUntil(env.KV.put(UPDATE_CACHE_KEY, JSON.stringify({ fetchedAt: Date.now(), data }), { expirationTtl: UPDATE_CACHE_TTL }));
-            return new Response(JSON.stringify({
-                ...data,
-                currentVersion: APP_VERSION,
-                updateAvailable: compareVersions(data.tagName, APP_VERSION) > 0,
-                cached: false
-            }), { headers: { 'Content-Type': 'application/json' } });
-        } catch (e) {
-            return new Response(JSON.stringify({
-                currentVersion: APP_VERSION,
-                updateAvailable: false,
-                error: e.message
-            }), { headers: { 'Content-Type': 'application/json' } });
-        }
+        const result = await checkLatestRelease(env, ctx, url.searchParams.get('force') === '1');
+        return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
     }
 
     if (relativePath === '/backups') {
@@ -2064,101 +4189,57 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         try {
             const { rawInput, options, draftConfig } = await request.json();
             const mergedConfig = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
-            const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
-            const parsedDirect = parseConfigSource(rawInput);
-            const rawTunnelable = [...parsedDirect.tunnelable];
-            let skippedCount = parsedDirect.skippedCount;
-            let fetchedSubsCount = 0;
-            let failedSubsCount = 0;
-
-            const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
-            if (uniqueSubLinks.length) {
-                const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
-                    const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
-                    try {
-                        const cached = await env.KV.get(cacheKey);
-                        if (cached) return cached;
-                    } catch {}
-                    try {
-                        const resp = await fetchWithTimeout(subLink, 2500);
-                        if (!resp.ok) return null;
-                        const txt = await resp.text();
-                        ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
-                        return txt;
-                    } catch { return null; }
-                }));
-                for (const body of fetched) {
-                    if (!body) { failedSubsCount++; continue; }
-                    fetchedSubsCount++;
-                    const subRes = parseConfigSource(body);
-                    rawTunnelable.push(...subRes.tunnelable);
-                    skippedCount += subRes.skippedCount;
-                }
-            }
-
-            const dedupe = options?.dedupe !== false;
-            const seenServers = new Set();
-            const tunnelable = [];
-            let dedupedCount = 0;
-            for (const item of rawTunnelable) {
-                const { parsed, type } = item;
-                const uuid = type === 'trojan' ? parsed.password : parsed.id;
-                const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
-                if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
-                seenServers.add(dupKey);
-                tunnelable.push(item);
-            }
-
-            const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(mergedConfig, optSub);
-            const autoFlag = options?.autoFlag !== false;
-            const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
-            const pendingGeoSet = new Set();
-            const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
-            const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, mergedConfig, geoBudget, pendingGeoSet) : {};
-
-            const allVariants = [];
-            const variantMeta = [];
-            let counter = 1;
-            for (const item of tunnelable) {
-                const { parsed, type } = item;
-                const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
-                const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
-                const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
-                const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
-                const finalBaseName = `${flagPrefix}${rawName}`.trim();
-                if (type === 'vmess') parsed.ps = `⚡ [${counter}] ${finalBaseName}`;
-                else parsed.name = `⚡ [${counter}] ${finalBaseName}`;
-
-                const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, mergedConfig, '', url.hostname, fnfCsValue, fnfFmValue);
-                if (variants.length) {
-                    variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
-                    counter++;
-                }
-            }
-
-            const { isSingbox, hasDnsBlock, plainText } = formatVariantsOutput(allVariants, optSub);
-            const plainAll = allVariants.length ? plainText : '';
-            const items = allVariants.map((v, i) => {
-                const uri = toStandardUri(v);
-                const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
-                return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
-            });
-
-            return new Response(JSON.stringify({
-                tunnelableCount: tunnelable.length,
-                skippedCount,
-                dedupedCount,
-                fetchedSubsCount,
-                failedSubsCount,
-                pendingGeoHosts: [...pendingGeoSet],
-                convertedCount: allVariants.length,
-                coreType: isSingbox ? 'singbox' : 'xray',
-                plainAll,
-                base64All: plainAll ? Base64.encode(plainAll) : '',
-                items
-            }), { headers: { 'Content-Type': 'application/json' } });
+            const result = await runQuickConvertPipeline(rawInput, options, env, ctx, mergedConfig, url.hostname);
+            return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/telegram/set-webhook' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const body = await request.json().catch(() => ({}));
+            const token = cleanStr(body.token) || cleanStr(config.telegramBotToken);
+            if (!token) return new Response(JSON.stringify({ ok: false, error: 'Bot Token is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const whPath = normalizePath(body.webhookPath || config.telegramWebhookPath, '/tg-webhook');
+            const whSecret = cleanStr(body.webhookSecret !== undefined ? body.webhookSecret : config.telegramWebhookSecret);
+            const webhookUrl = `https://${url.host}${whPath}`;
+            const panelUrl = `https://${url.host}${adminPath}`;
+            const res = await tgRegisterWebhook(token, webhookUrl, whSecret, panelUrl);
+            return new Response(JSON.stringify({ ok: !!res?.ok, webhookUrl, description: res?.description || '' }), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/telegram/remove-webhook' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const body = await request.json().catch(() => ({}));
+            const token = cleanStr(body.token) || cleanStr(config.telegramBotToken);
+            if (!token) return new Response(JSON.stringify({ ok: false, error: 'Bot Token is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const res = await tgDeleteWebhook(token);
+            return new Response(JSON.stringify({ ok: !!res?.ok, description: res?.description || '' }), {
+                headers: { 'Content-Type': 'application/json' }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/telegram/status' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const body = await request.json().catch(() => ({}));
+            const token = cleanStr(body.token) || cleanStr(config.telegramBotToken);
+            if (!token) return new Response(JSON.stringify({ ok: false, error: 'Bot Token is required' }), { headers: { 'Content-Type': 'application/json' } });
+            const status = await tgFetchStatus(token);
+            return new Response(JSON.stringify(status), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
     }
 
@@ -2181,6 +4262,11 @@ export default {
 
         if (reqPath === adminPath || reqPath.startsWith(adminPath + '/')) {
             return handleAdminPanel(request, env, ctx, config, adminPath);
+        }
+
+        if (config.telegramEnabled && config.telegramBotToken && request.method === 'POST' && reqPath === normalizePath(config.telegramWebhookPath, '/tg-webhook')) {
+            const freshConfig = await getConfig(env, true);
+            return handleTelegramWebhook(request, env, ctx, freshConfig);
         }
 
         const matchedSub = (config.subscriptions || []).find(s => s.enabled !== false && normalizePath(s.path, '/sub') === reqPath);
@@ -2207,7 +4293,8 @@ function getAdminPanelHtml(adminPath) {
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" id="meta-theme-color" content="#0b1120">
 <title>EdgeRelay</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
 <style>/* @edgerelay-start: src/ui/styles.css */
@@ -3224,6 +5311,52 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <div class="card" style="margin-top: 18px;">
                 <div class="card-header">
                     <div>
+                        <h3 class="card-title">Telegram Bot &amp; Mini App (Optional)</h3>
+                        <div class="card-subtitle">Manage subscriptions, Quick Convert WS links, send QR/backups, and open the full Panel as a Telegram Mini App. Disabled = zero overhead.</div>
+                    </div>
+                    <label class="switch"><input type="checkbox" id="cfg-telegramEnabled"> <span>Enable Bot</span></label>
+                </div>
+                <div class="grid-2" style="gap: 12px 16px;">
+                    <div class="field" style="margin:0;">
+                        <label class="field-label" for="cfg-telegramBotToken">Telegram Bot Token (from @BotFather)</label>
+                        <div class="input-group">
+                            <input type="password" id="cfg-telegramBotToken" class="mono" placeholder="123456789:AAH...">
+                            <button id="tg-token-eye" class="btn btn-sm" type="button" onclick="toggleTgTokenVisibility()">Show</button>
+                        </div>
+                    </div>
+                    <div class="field" style="margin:0;">
+                        <label class="field-label" for="cfg-telegramAllowedChatIds">Allowed Admin Chat ID(s) (comma separated)</label>
+                        <input type="text" id="cfg-telegramAllowedChatIds" class="mono" placeholder="123456789, 987654321">
+                        <div class="hint">Leave blank and send <span class="mono">/id</span> to your bot to get your Chat ID safely.</div>
+                    </div>
+                    <div class="field" style="margin:0;">
+                        <label class="field-label" for="cfg-telegramWebhookPath">Webhook Path</label>
+                        <div class="input-group">
+                            <input type="text" id="cfg-telegramWebhookPath" class="mono" placeholder="/tg-webhook">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('tg')">Random</button>
+                        </div>
+                    </div>
+                    <div class="field" style="margin:0;">
+                        <label class="field-label" for="cfg-telegramWebhookSecret">Webhook Secret Token</label>
+                        <div class="input-group">
+                            <input type="text" id="cfg-telegramWebhookSecret" class="mono" placeholder="Auto-generated on Set Webhook">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateTgSecret()">Rotate</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="divider-row" style="margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border);">
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <button id="tg-set-btn" class="btn btn-primary btn-sm" type="button" onclick="runTelegramAction('set')">Save &amp; Set Webhook</button>
+                        <button id="tg-rem-btn" class="btn btn-danger btn-sm" type="button" onclick="runTelegramAction('remove')">Remove Webhook</button>
+                        <button id="tg-stat-btn" class="btn btn-sm" type="button" onclick="runTelegramAction('status')">Check Status</button>
+                    </div>
+                    <div id="tg-status-box" class="hint" style="margin:0;"></div>
+                </div>
+            </div>
+
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
                         <h3 class="card-title">GeoIP API Providers (Priority Fallback Order)</h3>
                         <div class="card-subtitle">Providers are queried top-to-bottom. If #1 fails, times out, or hits rate limits, EdgeRelay automatically falls back to the next enabled provider.</div>
                     </div>
@@ -4055,7 +6188,7 @@ function qrPenalty(m, sz) {
     return score;
 }
 
-function generateQrSvg(text) {
+function generateQrMatrix(text) {
     const bytes = Array.from(new TextEncoder().encode(String(text || '')));
     let ver = 0, capBytes = 0;
     for (let v = 1; v <= 40; v++) {
@@ -4187,7 +6320,11 @@ function generateQrSvg(text) {
     }
     applyMask(bestMask);
     drawFmt(bestMask);
+    return { size: sz, modules: mod };
+}
 
+function generateQrSvg(text) {
+    const { size: sz, modules: mod } = generateQrMatrix(text);
     const b = 4, total = sz + b * 2;
     let path = '';
     for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
@@ -4388,6 +6525,9 @@ window.generateRandomPathFor = (target) => {
 
     if (target === 'sub') {
         document.getElementById('sm-path').value = path;
+    } else if (target === 'tg') {
+        document.getElementById('cfg-telegramWebhookPath').value = path;
+        markDirty(true);
     } else {
         document.getElementById('cfg-adminPath').value = path;
         markDirty(true);
@@ -4461,6 +6601,11 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let adminPath = src.adminPath || '/panel';
     let enableProxyAuth = !!src.enableProxyAuth;
     let proxyAuthToken = src.proxyAuthToken || '';
+    let telegramEnabled = !!src.telegramEnabled;
+    let telegramBotToken = src.telegramBotToken || '';
+    let telegramAllowedChatIds = src.telegramAllowedChatIds || [];
+    let telegramWebhookPath = src.telegramWebhookPath || '/tg-webhook';
+    let telegramWebhookSecret = src.telegramWebhookSecret || '';
 
     if (readFromDom) {
         const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
@@ -4482,6 +6627,11 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
         enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
         proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
+        telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
+        telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
+        telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
+        telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
+        telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
     }
 
     return JSON.stringify({
@@ -4498,6 +6648,11 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         adminPath: String(adminPath).trim() || '/panel',
         enableProxyAuth: !!enableProxyAuth,
         proxyAuthToken: String(proxyAuthToken).trim(),
+        telegramEnabled: !!telegramEnabled,
+        telegramBotToken: String(telegramBotToken).trim(),
+        telegramAllowedChatIds: (telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean),
+        telegramWebhookPath: String(telegramWebhookPath).trim() || '/tg-webhook',
+        telegramWebhookSecret: String(telegramWebhookSecret).trim(),
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
@@ -4532,9 +6687,11 @@ function copyText(txt) {
 function applyTheme(dark) {
     document.documentElement.classList.toggle('dark', dark);
     document.getElementById('theme-btn').textContent = dark ? 'Light' : 'Dark';
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) metaTheme.setAttribute('content', dark ? '#0b1120' : '#f3f5f9');
     localStorage.setItem('darkMode', dark ? 'true' : 'false');
 }
-applyTheme(localStorage.getItem('darkMode') === 'true');
+applyTheme(localStorage.getItem('darkMode') !== 'false');
 document.getElementById('theme-btn').onclick = () => applyTheme(!document.documentElement.classList.contains('dark'));
 
 document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -6164,6 +8321,11 @@ function syncNetworkAndSettingsToState() {
     state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
     state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
     state.proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
+    state.telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
+    state.telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
+    state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
+    state.telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
+    state.telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
 
     renderIpPoolTextarea();
     document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\\n' : ', ');
@@ -6212,6 +8374,11 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
     document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
     document.getElementById('cfg-proxyAuthToken').value = state.proxyAuthToken || '';
+    document.getElementById('cfg-telegramEnabled').checked = !!state.telegramEnabled;
+    document.getElementById('cfg-telegramBotToken').value = state.telegramBotToken || '';
+    document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
+    document.getElementById('cfg-telegramWebhookPath').value = state.telegramWebhookPath || '/tg-webhook';
+    document.getElementById('cfg-telegramWebhookSecret').value = state.telegramWebhookSecret || '';
 
     renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
@@ -6263,7 +8430,94 @@ document.getElementById('cfg-enableProxyAuth').addEventListener('change', (e) =>
     updateCounts();
     renderSubscriptions();
 });
-['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken'].forEach(id => {
+document.getElementById('cfg-telegramEnabled').addEventListener('change', (e) => {
+    if (e.target.checked && !document.getElementById('cfg-telegramWebhookSecret').value.trim()) {
+        document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
+    }
+    markDirty(true);
+});
+
+window.toggleTgTokenVisibility = () => {
+    const inp = document.getElementById('cfg-telegramBotToken');
+    const btn = document.getElementById('tg-token-eye');
+    const isPwd = inp.type === 'password';
+    inp.type = isPwd ? 'text' : 'password';
+    btn.textContent = isPwd ? 'Hide' : 'Show';
+};
+
+window.rotateTgSecret = () => {
+    document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
+    markDirty(true);
+    toast('Webhook secret rotated — click "Save & Set Webhook" to apply');
+};
+
+window.runTelegramAction = async (action) => {
+    const token = document.getElementById('cfg-telegramBotToken').value.trim();
+    if (!token) return toast('Enter your Telegram Bot Token first', 'error');
+
+    const statusBox = document.getElementById('tg-status-box');
+    if (action === 'set') {
+        const whPathInp = document.getElementById('cfg-telegramWebhookPath');
+        let whPath = (whPathInp.value.trim() || '/tg-webhook');
+        if (!whPath.startsWith('/')) whPath = '/' + whPath;
+        whPathInp.value = whPath;
+        if (whPath === (document.getElementById('cfg-adminPath').value.trim() || '/panel')) {
+            return toast('Webhook Path cannot match Admin Panel Path', 'error');
+        }
+        if (!document.getElementById('cfg-telegramWebhookSecret').value.trim()) {
+            document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
+        }
+        document.getElementById('cfg-telegramEnabled').checked = true;
+        markDirty(true);
+        await saveAll();
+    }
+
+    const endpointMap = { set: '/telegram/set-webhook', remove: '/telegram/remove-webhook', status: '/telegram/status' };
+    const btnMap = { set: 'tg-set-btn', remove: 'tg-rem-btn', status: 'tg-stat-btn' };
+    const btn = document.getElementById(btnMap[action]);
+    const prevTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Working...';
+    statusBox.textContent = 'Contacting Telegram API...';
+
+    try {
+        const res = await fetch(ADMIN_PATH + endpointMap[action], {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token,
+                webhookPath: document.getElementById('cfg-telegramWebhookPath').value.trim(),
+                webhookSecret: document.getElementById('cfg-telegramWebhookSecret').value.trim()
+            })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+            const err = data.error || data.description || 'Telegram API error';
+            statusBox.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(err);
+            return toast(err, 'error');
+        }
+        if (action === 'set') {
+            statusBox.innerHTML = '<span class="badge badge-success">Webhook Active</span> <span class="mono">' + escapeHtml(data.webhookUrl) + '</span>';
+            toast('Telegram Webhook registered successfully!');
+        } else if (action === 'remove') {
+            statusBox.innerHTML = '<span class="badge badge-neutral">Webhook Removed</span>';
+            toast('Telegram Webhook removed');
+        } else {
+            const botName = data.bot?.username ? ('@' + data.bot.username) : 'Bot';
+            const whUrl = data.webhook?.url || '(not set)';
+            const errTxt = data.webhook?.lastError ? (' · Last error: ' + data.webhook.lastError) : '';
+            statusBox.innerHTML = '<span class="badge badge-success">' + escapeHtml(botName) + '</span> <span class="mono">' + escapeHtml(whUrl) + '</span>' + escapeHtml(errTxt);
+        }
+    } catch (e) {
+        statusBox.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(e.message);
+        toast('Telegram request failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = prevTxt;
+    }
+};
+
+['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken', 'cfg-telegramBotToken', 'cfg-telegramAllowedChatIds', 'cfg-telegramWebhookPath', 'cfg-telegramWebhookSecret'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'cfg-ipList') commitIpPoolTextareaToState();
         if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) {

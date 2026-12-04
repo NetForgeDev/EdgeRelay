@@ -1,0 +1,9 @@
+_worker.zip
+_worker.js
+build.exe
+split_worker.exe
+dist/
+build/
+__pycache__/
+*.pyc
+_test_unpack/
