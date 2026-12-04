@@ -1,0 +1,2750 @@
+const ADMIN_PATH = __ADMIN_PATH__;
+const APP_VERSION = __APP_VERSION__;
+const GITHUB_REPO_URL = __GITHUB_REPO_URL__;
+const ALL_TLS_PORTS = __ALL_TLS_PORTS__;
+const ALL_NOTLS_PORTS = __ALL_NOTLS_PORTS__;
+const SOURCE_PREVIEW_LIMIT = 6;
+const PRESET_PREVIEW_LIMIT = 4;
+
+document.getElementById('github-link-btn').href = GITHUB_REPO_URL;
+
+const Base64 = {
+    encode: (s) => btoa(encodeURIComponent(s).replace(/%([0-9A-F]{2})/g, (_, p) => String.fromCharCode('0x' + p))),
+    decode: (s) => {
+        let n = String(s).trim().replace(/-/g, '+').replace(/_/g, '/');
+        while (n.length % 4) n += '=';
+        return decodeURIComponent(atob(n).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+    }
+};
+
+const cleanStr = (v) => (v === null || v === undefined) ? '' : (['null', 'undefined'].includes(String(v).trim().toLowerCase()) ? '' : String(v).trim());
+const formatHostForUri = (a) => !a ? '' : (a.includes(':') ? '[' + a.replace(/[\[\]]/g, '') + ']' : a);
+const splitPoolEntries = (val) => (val || '').split(/[,\r\n]+/).map(x => x.trim()).filter(Boolean);
+
+function normalizePoolKey(item) {
+    const s = String(item || '').trim().toLowerCase();
+    return s.includes(':') ? s.replace(/[\[\]]/g, '') : s;
+}
+
+function getPoolDuplicateGroups(items) {
+    const map = new Map();
+    items.forEach((raw, idx) => {
+        const k = normalizePoolKey(raw);
+        if (!k) return;
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push({ idx, raw });
+    });
+    return Array.from(map.values()).filter(g => g.length > 1);
+}
+
+function updatePoolDedupeBadge(id) {
+    const btn = document.getElementById('dedupe-' + id);
+    if (!btn) return;
+    const isHiddenOverride = (id === 'sm-customIpList' && document.getElementById('sm-ipPoolMode').value !== 'custom')
+        || (id === 'qc-customIpList' && document.getElementById('qc-ipPoolMode').value !== 'custom');
+    btn.classList.toggle('hidden', isHiddenOverride);
+    if (isHiddenOverride) return;
+
+    const items = (id === 'cfg-ipList' && state) ? (state.ipList || []) : splitPoolEntries(document.getElementById(id).value);
+    const groups = getPoolDuplicateGroups(items);
+    const extraCount = groups.reduce((acc, g) => acc + g.length - 1, 0);
+    if (!extraCount) {
+        btn.classList.remove('has-dups');
+        btn.textContent = 'Dups';
+        btn.title = 'Check for duplicate entries';
+        return;
+    }
+    const sample = groups.slice(0, 5).map(g => g[0].raw).join(', ') + (groups.length > 5 ? ', ...' : '');
+    btn.classList.add('has-dups');
+    btn.textContent = 'Dups (' + extraCount + ')';
+    btn.title = extraCount + ' duplicate occurrence(s) found: ' + sample;
+}
+
+let dedupeTargetId = '';
+
+function syncDedupeSelectedCount() {
+    const cnt = document.querySelectorAll('#dedupe-list input[type="checkbox"]:checked').length;
+    document.getElementById('dedupe-count').textContent = cnt + ' selected to delete';
+    const btn = document.getElementById('dedupe-apply-btn');
+    btn.textContent = 'Delete Selected (' + cnt + ')';
+    btn.disabled = cnt === 0;
+}
+
+window.toggleAllDedupeChecks = (selectExtras) => {
+    document.querySelectorAll('#dedupe-list input[type="checkbox"]').forEach(c => {
+        c.checked = selectExtras ? c.dataset.extra === '1' : false;
+    });
+    syncDedupeSelectedCount();
+};
+
+window.openDedupeModal = (id) => {
+    if (id === 'cfg-ipList') commitIpPoolTextareaToState();
+    const items = (id === 'cfg-ipList' && state) ? (state.ipList || []) : splitPoolEntries(document.getElementById(id).value);
+    const groups = getPoolDuplicateGroups(items);
+    if (!groups.length) {
+        updatePoolDedupeBadge(id);
+        return toast('No duplicate entries found', 'info');
+    }
+
+    dedupeTargetId = id;
+    const poolNames = {
+        'cfg-ipList': 'Global IP / CIDR / Domain Pool',
+        'cfg-domainsWorker': 'Global Worker Domains',
+        'cfg-domainsPages': 'Global Pages Domains',
+        'sm-customIpList': 'Subscription Custom IP Pool',
+        'sm-customDomainsWorker': 'Subscription Worker Domains',
+        'sm-customDomainsPages': 'Subscription Pages Domains',
+        'qc-customIpList': 'Quick Convert Custom IP Pool',
+        'qc-customDomainsWorker': 'Quick Convert Worker Domains',
+        'qc-customDomainsPages': 'Quick Convert Pages Domains'
+    };
+    const totalExtras = groups.reduce((acc, g) => acc + g.length - 1, 0);
+    document.getElementById('dedupe-subtitle').textContent = (poolNames[id] || id) + ' · ' + groups.length + ' duplicated value(s), ' + totalExtras + ' extra(s)';
+
+    const listEl = document.getElementById('dedupe-list');
+    listEl.innerHTML = '';
+    groups.forEach(group => {
+        const card = document.createElement('div');
+        card.className = 'dedupe-group';
+        card.innerHTML =
+            '<div class="dedupe-group-head">' +
+                '<span class="dedupe-val mono"></span>' +
+                '<span class="badge badge-warning">' + group.length + '× occurrences</span>' +
+            '</div>' +
+            '<div class="dedupe-occ-list"></div>';
+        card.querySelector('.dedupe-val').textContent = group[0].raw;
+
+        const occList = card.querySelector('.dedupe-occ-list');
+        group.forEach((entry, i) => {
+            const isExtra = i > 0;
+            const lbl = document.createElement('label');
+            lbl.className = 'dedupe-occ';
+            lbl.innerHTML =
+                '<div style="display:flex; align-items:center; gap:8px; min-width:0;">' +
+                    '<input type="checkbox" value="' + entry.idx + '" data-extra="' + (isExtra ? '1' : '0') + '" ' + (isExtra ? 'checked' : '') + '>' +
+                    '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (entry.idx + 1) + ' · ' + escapeHtml(entry.raw) + '</span>' +
+                '</div>' +
+                '<span class="badge ' + (isExtra ? 'badge-danger' : 'badge-success') + '">' + (isExtra ? 'Duplicate' : 'First') + '</span>';
+            lbl.querySelector('input').addEventListener('change', syncDedupeSelectedCount);
+            occList.appendChild(lbl);
+        });
+        listEl.appendChild(card);
+    });
+
+    syncDedupeSelectedCount();
+    openModal('dedupe-modal');
+};
+
+window.applyDedupeSelection = () => {
+    const toRemove = new Set(Array.from(document.querySelectorAll('#dedupe-list input[type="checkbox"]:checked')).map(c => parseInt(c.value, 10)));
+    if (!toRemove.size) return;
+
+    if (dedupeTargetId === 'cfg-ipList') {
+        commitIpPoolTextareaToState();
+        state.ipList = (state.ipList || []).filter((_, i) => !toRemove.has(i));
+        renderIpPoolTextarea();
+        markDirty(true);
+    } else {
+        const tx = document.getElementById(dedupeTargetId);
+        const items = splitPoolEntries(tx.value).filter((_, i) => !toRemove.has(i));
+        tx.value = items.join(poolDisplayMode[dedupeTargetId] === 'lines' ? '\n' : ', ');
+        if (dedupeTargetId.startsWith('cfg-')) {
+            refreshExpandedHeight(dedupeTargetId);
+            markDirty(true);
+        } else {
+            resizeSubPoolBox(dedupeTargetId);
+        }
+    }
+    updatePoolDedupeBadge(dedupeTargetId);
+    closeModal('dedupe-modal');
+    toast('Removed ' + toRemove.size + ' selected duplicate(s)');
+};
+
+function generateSecureToken(len = 16) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const bytes = new Uint8Array(len);
+    crypto.getRandomValues(bytes);
+    let out = '';
+    for (let i = 0; i < len; i++) out += chars[bytes[i] % chars.length];
+    return out;
+}
+
+window.generateRandomPathFor = (target) => {
+    const taken = new Set();
+    if (target === 'sub') {
+        taken.add((document.getElementById('cfg-adminPath').value || '/panel').trim().toLowerCase());
+        (state?.subscriptions || []).forEach((s, i) => {
+            if (i !== editingSubIdx && s.path) taken.add(s.path.toLowerCase());
+        });
+    } else {
+        (state?.subscriptions || []).forEach(s => {
+            if (s.path) taken.add(s.path.toLowerCase());
+        });
+    }
+    let path = '';
+    do {
+        path = '/' + generateSecureToken(16);
+    } while (taken.has(path.toLowerCase()));
+
+    if (target === 'sub') {
+        document.getElementById('sm-path').value = path;
+    } else {
+        document.getElementById('cfg-adminPath').value = path;
+        markDirty(true);
+    }
+};
+
+function classifyPoolItem(item) {
+    const s = (item || '').trim();
+    if (/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/[0-9]{1,2})?$/.test(s)) return 'ipv4';
+    const clean = s.replace(/[\[\]]/g, '').split('/')[0];
+    if (clean.includes(':') && /^[0-9a-fA-F:]+$/.test(clean)) return 'ipv6';
+    return 'domain';
+}
+
+let state = null;
+let savedSnapshot = null;
+let savedComparable = null;
+let dirty = false;
+let editingSubIdx = -1;
+let editingServerIdx = -1;
+let bulkMode = '';
+let presetMode = '';
+let editingPresetIdx = -1;
+let poolAddTargetId = '';
+let sourceExpanded = { custom: false, sublink: false };
+let presetExpanded = { cs: false, fm: false };
+let poolDisplayMode = { 'cfg-ipList': 'comma', 'cfg-domainsWorker': 'comma', 'cfg-domainsPages': 'comma' };
+let ipFilter = 'all';
+let latestUpdateInfo = null;
+let hostGeoCache = {};
+
+function mergeGeoCache(results) {
+    if (!results || typeof results !== 'object') return;
+    Object.entries(results).forEach(([k, v]) => {
+        if (v && v.countryCode) {
+            hostGeoCache[k.toLowerCase()] = v;
+            if (v.ip) hostGeoCache[v.ip.toLowerCase()] = v;
+        }
+    });
+}
+
+async function hydrateCustomServerGeoFromCache() {
+    const hosts = [...new Set((state?.customServers || []).map(raw => {
+        const p = parseServerLink((raw || '').trim());
+        return p?.address ? p.address.replace(/[\[\]]/g, '') : '';
+    }).filter(Boolean))];
+    if (!hosts.length) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts, cacheOnly: true })
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        mergeGeoCache(data.results);
+        renderSources();
+    } catch {}
+}
+
+function buildComparableSnapshot(baseObj, readFromDom = false) {
+    const src = baseObj || {};
+    let ipList = src.ipList || [];
+    let domainsWorker = src.domainsWorker || [];
+    let domainsPages = src.domainsPages || [];
+    let alpnList = src.alpnList || [];
+    let fpList = src.fpList || [];
+    let portListTLS = src.portListTLS || [];
+    let portListNoTLS = src.portListNoTLS || [];
+    let defaultWebsite = src.defaultWebsite || '';
+    let adminPath = src.adminPath || '/panel';
+    let enableProxyAuth = !!src.enableProxyAuth;
+    let proxyAuthToken = src.proxyAuthToken || '';
+
+    if (readFromDom) {
+        const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
+        if (ipFilter === 'all') {
+            ipList = ipParsed;
+        } else {
+            const prevFiltered = (src.ipList || []).filter(x => classifyPoolItem(x) === ipFilter);
+            ipList = (JSON.stringify(ipParsed) === JSON.stringify(prevFiltered))
+                ? (src.ipList || [])
+                : (src.ipList || []).filter(x => classifyPoolItem(x) !== ipFilter).concat(ipParsed);
+        }
+        domainsWorker = splitPoolEntries(document.getElementById('cfg-domainsWorker').value);
+        domainsPages = splitPoolEntries(document.getElementById('cfg-domainsPages').value);
+        alpnList = document.getElementById('cfg-alpnList').value.split(';').map(x => x.trim()).filter(Boolean);
+        fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
+        portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
+        portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
+        defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
+        adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+        enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
+        proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
+    }
+
+    return JSON.stringify({
+        ipList,
+        domainsWorker,
+        domainsPages,
+        defaultSublink: (src.defaultSublink || []).map(x => String(x).trim()).filter(Boolean),
+        customServers: (src.customServers || []).map(x => String(x).trim()).filter(Boolean),
+        alpnList,
+        fpList,
+        portListTLS: portListTLS.slice().sort((a, b) => a - b),
+        portListNoTLS: portListNoTLS.slice().sort((a, b) => a - b),
+        defaultWebsite: String(defaultWebsite).trim(),
+        adminPath: String(adminPath).trim() || '/panel',
+        enableProxyAuth: !!enableProxyAuth,
+        proxyAuthToken: String(proxyAuthToken).trim(),
+        csPresets: src.csPresets || [],
+        fmPresets: src.fmPresets || [],
+        subscriptions: src.subscriptions || [],
+        geoProviders: src.geoProviders || [],
+        sublinkNames: src.sublinkNames || {}
+    });
+}
+
+function markDirty(flag = true) {
+    if (flag && state && savedComparable !== null) {
+        const hasNewPass = !!document.getElementById('cfg-newPassword').value.trim();
+        dirty = hasNewPass || (buildComparableSnapshot(state, true) !== savedComparable);
+    } else {
+        dirty = !!flag;
+    }
+    document.getElementById('unsaved-pill').classList.toggle('hidden', !dirty);
+}
+
+function toast(msg, type = 'success') {
+    const box = document.getElementById('toast-container');
+    const el = document.createElement('div');
+    el.className = 'toast toast-' + type;
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => { el.remove(); }, 3400);
+}
+
+function copyText(txt) {
+    navigator.clipboard.writeText(txt).then(() => toast('Copied to clipboard!')).catch(() => toast('Copy failed', 'error'));
+}
+
+function applyTheme(dark) {
+    document.documentElement.classList.toggle('dark', dark);
+    document.getElementById('theme-btn').textContent = dark ? 'Light' : 'Dark';
+    localStorage.setItem('darkMode', dark ? 'true' : 'false');
+}
+applyTheme(localStorage.getItem('darkMode') === 'true');
+document.getElementById('theme-btn').onclick = () => applyTheme(!document.documentElement.classList.contains('dark'));
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const target = btn.dataset.tab;
+        ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
+            document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
+        });
+        if (target === 'network') {
+            ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+        } else if (target === 'convert') {
+            populateQcSelects();
+        }
+    });
+});
+
+function syncBodyScrollLock() {
+    const hasOpen = !!document.querySelector('.modal-backdrop:not(.hidden)');
+    document.documentElement.classList.toggle('modal-open', hasOpen);
+    document.body.classList.toggle('modal-open', hasOpen);
+}
+
+function openModal(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.remove('hidden');
+    const body = el.querySelector('.modal-body');
+    if (body) body.scrollTop = 0;
+    syncBodyScrollLock();
+}
+
+function closeModal(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('hidden');
+    syncBodyScrollLock();
+}
+
+let confirmResolver = null;
+
+function confirmDelete(title, message, targetPreview = '', confirmLabel = 'Delete', variant = 'danger') {
+    return new Promise(resolve => {
+        confirmResolver = resolve;
+        document.getElementById('cfm-title').textContent = title || 'Confirm Delete';
+        document.getElementById('cfm-message').textContent = message || 'Are you sure you want to delete this item?';
+        const okBtn = document.getElementById('cfm-ok-btn');
+        const iconBox = document.querySelector('#confirm-modal .confirm-icon');
+        okBtn.textContent = confirmLabel;
+        if (variant === 'primary') {
+            okBtn.style.background = 'var(--primary)';
+            iconBox.style.background = 'var(--primary-soft)';
+            iconBox.style.color = 'var(--primary)';
+        } else if (variant === 'warning') {
+            okBtn.style.background = 'var(--warning)';
+            iconBox.style.background = 'var(--warning-soft)';
+            iconBox.style.color = 'var(--warning)';
+        } else {
+            okBtn.style.background = 'var(--danger)';
+            iconBox.style.background = 'var(--danger-soft)';
+            iconBox.style.color = 'var(--danger)';
+        }
+        const tgt = document.getElementById('cfm-target');
+        if (targetPreview) {
+            tgt.textContent = targetPreview;
+            tgt.classList.remove('hidden');
+        } else {
+            tgt.textContent = '';
+            tgt.classList.add('hidden');
+        }
+        openModal('confirm-modal');
+        setTimeout(() => document.getElementById('cfm-cancel-btn').focus(), 30);
+    });
+}
+
+window.resolveConfirm = (result) => {
+    closeModal('confirm-modal');
+    if (confirmResolver) {
+        const fn = confirmResolver;
+        confirmResolver = null;
+        fn(result);
+    }
+};
+
+document.getElementById('confirm-modal').addEventListener('click', (e) => {
+    if (e.target.id === 'confirm-modal') resolveConfirm(false);
+});
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !document.getElementById('confirm-modal').classList.contains('hidden')) {
+        resolveConfirm(false);
+    }
+});
+
+let currentQrText = '', currentQrSvg = '', currentQrName = 'edgerelay-qr';
+
+window.openQrModal = (title, text, subtitle = '') => {
+    currentQrText = String(text || '');
+    currentQrName = (title || 'edgerelay-qr').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'edgerelay-qr';
+    document.getElementById('qr-title').textContent = title ? ('QR: ' + title) : 'QR Code';
+    document.getElementById('qr-subtitle').textContent = subtitle;
+    document.getElementById('qr-payload').textContent = currentQrText;
+    const wrap = document.getElementById('qr-svg-wrap');
+    const err = document.getElementById('qr-error');
+    const btnSvg = document.getElementById('qr-dl-svg');
+    const btnPng = document.getElementById('qr-dl-png');
+    try {
+        currentQrSvg = generateQrSvg(currentQrText);
+        wrap.innerHTML = currentQrSvg;
+        wrap.classList.remove('hidden');
+        err.classList.add('hidden');
+        btnSvg.disabled = false; btnPng.disabled = false;
+    } catch (e) {
+        currentQrSvg = '';
+        wrap.innerHTML = '';
+        wrap.classList.add('hidden');
+        err.textContent = e.message;
+        err.classList.remove('hidden');
+        btnSvg.disabled = true; btnPng.disabled = true;
+    }
+    openModal('qr-modal');
+};
+
+window.downloadQr = (fmt) => {
+    if (!currentQrSvg) return;
+    if (fmt === 'svg') {
+        const blob = new Blob([currentQrSvg], { type: 'image/svg+xml' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = currentQrName + '.svg';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        return;
+    }
+    const img = new Image();
+    const svgBlob = new Blob([currentQrSvg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = 640; c.height = 640;
+        const ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 640, 640);
+        ctx.drawImage(img, 0, 0, 640, 640);
+        URL.revokeObjectURL(url);
+        const a = document.createElement('a');
+        a.href = c.toDataURL('image/png');
+        a.download = currentQrName + '.png';
+        a.click();
+    };
+    img.src = url;
+};
+
+function refreshExpandedHeight(id) {
+    const tx = document.getElementById(id);
+    if (!tx) return;
+    if (tx.classList.contains('expanded')) {
+        tx.style.height = 'auto';
+        tx.style.height = Math.max(108, tx.scrollHeight + 4) + 'px';
+    } else {
+        tx.style.height = '';
+    }
+}
+
+window.togglePoolExpand = (id, btn) => {
+    const tx = document.getElementById(id);
+    const expanded = tx.classList.toggle('expanded');
+    btn.textContent = expanded ? 'Collapse' : 'Expand';
+    refreshExpandedHeight(id);
+};
+
+window.togglePoolFormat = (id, btn) => {
+    if (id === 'cfg-ipList') commitIpPoolTextareaToState();
+    const nextMode = poolDisplayMode[id] === 'comma' ? 'lines' : 'comma';
+    poolDisplayMode[id] = nextMode;
+    btn.textContent = nextMode === 'comma' ? 'Sep: ,' : 'Sep: ↵';
+
+    if (id === 'cfg-ipList') {
+        renderIpPoolTextarea();
+    } else {
+        const tx = document.getElementById(id);
+        const items = splitPoolEntries(tx.value);
+        tx.value = items.join(nextMode === 'lines' ? '\n' : ', ');
+        refreshExpandedHeight(id);
+    }
+};
+
+function renderIpPoolTextarea() {
+    const allItems = state?.ipList || [];
+    const visible = ipFilter === 'all' ? allItems : allItems.filter(x => classifyPoolItem(x) === ipFilter);
+    const sep = poolDisplayMode['cfg-ipList'] === 'lines' ? '\n' : ', ';
+    document.getElementById('cfg-ipList').value = visible.join(sep);
+    refreshExpandedHeight('cfg-ipList');
+    updateIpStats();
+    updatePoolDedupeBadge('cfg-ipList');
+}
+
+function commitIpPoolTextareaToState() {
+    if (!state) return;
+    const parsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
+    if (ipFilter === 'all') {
+        state.ipList = parsed;
+    } else {
+        const prevFiltered = (state.ipList || []).filter(x => classifyPoolItem(x) === ipFilter);
+        if (JSON.stringify(parsed) !== JSON.stringify(prevFiltered)) {
+            const kept = (state.ipList || []).filter(x => classifyPoolItem(x) !== ipFilter);
+            state.ipList = kept.concat(parsed);
+        }
+    }
+    updateIpStats();
+}
+
+window.setIpFilter = (filter) => {
+    commitIpPoolTextareaToState();
+    ipFilter = filter;
+    document.querySelectorAll('#ip-filter-bar .filter-pill').forEach(p => {
+        p.classList.toggle('active', p.dataset.filter === filter);
+    });
+    renderIpPoolTextarea();
+};
+
+function updateIpStats() {
+    const items = state?.ipList || splitPoolEntries(document.getElementById('cfg-ipList').value);
+    let v4 = 0, v6 = 0, dom = 0;
+    items.forEach(i => {
+        const t = classifyPoolItem(i);
+        if (t === 'ipv4') v4++;
+        else if (t === 'ipv6') v6++;
+        else dom++;
+    });
+    const shownCount = ipFilter === 'all' ? items.length : (ipFilter === 'ipv4' ? v4 : (ipFilter === 'ipv6' ? v6 : dom));
+    const suffix = ipFilter !== 'all' ? ' (showing ' + shownCount + ')' : '';
+    document.getElementById('ip-stats').textContent = v4 + ' IPv4, ' + v6 + ' IPv6, ' + dom + ' Domains' + suffix;
+
+    const counts = { all: items.length, ipv4: v4, ipv6: v6, domain: dom };
+    const labels = { all: 'All', ipv4: 'IPv4', ipv6: 'IPv6', domain: 'Domains' };
+    document.querySelectorAll('#ip-filter-bar .filter-pill').forEach(p => {
+        const f = p.dataset.filter;
+        p.textContent = labels[f] + ' (' + counts[f] + ')';
+    });
+}
+
+window.openPoolAddModal = (targetId, title) => {
+    poolAddTargetId = targetId;
+    document.getElementById('pool-add-title').textContent = title;
+    const area = document.getElementById('pool-add-textarea');
+    area.value = '';
+    openModal('pool-add-modal');
+    setTimeout(() => area.focus(), 40);
+};
+
+window.confirmPoolAdd = () => {
+    const area = document.getElementById('pool-add-textarea');
+    const newEntries = splitPoolEntries(area.value);
+    if (!newEntries.length) return toast('Enter at least one entry', 'error');
+    const skipDupes = document.getElementById('pool-add-dedupe').checked;
+
+    if (poolAddTargetId === 'cfg-ipList') {
+        commitIpPoolTextareaToState();
+        const existing = state.ipList || [];
+        const seen = new Set(existing.map(normalizePoolKey));
+        let added = 0;
+        let mismatchFilter = false;
+        newEntries.forEach(item => {
+            const k = normalizePoolKey(item);
+            if (!skipDupes || !seen.has(k)) {
+                existing.push(item);
+                seen.add(k);
+                added++;
+                if (ipFilter !== 'all' && classifyPoolItem(item) !== ipFilter) mismatchFilter = true;
+            }
+        });
+        state.ipList = existing;
+        if (mismatchFilter) {
+            ipFilter = 'all';
+            document.querySelectorAll('#ip-filter-bar .filter-pill').forEach(p => {
+                p.classList.toggle('active', p.dataset.filter === 'all');
+            });
+        }
+        renderIpPoolTextarea();
+        markDirty(true);
+        closeModal('pool-add-modal');
+        toast('Added ' + added + ' entry(s)');
+        return;
+    }
+
+    const target = document.getElementById(poolAddTargetId);
+    const existing = splitPoolEntries(target.value);
+    const seen = new Set(existing.map(normalizePoolKey));
+    let added = 0;
+    newEntries.forEach(item => {
+        const k = normalizePoolKey(item);
+        if (!skipDupes || !seen.has(k)) {
+            existing.push(item);
+            seen.add(k);
+            added++;
+        }
+    });
+
+    const sep = poolDisplayMode[poolAddTargetId] === 'lines' ? '\n' : ', ';
+    target.value = existing.join(sep);
+    refreshExpandedHeight(poolAddTargetId);
+    updatePoolDedupeBadge(poolAddTargetId);
+    markDirty(true);
+    closeModal('pool-add-modal');
+    toast('Added ' + added + ' entry(s)');
+};
+
+function parseServerLink(link) {
+    link = link.trim();
+    if (link.startsWith('vmess://')) {
+        try {
+            const obj = JSON.parse(Base64.decode(link.replace('vmess://', '').trim()));
+            return {
+                protocol: 'vmess', name: cleanStr(obj.ps), address: cleanStr(obj.add), port: cleanStr(obj.port),
+                id: cleanStr(obj.id), path: cleanStr(obj.path), host: cleanStr(obj.host),
+                tls: ['tls', true, '1'].includes(obj.tls), sni: cleanStr(obj.sni), net: cleanStr(obj.net)
+            };
+        } catch { return null; }
+    }
+    if (link.startsWith('vless://') || link.startsWith('trojan://')) {
+        const proto = link.startsWith('trojan://') ? 'trojan' : 'vless';
+        const raw = link.replace(proto + '://', '');
+        const [mainPart, afterQ] = raw.split('?');
+        const [queryPart, hashPart] = (afterQ || '').split('#');
+        const atIdx = mainPart.indexOf('@');
+        const cred = atIdx !== -1 ? mainPart.substring(0, atIdx) : '';
+        const hp = atIdx !== -1 ? mainPart.substring(atIdx + 1) : mainPart;
+        const lastC = hp.lastIndexOf(':');
+        const isB = hp.startsWith('[');
+        const closeB = hp.indexOf(']');
+        const addr = isB ? hp.substring(1, closeB) : (lastC !== -1 ? hp.substring(0, lastC) : hp);
+        const port = isB ? hp.substring(closeB + 1).replace(/^:/, '') : (lastC !== -1 ? hp.substring(lastC + 1) : '');
+        const res = { protocol: proto, name: hashPart ? decodeURIComponent(hashPart) : '', id: decodeURIComponent(cred), address: cleanStr(addr), port: cleanStr(port), type: '' };
+        if (queryPart) {
+            new URLSearchParams(queryPart).forEach((v, k) => {
+                if (['path', 'host', 'sni', 'type'].includes(k)) res[k] = decodeURIComponent(v);
+                if (k === 'security' || k === 'tls') res.tls = (v === 'tls' || v === '1');
+            });
+        }
+        return res;
+    }
+    return null;
+}
+
+function composeServerLink(o) {
+    if (o.protocol === 'vmess') {
+        return 'vmess://' + Base64.encode(JSON.stringify({
+            v: "2", ps: o.name, add: o.address, port: parseInt(o.port, 10) || 443,
+            id: o.id, aid: "0", scy: "auto", net: "ws", type: "none",
+            host: o.host, path: o.path, tls: o.tls ? "tls" : "", ...(o.sni ? { sni: o.sni } : {})
+        }));
+    }
+    const p = ['type=ws'];
+    if (o.path) p.push('path=' + encodeURIComponent(o.path));
+    if (o.host) p.push('host=' + encodeURIComponent(o.host));
+    if (o.tls) { p.push('security=tls'); if (o.sni) p.push('sni=' + encodeURIComponent(o.sni)); }
+    return o.protocol + '://' + encodeURIComponent(o.id) + '@' + formatHostForUri(o.address) + ':' + o.port + '?' + p.join('&') + (o.name ? '#' + encodeURIComponent(o.name) : '');
+}
+
+function isWebSocketLink(l) {
+    const p = parseServerLink(l);
+    if (!p) return false;
+    return p.protocol === 'vmess' ? p.net === 'ws' : p.type === 'ws';
+}
+
+function updateCounts() {
+    if (!state) return;
+    const subs = state.subscriptions || [];
+    const activeSubs = subs.filter(s => s.enabled !== false).length;
+    const srcTotal = (state.customServers || []).length + (state.defaultSublink || []).length;
+    document.getElementById('cnt-subs').textContent = subs.length;
+    document.getElementById('cnt-sources').textContent = srcTotal;
+    document.getElementById('cnt-fnf').textContent = (state.csPresets || []).length + (state.fmPresets || []).length;
+    const csLen = (state.csPresets || []).length;
+    const fmLen = (state.fmPresets || []).length;
+    const customAuthSubs = subs.filter(s => s.proxyAuthMode === 'custom' && s.proxyAuthToken).length;
+    const globalAuthOn = document.getElementById('cfg-enableProxyAuth') ? document.getElementById('cfg-enableProxyAuth').checked : !!state.enableProxyAuth;
+    document.getElementById('stat-subs').textContent = activeSubs + ' / ' + subs.length;
+    document.getElementById('stat-sources').textContent = srcTotal;
+    document.getElementById('stat-pool').textContent = (state.ipList || []).length;
+    document.getElementById('stat-proxy-auth').textContent = globalAuthOn ? 'Global Active' : (customAuthSubs ? 'Per-Sub (' + customAuthSubs + ')' : 'Open');
+    document.getElementById('stat-presets').textContent = csLen + ' CS · ' + fmLen + ' FM';
+}
+
+document.getElementById('sub-search-input').addEventListener('input', () => renderSubscriptions());
+
+function renderSubscriptions() {
+    const grid = document.getElementById('subs-grid');
+    const subs = state.subscriptions || [];
+    if (!subs.length) {
+        grid.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">No subscription profiles yet. Click <strong>+ Create Subscription</strong> to add your first endpoint.</div>';
+        return;
+    }
+
+    const query = (document.getElementById('sub-search-input')?.value || '').trim().toLowerCase();
+    const matched = subs.map((sub, idx) => ({ sub, idx })).filter(({ sub }) => {
+        if (!query) return true;
+        const hay = [sub.name, sub.path, sub.coreType, sub.outputFormat, sub.fragmentMode].join(' ').toLowerCase();
+        return hay.includes(query);
+    });
+
+    if (!matched.length) {
+        grid.innerHTML = '<div class="empty-state" style="grid-column: 1 / -1;">No subscriptions match your search. <button type="button" class="btn btn-sm btn-soft" style="margin-left:8px;" onclick="clearSubSearch()">Clear</button></div>';
+        return;
+    }
+
+    const modeLabels = { ip_tls: 'IPv4 TLS', ip_notls: 'IPv4 No-TLS', ipv6_tls: 'IPv6 TLS', ipv6_notls: 'IPv6 No-TLS', domain_tls: 'Dom TLS', domain_notls: 'Dom No-TLS' };
+    const fragLabels = { none: 'No Fragment', tls_fragment: 'TLS Fragment', tls_record_fragment: 'Record Fragment', fnf: 'F&F Patterniha' };
+
+    grid.innerHTML = '';
+    matched.forEach(({ sub, idx }) => {
+        const card = document.createElement('div');
+        card.className = 'sub-card' + (sub.enabled ? '' : ' disabled');
+        const fullUrl = 'https://' + location.host + sub.path + (sub.name ? '#' + encodeURIComponent(sub.name) : '');
+        const coreBadge = sub.coreType === 'xray'
+            ? '<span class="badge badge-info">Xray</span>'
+            : '<span class="badge badge-primary">Sing-box</span>';
+        const fmtBadge = sub.outputFormat === 'base64'
+            ? '<span class="badge badge-neutral">Base64</span>'
+            : '<span class="badge badge-neutral">Plain</span>';
+        const methodBadge = sub.fragmentMode === 'fnf'
+            ? '<span class="badge badge-warning">F&amp;F (cs + fm)</span>'
+            : '<span class="badge badge-neutral">' + (fragLabels[sub.fragmentMode] || 'None') + '</span>';
+
+        const fpBadge = sub.fpMode && sub.fpMode !== 'random_list'
+            ? '<span class="badge badge-neutral">fp: ' + (sub.fpMode === 'custom' ? sub.fpCustom : sub.fpMode) + '</span>'
+            : '';
+
+        const echBadge = (sub.echConfig || sub.echDns)
+            ? '<span class="badge badge-primary">ECH' + (sub.echDns ? '+DNS' : '') + '</span>'
+            : '';
+
+        const netBadges = [
+            sub.ipPoolMode === 'custom' ? '<span class="badge badge-info">Custom IPs</span>' : '',
+            sub.domainsMode === 'custom' ? '<span class="badge badge-info">Custom Domains</span>' : '',
+            sub.portsMode === 'custom' ? '<span class="badge badge-info">Custom Ports</span>' : ''
+        ].join('');
+        const pMode = sub.proxyAuthMode || 'inherit';
+        const authBadge = (pMode === 'custom' && sub.proxyAuthToken)
+            ? '<span class="badge badge-warning">Custom Token</span>'
+            : ((pMode === 'global' || (pMode === 'inherit' && state.enableProxyAuth)) ? '<span class="badge badge-info">Token Auth</span>' : '');
+
+        const modePills = (sub.genModes || []).map(m => '<span class="badge badge-success">' + (modeLabels[m] || m) + '</span>').join('');
+        const cTotal = (state.customServers || []).filter(x => x.trim()).length;
+        const sTotal = (state.defaultSublink || []).filter(x => x.trim()).length;
+        const cTxt = sub.includeCustomServers ? ('Custom' + (sub.customServerMode === 'selected' ? ' (' + (sub.selectedCustomServers || []).length + '/' + cTotal + ')' : '')) : '';
+        const sTxt = sub.includeSubLinks ? ('SubLinks' + (sub.subLinksMode === 'selected' ? ' (' + (sub.selectedSubLinks || []).length + '/' + sTotal + ')' : '')) : '';
+        const srcText = [cTxt, sTxt].filter(Boolean).join(' + ') || 'No Sources';
+
+        card.innerHTML =
+            '<div class="sub-card-top">' +
+                '<div>' +
+                    '<h3 class="sub-name"></h3>' +
+                    '<div class="card-subtitle">Sources: ' + srcText + '</div>' +
+                '</div>' +
+                '<label class="switch"><input type="checkbox" ' + (sub.enabled ? 'checked' : '') + ' onchange="toggleSubEnabled(' + idx + ', this.checked)"></label>' +
+            '</div>' +
+            '<div class="sub-url-box">' +
+                '<span class="sub-url-text mono"></span>' +
+                '<div style="display:flex; gap:5px; flex-shrink:0;">' +
+                    '<button class="btn btn-sm btn-icon sub-qr-btn" type="button" title="Show QR Code"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h3v3h-3v-3zm4 0h3v3h-3v-3zm-4 4h3v3h-3v-3zm4 0h3v3h-3v-3z"/></svg></button>' +
+                    '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
+                '</div>' +
+            '</div>' +
+            '<div class="sub-pills">' + coreBadge + fmtBadge + methodBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
+            '<div class="sub-actions">' +
+                '<div class="sub-actions-left">' +
+                    '<button class="btn btn-sm btn-primary" type="button" onclick="openSubModal(' + idx + ')">Edit</button>' +
+                    '<button class="btn btn-sm" type="button" onclick="previewSubscription(' + idx + ')">Preview</button>' +
+                    '<button class="btn btn-sm" type="button" onclick="duplicateSub(' + idx + ')">Duplicate</button>' +
+                '</div>' +
+                '<div class="sub-actions-right">' +
+                    '<button class="btn btn-sm btn-danger" type="button" onclick="deleteSub(' + idx + ')">Delete</button>' +
+                '</div>' +
+            '</div>';
+
+        card.querySelector('.sub-name').textContent = sub.name;
+        card.querySelector('.sub-url-text').textContent = sub.path;
+        card.querySelector('.sub-qr-btn').onclick = () => openQrModal(sub.name, fullUrl, 'Subscription Endpoint');
+        card.querySelector('.sub-copy-btn').onclick = () => copyText(fullUrl);
+        grid.appendChild(card);
+    });
+}
+
+window.clearSubSearch = () => {
+    document.getElementById('sub-search-input').value = '';
+    renderSubscriptions();
+};
+
+window.toggleSubEnabled = (idx, val) => {
+    state.subscriptions[idx].enabled = val;
+    markDirty(true);
+    renderSubscriptions();
+};
+
+window.duplicateSub = (idx) => {
+    const copy = JSON.parse(JSON.stringify(state.subscriptions[idx]));
+    copy.id = 'sub_' + Math.random().toString(36).slice(2, 9);
+    copy.name = copy.name + ' (Copy)';
+    copy.path = copy.path + '-copy';
+    state.subscriptions.push(copy);
+    markDirty(true);
+    updateCounts();
+    renderSubscriptions();
+};
+
+window.deleteSub = async (idx) => {
+    const sub = state.subscriptions[idx];
+    if (!sub) return;
+    const ok = await confirmDelete('Delete Subscription', 'This subscription profile will be removed from your configuration.', sub.name + ' (' + sub.path + ')');
+    if (!ok) return;
+    state.subscriptions.splice(idx, 1);
+    markDirty(true);
+    updateCounts();
+    renderSubscriptions();
+};
+
+window.toggleSourceExpand = (kind) => {
+    sourceExpanded[kind] = !sourceExpanded[kind];
+    renderSources();
+};
+
+function renderSources() {
+    renderSourceList('custom-servers-list', state.customServers || [], 'custom');
+    renderSourceList('sub-links-list', state.defaultSublink || [], 'sublink');
+}
+
+function getCollapsibleSlice(btnId, items, limit, expanded) {
+    const btn = document.getElementById(btnId);
+    if (btn) {
+        btn.classList.toggle('hidden', items.length <= limit);
+        if (items.length > limit) btn.textContent = expanded ? 'Collapse' : 'Show All (' + items.length + ')';
+    }
+    const showAll = expanded || items.length <= limit;
+    return { showAll, visible: showAll ? items : items.slice(0, limit) };
+}
+
+function appendExpandFooter(el, hiddenCount, noun, onExpand) {
+    const footer = document.createElement('div');
+    footer.className = 'list-expand-footer';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn-sm btn-soft';
+    b.textContent = 'Show ' + hiddenCount + ' more ' + noun + '...';
+    b.onclick = onExpand;
+    footer.appendChild(b);
+    el.appendChild(footer);
+}
+
+function renderSourceList(containerId, items, kind) {
+    const el = document.getElementById(containerId);
+    const { showAll, visible: visibleItems } = getCollapsibleSlice(kind === 'custom' ? 'btn-expand-custom' : 'btn-expand-sublink', items, SOURCE_PREVIEW_LIMIT, sourceExpanded[kind]);
+
+    if (!items.length) {
+        el.innerHTML = '<div class="empty-state">No entries yet. Click <strong>+ Add</strong> or <strong>Bulk</strong>.</div>';
+        return;
+    }
+
+    el.innerHTML = '';
+    visibleItems.forEach((val, idx) => {
+        const row = document.createElement('div');
+        row.className = 'item-row';
+        let meta = '';
+        let geo = null;
+        if (kind === 'custom' && val) {
+            const p = parseServerLink(val);
+            if (p) {
+                const cleanAddr = (p.address || '').replace(/[\[\]]/g, '').toLowerCase();
+                geo = cleanAddr ? hostGeoCache[cleanAddr] : null;
+                const countryTxt = geo?.countryCode ? (' · ' + (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')') : '';
+                meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
+            }
+        } else if (kind === 'sublink' && val) {
+            const slName = (state.sublinkNames || {})[val] || '';
+            if (slName) meta = '<div class="item-meta" style="color:var(--primary); font-weight:600;">' + escapeHtml(slName) + '</div>';
+        }
+        const geoIcon = geo?.flag ? geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
+        const moveBtns =
+            '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveSourceItem(\'' + kind + '\', ' + idx + ', -1)">&#8593;</button>' +
+            '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === items.length - 1 ? 'disabled' : '') + ' onclick="moveSourceItem(\'' + kind + '\', ' + idx + ', 1)">&#8595;</button>';
+        const editBtn = kind === 'custom'
+            ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)">' + geoIcon + '</button>' +
+              '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
+            : '<button class="btn btn-sm btn-soft" type="button" title="Set Optional Name" onclick="openSublinkNameModal(' + idx + ')">Name</button>';
+
+        row.innerHTML =
+            '<span class="item-num">' + (idx + 1) + '</span>' +
+            '<div class="item-body">' + meta + '<input type="text" class="mono" placeholder="Enter URL / Config link..."></div>' +
+            '<div class="item-actions">' +
+                moveBtns +
+                editBtn +
+                '<button class="btn btn-sm btn-danger" type="button" onclick="deleteSourceItem(\'' + kind + '\', ' + idx + ')">&#10005;</button>' +
+            '</div>';
+
+        const inp = row.querySelector('input');
+        inp.value = val;
+        inp.addEventListener('input', () => {
+            const nextVal = inp.value.trim();
+            if (kind === 'custom') {
+                state.customServers[idx] = nextVal;
+            } else {
+                const prevVal = state.defaultSublink[idx];
+                state.defaultSublink[idx] = nextVal;
+                if (prevVal && prevVal !== nextVal && state.sublinkNames?.[prevVal]) {
+                    if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
+                    delete state.sublinkNames[prevVal];
+                }
+            }
+            markDirty(true);
+        });
+        el.appendChild(row);
+    });
+
+    if (!showAll) appendExpandFooter(el, items.length - SOURCE_PREVIEW_LIMIT, 'item(s)', () => toggleSourceExpand(kind));
+}
+
+window.addSourceItem = (kind) => {
+    const arr = kind === 'custom' ? state.customServers : state.defaultSublink;
+    arr.push('');
+    if (arr.length > SOURCE_PREVIEW_LIMIT) sourceExpanded[kind] = true;
+    markDirty(true);
+    updateCounts();
+    renderSources();
+    const containerId = kind === 'custom' ? 'custom-servers-list' : 'sub-links-list';
+    const inputs = document.querySelectorAll('#' + containerId + ' input');
+    if (inputs.length) {
+        const last = inputs[inputs.length - 1];
+        last.focus();
+        last.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+};
+
+window.deleteSourceItem = async (kind, idx) => {
+    const arr = kind === 'custom' ? state.customServers : state.defaultSublink;
+    const val = (arr[idx] || '').trim();
+    if (val) {
+        const label = kind === 'custom' ? 'Delete Custom Server' : 'Delete Subscription Link';
+        let preview = val;
+        if (kind === 'custom') {
+            const p = parseServerLink(val);
+            if (p) preview = (p.protocol ? p.protocol.toUpperCase() + ' · ' : '') + (p.name || p.host || p.address || val);
+        }
+        const ok = await confirmDelete(label, 'Remove this entry from Input Sources?', preview);
+        if (!ok) return;
+    }
+    arr.splice(idx, 1);
+    if (kind === 'sublink' && val && state.sublinkNames?.[val] && !arr.includes(val)) {
+        delete state.sublinkNames[val];
+    }
+    markDirty(true);
+    updateCounts();
+    renderSources();
+};
+
+window.moveSourceItem = (kind, idx, dir) => {
+    const arr = kind === 'custom' ? state.customServers : state.defaultSublink;
+    const target = idx + dir;
+    if (target < 0 || target >= arr.length) return;
+    [arr[idx], arr[target]] = [arr[target], arr[idx]];
+    markDirty(true);
+    renderSources();
+};
+
+let editingSublinkNameIdx = -1;
+window.openSublinkNameModal = (idx) => {
+    const url = (state.defaultSublink[idx] || '').trim();
+    if (!url) return toast('Enter a subscription URL first before naming it', 'error');
+    editingSublinkNameIdx = idx;
+    document.getElementById('sln-url').textContent = url;
+    const inp = document.getElementById('sln-name');
+    inp.value = (state.sublinkNames || {})[url] || '';
+    openModal('sublink-name-modal');
+    setTimeout(() => inp.focus(), 40);
+};
+
+window.saveSublinkNameModal = () => {
+    const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
+    if (!url) return closeModal('sublink-name-modal');
+    const name = document.getElementById('sln-name').value.trim();
+    if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
+    if (name) state.sublinkNames[url] = name;
+    else delete state.sublinkNames[url];
+    markDirty(true);
+    renderSources();
+    closeModal('sublink-name-modal');
+};
+
+document.getElementById('sln-name').addEventListener('keypress', e => {
+    if (e.key === 'Enter') saveSublinkNameModal();
+});
+
+window.openBulkModal = (kind) => {
+    bulkMode = kind;
+    document.getElementById('bulk-modal-title').textContent = kind === 'custom' ? 'Bulk Edit Custom Servers (WS)' : 'Bulk Edit External Subscription Links';
+    document.getElementById('bulk-modal-hint').textContent = kind === 'custom'
+        ? 'One link per line. Non-WebSocket configs will be filtered out automatically.'
+        : 'One subscription URL per line.';
+    const arr = kind === 'custom' ? (state.customServers || []) : (state.defaultSublink || []);
+    document.getElementById('bulk-textarea').value = arr.join('\n');
+    openModal('bulk-modal');
+};
+
+window.saveBulkModal = () => {
+    let lines = document.getElementById('bulk-textarea').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (bulkMode === 'custom') {
+        const before = lines.length;
+        lines = lines.filter(isWebSocketLink);
+        if (lines.length < before) toast('Filtered out ' + (before - lines.length) + ' non-WS link(s)', 'info');
+        state.customServers = lines;
+    } else {
+        state.defaultSublink = lines;
+    }
+    markDirty(true);
+    updateCounts();
+    renderSources();
+    closeModal('bulk-modal');
+};
+
+const DEFAULT_GEO_PROVIDERS_UI = [
+    { id: 'geo_countryis', name: 'Country.is (Batch)', enabled: true, type: 'batch_countryis', url: 'https://api.country.is/', headers: '', postBody: '', timeoutMs: 4000, ipField: '', codeField: '', countryField: '', flagField: '' },
+    { id: 'geo_ipapi', name: 'ip-api.com (Batch)', enabled: true, type: 'batch_ipapi', url: 'http://ip-api.com/batch?fields=status,country,countryCode,query', headers: '', postBody: '', timeoutMs: 4000, ipField: '', codeField: '', countryField: '', flagField: '' },
+    { id: 'geo_geojs', name: 'GeoJS (Single IP)', enabled: true, type: 'single_get', url: 'https://get.geojs.io/v1/ip/country/{ip}.json', headers: '', postBody: '', timeoutMs: 2500, ipField: '', codeField: '', countryField: '', flagField: '' }
+];
+let editingGeoIdx = -1;
+
+function renderGeoProviders() {
+    const el = document.getElementById('geo-providers-list');
+    const list = state?.geoProviders || [];
+    if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No GeoIP providers configured. Click <strong>+ Add Provider</strong> or <strong>Reset Defaults</strong>.</div>';
+        return;
+    }
+    const typeLabels = { single_get: 'Single GET', single_post: 'Single POST', batch_countryis: 'Country.is Batch', batch_ipapi: 'ip-api Batch' };
+    el.innerHTML = '';
+    list.forEach((p, idx) => {
+        const row = document.createElement('div');
+        row.className = 'backup-row' + (p.enabled === false ? ' disabled' : '');
+        row.innerHTML =
+            '<div class="backup-info">' +
+                '<div class="backup-title"><span class="badge badge-primary">#' + (idx + 1) + '</span><span class="gp-name-txt"></span></div>' +
+                '<div class="backup-meta">' +
+                    '<span class="badge badge-neutral">' + (typeLabels[p.type] || p.type) + '</span>' +
+                    '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; flex:1; min-width:0;">' + escapeHtml(p.url || '') + '</span>' +
+                '</div>' +
+            '</div>' +
+            '<div class="backup-actions">' +
+                '<label class="switch" title="Enable/Disable"><input type="checkbox" ' + (p.enabled !== false ? 'checked' : '') + ' onchange="toggleGeoProvider(' + idx + ', this.checked)"></label>' +
+                '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', -1)">&#8593;</button>' +
+                '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === list.length - 1 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', 1)">&#8595;</button>' +
+                '<button class="btn btn-sm" type="button" onclick="testGeoProviderFromList(' + idx + ', this)">Test</button>' +
+                '<button class="btn btn-sm btn-soft" type="button" onclick="openGeoProviderModal(' + idx + ')">Edit</button>' +
+                '<button class="btn btn-sm btn-danger" type="button" onclick="deleteGeoProvider(' + idx + ')">&#10005;</button>' +
+            '</div>';
+        row.querySelector('.gp-name-txt').textContent = p.name || 'GeoIP Provider';
+        el.appendChild(row);
+    });
+}
+
+window.toggleGeoProvider = (idx, val) => {
+    state.geoProviders[idx].enabled = val;
+    markDirty(true);
+    renderGeoProviders();
+};
+
+window.moveGeoProvider = (idx, dir) => {
+    const target = idx + dir;
+    const list = state.geoProviders;
+    if (target < 0 || target >= list.length) return;
+    [list[idx], list[target]] = [list[target], list[idx]];
+    markDirty(true);
+    renderGeoProviders();
+};
+
+window.deleteGeoProvider = async (idx) => {
+    const p = state.geoProviders[idx];
+    if (!p) return;
+    const ok = await confirmDelete('Delete GeoIP Provider', 'Remove this provider from the fallback chain?', p.name || p.url);
+    if (!ok) return;
+    state.geoProviders.splice(idx, 1);
+    markDirty(true);
+    renderGeoProviders();
+};
+
+window.resetGeoProviders = async () => {
+    const ok = await confirmDelete('Reset GeoIP Providers', 'Restore the 3 built-in default GeoIP providers?', '', 'Reset', 'warning');
+    if (!ok) return;
+    state.geoProviders = JSON.parse(JSON.stringify(DEFAULT_GEO_PROVIDERS_UI));
+    markDirty(true);
+    renderGeoProviders();
+    toast('Default GeoIP providers restored (click Save Changes to apply)');
+};
+
+window.clearGeoCache = async () => {
+    const ok = await confirmDelete('Clear GeoIP Cache', 'Clear all cached IP/Domain country lookups (7-day KV cache)?', 'KV Key: geo_cache_map', 'Clear Cache', 'primary');
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/clear-geo-cache', { method: 'POST' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        toast('GeoIP cache cleared');
+    } catch (e) { toast('Clear cache failed: ' + e.message, 'error'); }
+};
+
+function syncGeoProviderModal() {
+    document.getElementById('gp-post-body-wrap').classList.toggle('hidden', document.getElementById('gp-type').value !== 'single_post');
+}
+document.getElementById('gp-type').addEventListener('change', syncGeoProviderModal);
+
+window.openGeoProviderModal = (idx = -1) => {
+    editingGeoIdx = idx;
+    const isNew = idx === -1;
+    document.getElementById('gp-modal-title').textContent = isNew ? 'Add GeoIP Provider' : 'Edit GeoIP Provider';
+    const p = isNew ? { id: 'geo_' + Math.random().toString(36).slice(2, 8), name: '', enabled: true, type: 'single_get', url: '', headers: '', postBody: '', timeoutMs: 3500, ipField: '', codeField: '', countryField: '', flagField: '' } : state.geoProviders[idx];
+    ['name', 'type', 'url', 'headers', 'postBody', 'timeoutMs', 'ipField', 'codeField', 'countryField', 'flagField'].forEach(k => {
+        document.getElementById('gp-' + k).value = (p[k] !== undefined && p[k] !== null) ? p[k] : '';
+    });
+    document.getElementById('gp-enabled').checked = p.enabled !== false;
+    document.getElementById('gp-test-result').textContent = '';
+    syncGeoProviderModal();
+    openModal('geo-provider-modal');
+};
+
+function collectGeoProviderFromModal() {
+    const existingId = editingGeoIdx >= 0 ? state.geoProviders[editingGeoIdx].id : ('geo_' + Math.random().toString(36).slice(2, 8));
+    return {
+        id: existingId,
+        name: document.getElementById('gp-name').value.trim() || 'Custom GeoIP API',
+        enabled: document.getElementById('gp-enabled').checked,
+        type: document.getElementById('gp-type').value,
+        url: document.getElementById('gp-url').value.trim(),
+        headers: document.getElementById('gp-headers').value.trim(),
+        postBody: document.getElementById('gp-postBody').value.trim(),
+        timeoutMs: parseInt(document.getElementById('gp-timeoutMs').value, 10) || 3500,
+        ipField: document.getElementById('gp-ipField').value.trim(),
+        codeField: document.getElementById('gp-codeField').value.trim(),
+        countryField: document.getElementById('gp-countryField').value.trim(),
+        flagField: document.getElementById('gp-flagField').value.trim()
+    };
+}
+
+window.saveGeoProviderModal = () => {
+    const p = collectGeoProviderFromModal();
+    if (!p.url) return toast('API URL Template is required', 'error');
+    if (editingGeoIdx === -1) state.geoProviders.unshift(p);
+    else state.geoProviders[editingGeoIdx] = p;
+    markDirty(true);
+    renderGeoProviders();
+    closeModal('geo-provider-modal');
+};
+
+async function runGeoProviderTest(provider, target) {
+    const res = await fetch(ADMIN_PATH + '/geo-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, target })
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+}
+
+window.testGeoProviderInModal = async () => {
+    const p = collectGeoProviderFromModal();
+    if (!p.url) return toast('Enter an API URL Template first', 'error');
+    const target = document.getElementById('gp-test-target').value.trim() || '8.8.8.8';
+    const btn = document.getElementById('gp-test-btn');
+    const out = document.getElementById('gp-test-result');
+    btn.disabled = true; btn.textContent = 'Testing...';
+    out.textContent = 'Querying provider...';
+    try {
+        const d = await runGeoProviderTest(p, target);
+        if (d.ok && d.result) {
+            out.innerHTML = '<span class="badge badge-success">Success (' + d.ms + ' ms)</span> <span class="mono">' + escapeHtml((d.result.flag ? d.result.flag + ' ' : '') + d.result.countryName + ' (' + d.result.countryCode + ') · IP: ' + (d.result.ip || d.resolvedIp)) + '</span>';
+        } else {
+            out.innerHTML = '<span class="badge badge-danger">Failed (' + d.ms + ' ms)</span> <span>Could not parse valid country_code from response.</span>';
+        }
+    } catch (e) {
+        out.innerHTML = '<span class="badge badge-danger">Error</span> <span>' + escapeHtml(e.message) + '</span>';
+    } finally {
+        btn.disabled = false; btn.textContent = 'Test';
+    }
+};
+
+window.testGeoProviderFromList = async (idx, btn) => {
+    const p = state.geoProviders[idx];
+    if (!p) return;
+    const prev = btn.textContent;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const d = await runGeoProviderTest(p, '8.8.8.8');
+        if (d.ok && d.result) toast(p.name + ': ' + (d.result.flag || '') + ' ' + d.result.countryCode + ' (' + d.ms + ' ms)');
+        else toast(p.name + ' failed to return valid GeoIP data (' + d.ms + ' ms)', 'error');
+    } catch (e) {
+        toast('Test error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = prev;
+    }
+};
+
+function openGeoModal(title, host, geo, customIdx = -1) {
+    document.getElementById('geo-title').textContent = title || 'Server Location';
+    document.getElementById('geo-subtitle').textContent = geo?.ip ? 'Resolved via Cloudflare DoH & Geo Lookup' : 'Could not resolve IP/Country';
+    document.getElementById('geo-host').textContent = host || '-';
+    document.getElementById('geo-ip').textContent = geo?.ip || 'Unavailable';
+    document.getElementById('geo-copy-ip').classList.toggle('hidden', !geo?.ip);
+    document.getElementById('geo-country').textContent = geo?.countryCode
+        ? ((geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')')
+        : 'Unknown';
+
+    const prepBtn = document.getElementById('geo-prepend-btn');
+    if (customIdx >= 0 && geo?.flag) {
+        prepBtn.textContent = 'Add ' + geo.flag + ' to Server Name';
+        prepBtn.classList.remove('hidden');
+        prepBtn.onclick = () => prependFlagToCustomServer(customIdx, geo.flag);
+    } else {
+        prepBtn.classList.add('hidden');
+    }
+    openModal('geo-modal');
+}
+
+function prependFlagToCustomServer(idx, flag) {
+    const raw = (state.customServers[idx] || '').trim();
+    const p = parseServerLink(raw);
+    if (!p) return toast('Could not parse server link', 'error');
+    const cur = (p.name || '').trim();
+    const cp = cur.codePointAt(0) || 0;
+    if (cp >= 0x1F1E6 && cp <= 0x1F1FF && cur.startsWith(flag)) {
+        closeModal('geo-modal');
+        return toast('Flag is already at the beginning of server name', 'info');
+    }
+    const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.slice(flag.length).trim() : cur;
+    p.name = flag + (cleaned ? ' ' + cleaned : '');
+    state.customServers[idx] = composeServerLink({ ...p, tls: !!p.tls });
+    markDirty(true);
+    renderSources();
+    closeModal('geo-modal');
+    toast('Added ' + flag + ' to server name');
+}
+
+window.inspectCustomServerGeo = async (idx, btn) => {
+    const raw = (state.customServers[idx] || '').trim();
+    const p = parseServerLink(raw);
+    if (!p || !p.address) return toast('Enter a valid server link first', 'error');
+    const prevHtml = btn.innerHTML;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts: [p.address], draftProviders: state?.geoProviders })
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        mergeGeoCache(data.results);
+        renderSources();
+        const geo = data.results?.[p.address.replace(/[\[\]]/g, '')] || null;
+        openGeoModal(p.name || p.address, p.address, geo, idx);
+    } catch (e) {
+        toast('Geo lookup error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.innerHTML = prevHtml;
+    }
+};
+
+window.autoFlagAllCustomServers = async () => {
+    const list = state?.customServers || [];
+    const targets = [];
+    let skippedFlagged = 0;
+
+    list.forEach((raw, idx) => {
+        const trimmed = (raw || '').trim();
+        if (!trimmed) return;
+        const p = parseServerLink(trimmed);
+        if (!p || !p.address) return;
+        const curName = (p.name || '').trim();
+        const cp = curName.codePointAt(0) || 0;
+        if (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+            skippedFlagged++;
+            return;
+        }
+        targets.push({ idx, p, host: p.address.replace(/[\[\]]/g, '') });
+    });
+
+    if (!targets.length) {
+        return toast(skippedFlagged ? 'All servers already have country flags!' : 'No valid custom servers to check', 'info');
+    }
+
+    const summary = targets.length + ' server(s) to check' + (skippedFlagged ? ' · ' + skippedFlagged + ' already flagged (will skip)' : '');
+    const ok = await confirmDelete('Auto Flag Custom Servers', 'Detect countries via your GeoIP providers and prepend flag emojis to servers without one?', summary, 'Auto Flag', 'primary');
+    if (!ok) return;
+
+    const btn = document.getElementById('btn-flag-all-custom');
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    const uniqueHosts = [...new Set(targets.map(t => t.host))];
+    const geoAll = {};
+
+    try {
+        for (let i = 0; i < uniqueHosts.length; i += 15) {
+            btn.textContent = 'Flagging ' + Math.min(i + 15, uniqueHosts.length) + '/' + uniqueHosts.length + '...';
+            const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ hosts: uniqueHosts.slice(i, i + 15), draftProviders: state?.geoProviders })
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const data = await res.json();
+            Object.assign(geoAll, data.results || {});
+        }
+
+        let updated = 0, failed = 0;
+        targets.forEach(({ idx, p, host }) => {
+            const geo = geoAll[host];
+            if (geo?.flag) {
+                const base = (p.name || '').trim();
+                p.name = geo.flag + (base ? ' ' + base : '');
+                state.customServers[idx] = composeServerLink({ ...p, tls: !!p.tls });
+                updated++;
+            } else {
+                failed++;
+            }
+        });
+
+        if (updated > 0) {
+            markDirty(true);
+            renderSources();
+        }
+        mergeGeoCache(geoAll);
+        if (updated === 0 && Object.keys(geoAll).length) renderSources();
+        const parts = ['Added flags to ' + updated + ' server(s)'];
+        if (skippedFlagged) parts.push(skippedFlagged + ' already flagged');
+        if (failed) parts.push(failed + ' unresolved');
+        toast(parts.join(' · '), updated ? 'success' : 'info');
+    } catch (e) {
+        toast('Auto Flag error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = prevText;
+    }
+};
+
+window.openServerModal = (idx) => {
+    const raw = (state.customServers[idx] || '').trim();
+    if (!raw) return toast('Paste a VMess/VLESS/Trojan WS link first, or use Add', 'error');
+    const p = parseServerLink(raw);
+    if (!p) return toast('Invalid link format', 'error');
+    editingServerIdx = idx;
+    document.getElementById('srv-protocol').value = p.protocol || 'vless';
+    document.getElementById('srv-name').value = p.name || '';
+    document.getElementById('srv-address').value = p.address || '';
+    document.getElementById('srv-port').value = p.port || '';
+    document.getElementById('srv-id').value = p.id || '';
+    document.getElementById('srv-path').value = p.path || '';
+    document.getElementById('srv-host').value = p.host || '';
+    document.getElementById('srv-sni').value = p.sni || '';
+    document.getElementById('srv-tls').checked = !!p.tls;
+    openModal('server-modal');
+};
+
+window.saveServerModal = () => {
+    const o = {
+        protocol: document.getElementById('srv-protocol').value,
+        name: document.getElementById('srv-name').value.trim(),
+        address: document.getElementById('srv-address').value.trim(),
+        port: document.getElementById('srv-port').value.trim(),
+        id: document.getElementById('srv-id').value.trim(),
+        path: document.getElementById('srv-path').value.trim(),
+        host: document.getElementById('srv-host').value.trim(),
+        sni: document.getElementById('srv-sni').value.trim(),
+        tls: document.getElementById('srv-tls').checked
+    };
+    if (!o.address || !o.port || !o.id) return toast('Address, Port, and UUID/Password are required', 'error');
+    state.customServers[editingServerIdx] = composeServerLink(o);
+    markDirty(true);
+    renderSources();
+    closeModal('server-modal');
+};
+
+window.togglePresetExpand = (kind) => {
+    presetExpanded[kind] = !presetExpanded[kind];
+    renderPresets();
+};
+
+function renderPresets() {
+    renderPresetGroup('cs-presets-list', state.csPresets || [], 'cs');
+    renderPresetGroup('fm-presets-list', state.fmPresets || [], 'fm');
+}
+
+function renderPresetGroup(containerId, list, kind) {
+    const el = document.getElementById(containerId);
+    const { showAll, visible: visibleList } = getCollapsibleSlice(kind === 'cs' ? 'btn-expand-cs' : 'btn-expand-fm', list, PRESET_PREVIEW_LIMIT, presetExpanded[kind]);
+
+    if (!list.length) {
+        el.innerHTML = '<div class="empty-state">No presets saved. Click <strong>+ New</strong> to create one.</div>';
+        return;
+    }
+
+    el.innerHTML = '';
+    visibleList.forEach((p, idx) => {
+        const card = document.createElement('div');
+        card.className = 'preset-item';
+        let validBadge = '';
+        if (kind === 'fm') {
+            try { JSON.parse(p.value); validBadge = '<span class="badge badge-success">Valid JSON</span>'; }
+            catch { validBadge = '<span class="badge badge-danger">Invalid JSON</span>'; }
+        }
+        card.innerHTML =
+            '<div class="divider-row">' +
+                '<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">' +
+                    '<strong class="preset-name"></strong>' + validBadge +
+                '</div>' +
+                '<div style="display:flex; gap:6px; flex-shrink:0;">' +
+                    '<button class="btn btn-sm" type="button" onclick="copyText(state.' + (kind === 'cs' ? 'csPresets' : 'fmPresets') + '[' + idx + '].value)">Copy</button>' +
+                    '<button class="btn btn-sm btn-primary" type="button" onclick="openPresetModal(\'' + kind + '\', ' + idx + ')">Edit</button>' +
+                    '<button class="btn btn-sm btn-danger" type="button" onclick="deletePreset(\'' + kind + '\', ' + idx + ')">&#10005;</button>' +
+                '</div>' +
+            '</div>' +
+            '<div class="preset-code mono"></div>';
+        card.querySelector('.preset-name').textContent = p.name;
+        card.querySelector('.preset-code').textContent = p.value;
+        el.appendChild(card);
+    });
+
+    if (!showAll) appendExpandFooter(el, list.length - PRESET_PREVIEW_LIMIT, 'preset(s)', () => togglePresetExpand(kind));
+}
+
+window.openPresetModal = (kind, idx = -1) => {
+    presetMode = kind;
+    editingPresetIdx = idx;
+    const isFm = kind === 'fm';
+    document.getElementById('preset-modal-title').textContent = (idx === -1 ? 'New ' : 'Edit ') + (isFm ? 'Final Mask (fm)' : 'Cipher Suite (cs)');
+    document.getElementById('pm-json-tools').classList.toggle('hidden', !isFm);
+
+    if (idx === -1) {
+        document.getElementById('pm-name').value = '';
+        document.getElementById('pm-value').value = '';
+    } else {
+        const item = (isFm ? state.fmPresets : state.csPresets)[idx];
+        document.getElementById('pm-name').value = item.name;
+        document.getElementById('pm-value').value = item.value;
+    }
+    validateFmField();
+    openModal('preset-modal');
+};
+
+function validateFmField() {
+    if (presetMode !== 'fm') return;
+    const badge = document.getElementById('pm-json-status');
+    const val = document.getElementById('pm-value').value.trim();
+    if (!val) { badge.className = 'badge badge-neutral'; badge.textContent = 'Empty'; return; }
+    try { JSON.parse(val); badge.className = 'badge badge-success'; badge.textContent = 'Valid JSON'; }
+    catch { badge.className = 'badge badge-danger'; badge.textContent = 'Invalid JSON'; }
+}
+document.getElementById('pm-value').addEventListener('input', validateFmField);
+
+window.formatFmJson = (pretty) => {
+    try {
+        const obj = JSON.parse(document.getElementById('pm-value').value);
+        document.getElementById('pm-value').value = pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj);
+        validateFmField();
+    } catch {
+        toast('Cannot format: invalid JSON syntax', 'error');
+    }
+};
+
+window.savePresetModal = () => {
+    const name = document.getElementById('pm-name').value.trim();
+    let value = document.getElementById('pm-value').value.trim();
+    if (!name || !value) return toast('Name and value are required', 'error');
+    if (presetMode === 'fm') {
+        try { value = JSON.stringify(JSON.parse(value)); }
+        catch {
+            if (!confirm('The Final Mask value is not valid JSON. Save anyway?')) return;
+        }
+    }
+    const list = presetMode === 'fm' ? state.fmPresets : state.csPresets;
+    if (editingPresetIdx === -1) {
+        list.push({ id: presetMode + '_' + Math.random().toString(36).slice(2, 9), name, value });
+        if (list.length > PRESET_PREVIEW_LIMIT) presetExpanded[presetMode] = true;
+    } else {
+        list[editingPresetIdx].name = name;
+        list[editingPresetIdx].value = value;
+    }
+    markDirty(true);
+    updateCounts();
+    renderPresets();
+    closeModal('preset-modal');
+};
+
+window.deletePreset = async (kind, idx) => {
+    const list = kind === 'fm' ? state.fmPresets : state.csPresets;
+    const item = list[idx];
+    if (!item) return;
+    const label = kind === 'fm' ? 'Delete Final Mask Preset' : 'Delete Cipher Suite Preset';
+    const ok = await confirmDelete(label, 'Are you sure you want to delete this preset?', item.name);
+    if (!ok) return;
+    list.splice(idx, 1);
+    markDirty(true);
+    updateCounts();
+    renderPresets();
+};
+
+function fillPresetSelects(csSelId, fmSelId, csVal, fmVal, noneCs = '-- None --', noneFm = '-- None --') {
+    const csSel = document.getElementById(csSelId);
+    const fmSel = document.getElementById(fmSelId);
+    csSel.innerHTML = '<option value="">' + noneCs + '</option>';
+    (state.csPresets || []).forEach(p => {
+        const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; csSel.appendChild(o);
+    });
+    fmSel.innerHTML = '<option value="">' + noneFm + '</option>';
+    (state.fmPresets || []).forEach(p => {
+        const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; fmSel.appendChild(o);
+    });
+    csSel.value = csVal || '';
+    fmSel.value = fmVal || '';
+}
+
+function populatePresetSelects(csId, fmId) {
+    fillPresetSelects('sm-fnfCsId', 'sm-fnfFmId', csId, fmId, '-- None (omit cs) --', '-- None (omit fm) --');
+}
+
+function syncPoolOverrideVisibility(prefix) {
+    const customIp = document.getElementById(prefix + '-ipPoolMode').value === 'custom';
+    document.getElementById(prefix + '-custom-ip-wrap').classList.toggle('hidden', !customIp);
+    document.getElementById(prefix + '-copy-global-ip').classList.toggle('hidden', !customIp);
+    document.getElementById(prefix + '-expand-ip').classList.toggle('hidden', !customIp);
+
+    const customDom = document.getElementById(prefix + '-domainsMode').value === 'custom';
+    document.getElementById(prefix + '-custom-domains-wrap').classList.toggle('hidden', !customDom);
+    document.getElementById(prefix + '-copy-global-domains').classList.toggle('hidden', !customDom);
+
+    const customPorts = document.getElementById(prefix + '-portsMode').value === 'custom';
+    document.getElementById(prefix + '-custom-ports-wrap').classList.toggle('hidden', !customPorts);
+
+    [prefix + '-customIpList', prefix + '-customDomainsWorker', prefix + '-customDomainsPages'].forEach(id => {
+        resizeSubPoolBox(id);
+        updatePoolDedupeBadge(id);
+    });
+    return { customIp, customDom, customPorts };
+}
+
+function bindPoolOverrideEvents(prefix, onChange) {
+    [prefix + '-ipPoolMode', prefix + '-domainsMode'].forEach(id => {
+        document.getElementById(id).addEventListener('change', onChange);
+    });
+    document.getElementById(prefix + '-portsMode').addEventListener('change', () => {
+        if (document.getElementById(prefix + '-portsMode').value === 'custom') {
+            const hasTls = document.querySelectorAll('#' + prefix + '-customPortsTLS input:checked').length > 0;
+            const hasNoTls = document.querySelectorAll('#' + prefix + '-customPortsNoTLS input:checked').length > 0;
+            if (!hasTls && !hasNoTls) {
+                syncNetworkAndSettingsToState();
+                renderPortCheckboxes(prefix + '-customPortsTLS', ALL_TLS_PORTS, state.portListTLS || []);
+                renderPortCheckboxes(prefix + '-customPortsNoTLS', ALL_NOTLS_PORTS, state.portListNoTLS || []);
+            }
+        }
+        onChange();
+    });
+    [prefix + '-customIpList', prefix + '-customDomainsWorker', prefix + '-customDomainsPages'].forEach(id => {
+        document.getElementById(id).addEventListener('input', () => {
+            resizeSubPoolBox(id);
+            updatePoolDedupeBadge(id);
+        });
+    });
+}
+
+function syncSubModalVisibility() {
+    const method = document.querySelector('input[name="sm-fragmentMode"]:checked')?.value || 'none';
+    document.querySelectorAll('#sm-method-grid .method-card').forEach(c => {
+        c.classList.toggle('selected', c.querySelector('input').checked);
+    });
+    document.getElementById('sm-frag-delay-wrap').classList.toggle('hidden', method !== 'tls_fragment');
+    document.getElementById('sm-fnf-wrap').classList.toggle('hidden', method !== 'fnf');
+
+    const coreSel = document.getElementById('sm-coreType');
+    const lockHint = document.getElementById('sm-core-lock-hint');
+    if (method === 'fnf') {
+        coreSel.value = 'xray';
+        coreSel.disabled = true;
+        lockHint.classList.remove('hidden');
+    } else {
+        coreSel.disabled = false;
+        lockHint.classList.add('hidden');
+    }
+
+    document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
+    document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
+    document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
+    document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-randomizeHeaders').checked);
+
+    syncPoolOverrideVisibility('sm');
+    document.getElementById('sm-custom-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeCustom').checked);
+    document.getElementById('sm-sublink-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeSubLinks').checked);
+    document.getElementById('sm-proxy-token-wrap').classList.toggle('hidden', document.getElementById('sm-proxyAuthMode').value !== 'custom');
+    updateSmSelectionLabels();
+}
+
+let smSelectionDraft = { customMode: 'all', selectedCustom: [], subMode: 'all', selectedSubs: [] };
+let spKind = '';
+
+function updateSmSelectionLabels() {
+    const cAll = (state?.customServers || []).map(x => x.trim()).filter(Boolean);
+    const cSel = smSelectionDraft.customMode === 'selected'
+        ? cAll.filter(x => smSelectionDraft.selectedCustom.includes(x)).length
+        : cAll.length;
+    const cLbl = document.getElementById('sm-custom-pick-label');
+    cLbl.textContent = smSelectionDraft.customMode === 'selected' ? (cSel + ' / ' + cAll.length) : ('All (' + cAll.length + ')');
+    cLbl.className = 'badge ' + (smSelectionDraft.customMode === 'selected' ? 'badge-primary' : 'badge-neutral');
+
+    const sAll = (state?.defaultSublink || []).map(x => x.trim()).filter(Boolean);
+    const sSel = smSelectionDraft.subMode === 'selected'
+        ? sAll.filter(x => smSelectionDraft.selectedSubs.includes(x)).length
+        : sAll.length;
+    const sLbl = document.getElementById('sm-sublink-pick-label');
+    sLbl.textContent = smSelectionDraft.subMode === 'selected' ? (sSel + ' / ' + sAll.length) : ('All (' + sAll.length + ')');
+    sLbl.className = 'badge ' + (smSelectionDraft.subMode === 'selected' ? 'badge-primary' : 'badge-neutral');
+}
+
+function syncSourcePickerCount() {
+    const boxes = Array.from(document.querySelectorAll('#sp-list input[type="checkbox"]'));
+    const checked = boxes.filter(b => b.checked).length;
+    document.getElementById('sp-count').textContent = checked + ' / ' + boxes.length;
+}
+
+window.toggleAllSourcePicker = (checked) => {
+    document.querySelectorAll('#sp-list input[type="checkbox"]').forEach(b => {
+        if (!b.closest('.dedupe-occ').classList.contains('hidden')) b.checked = checked;
+    });
+    syncSourcePickerCount();
+};
+
+document.getElementById('sp-search').addEventListener('input', (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    document.querySelectorAll('#sp-list .dedupe-occ').forEach(row => {
+        row.classList.toggle('hidden', !!q && !row.dataset.search.includes(q));
+    });
+});
+
+window.openSourcePicker = (kind) => {
+    spKind = kind;
+    const isCustom = kind === 'custom';
+    const allItems = (isCustom ? (state.customServers || []) : (state.defaultSublink || [])).map(x => x.trim()).filter(Boolean);
+    if (!allItems.length) return toast(isCustom ? 'No custom servers added in Sources tab yet' : 'No external sub links added in Sources tab yet', 'info');
+
+    document.getElementById('sp-title').textContent = isCustom ? 'Select Custom Servers' : 'Select External Sub Links';
+    document.getElementById('sp-subtitle').textContent = 'Choose which entries to include in this subscription';
+    document.getElementById('sp-search').value = '';
+
+    const isSelectedMode = isCustom ? smSelectionDraft.customMode === 'selected' : smSelectionDraft.subMode === 'selected';
+    const selSet = new Set(isCustom ? smSelectionDraft.selectedCustom : smSelectionDraft.selectedSubs);
+
+    const listEl = document.getElementById('sp-list');
+    listEl.innerHTML = '';
+    allItems.forEach((raw, idx) => {
+        let labelHtml = '';
+        let searchText = raw;
+        if (isCustom) {
+            let label = raw;
+            const p = parseServerLink(raw);
+            if (p) label = (p.protocol ? p.protocol.toUpperCase() + ' · ' : '') + (p.name || p.host || p.address || raw) + (p.host && p.name ? ' (' + p.host + ')' : '');
+            searchText = label + ' ' + raw;
+            labelHtml = '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(label) + '</span>';
+        } else {
+            const slName = (state.sublinkNames || {})[raw] || '';
+            searchText = slName + ' ' + raw;
+            labelHtml = slName
+                ? '<div style="min-width:0; overflow:hidden;"><div style="font-weight:700; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(slName) + '</div><div class="mono" style="font-size:11px; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(raw) + '</div></div>'
+                : '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(raw) + '</span>';
+        }
+        const checked = !isSelectedMode || selSet.has(raw);
+        const row = document.createElement('label');
+        row.className = 'dedupe-occ';
+        row.dataset.search = searchText.toLowerCase();
+        row.innerHTML =
+            '<div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">' +
+                '<input type="checkbox" ' + (checked ? 'checked' : '') + '>' +
+                labelHtml +
+            '</div>';
+        const cb = row.querySelector('input');
+        cb.dataset.raw = raw;
+        cb.addEventListener('change', syncSourcePickerCount);
+        listEl.appendChild(row);
+    });
+    syncSourcePickerCount();
+    openModal('source-picker-modal');
+};
+
+window.applySourcePicker = () => {
+    const boxes = Array.from(document.querySelectorAll('#sp-list input[type="checkbox"]'));
+    const checkedVals = boxes.filter(b => b.checked).map(b => b.dataset.raw);
+    const allChecked = checkedVals.length === boxes.length;
+    if (spKind === 'custom') {
+        smSelectionDraft.customMode = allChecked ? 'all' : 'selected';
+        smSelectionDraft.selectedCustom = allChecked ? [] : checkedVals;
+    } else {
+        smSelectionDraft.subMode = allChecked ? 'all' : 'selected';
+        smSelectionDraft.selectedSubs = allChecked ? [] : checkedVals;
+    }
+    updateSmSelectionLabels();
+    closeModal('source-picker-modal');
+};
+
+function resizeSubPoolBox(id) {
+    const tx = document.getElementById(id);
+    if (!tx || tx.offsetParent === null) return;
+    tx.style.height = 'auto';
+    const sh = tx.scrollHeight + 4;
+    tx.style.height = (tx.classList.contains('expanded') ? Math.max(108, sh) : Math.min(240, Math.max(108, sh))) + 'px';
+}
+
+window.toggleSubPoolExpand = (id, btn) => {
+    const tx = document.getElementById(id);
+    const expanded = tx.classList.toggle('expanded');
+    btn.textContent = expanded ? 'Collapse' : 'Expand';
+    resizeSubPoolBox(id);
+};
+
+window.copyGlobalPoolToSub = (kind, prefix = 'sm') => {
+    syncNetworkAndSettingsToState();
+    if (kind === 'ip') {
+        document.getElementById(prefix + '-customIpList').value = (state.ipList || []).join(', ');
+        resizeSubPoolBox(prefix + '-customIpList');
+        updatePoolDedupeBadge(prefix + '-customIpList');
+    } else if (kind === 'domains') {
+        document.getElementById(prefix + '-customDomainsWorker').value = (state.domainsWorker || []).join(', ');
+        document.getElementById(prefix + '-customDomainsPages').value = (state.domainsPages || []).join(', ');
+        resizeSubPoolBox(prefix + '-customDomainsWorker');
+        resizeSubPoolBox(prefix + '-customDomainsPages');
+        updatePoolDedupeBadge(prefix + '-customDomainsWorker');
+        updatePoolDedupeBadge(prefix + '-customDomainsPages');
+    }
+    toast('Copied global pool values');
+};
+
+function renderPortCheckboxes(containerId, ports, selected, onChange) {
+    const box = document.getElementById(containerId);
+    box.innerHTML = '';
+    ports.forEach(p => {
+        const lbl = document.createElement('label');
+        lbl.className = 'check-pill';
+        lbl.innerHTML = '<input type="checkbox" value="' + p + '" ' + (selected.includes(p) ? 'checked' : '') + '> <span>' + p + '</span>';
+        if (onChange) lbl.querySelector('input').addEventListener('change', onChange);
+        box.appendChild(lbl);
+    });
+}
+
+function renderSubPortChecks(selectedTls, selectedNoTls) {
+    renderPortCheckboxes('sm-customPortsTLS', ALL_TLS_PORTS, selectedTls);
+    renderPortCheckboxes('sm-customPortsNoTLS', ALL_NOTLS_PORTS, selectedNoTls);
+}
+
+document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEventListener('change', () => {
+    if (r.value === 'fnf' && r.checked) {
+        const fp = document.getElementById('sm-fpMode');
+        if (fp.value === 'random_list') fp.value = 'unsafe';
+    }
+    syncSubModalVisibility();
+}));
+document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-proxyAuthMode').addEventListener('change', () => {
+    if (document.getElementById('sm-proxyAuthMode').value === 'custom' && !document.getElementById('sm-proxyAuthToken').value.trim()) {
+        document.getElementById('sm-proxyAuthToken').value = generateSecureToken(20);
+    }
+    syncSubModalVisibility();
+});
+
+window.rotateProxyToken = (target) => {
+    if (target === 'global') {
+        document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
+        markDirty(true);
+        toast('Global Proxy Token rotated — save changes to apply');
+    } else {
+        document.getElementById('sm-proxyAuthToken').value = generateSecureToken(20);
+        toast('Subscription token rotated — apply & save to revoke old links');
+    }
+};
+bindPoolOverrideEvents('sm', syncSubModalVisibility);
+
+document.getElementById('sm-echPreset').addEventListener('change', (e) => {
+    const v = e.target.value;
+    const dom = document.getElementById('sm-echConfig');
+    const dns = document.getElementById('sm-echDns');
+    if (v === 'cf_udp') { dom.value = 'crypto.cloudflare.com'; dns.value = 'udp://1.1.1.1'; }
+    else if (v === 'cf_doh') { dom.value = 'cloudflare-ech.com'; dns.value = 'https://1.1.1.1/dns-query'; }
+    else if (v === 'cf_dot') { dom.value = 'crypto.cloudflare.com'; dns.value = 'tls://1.1.1.1'; }
+    else if (v === 'cf_google_udp') { dom.value = 'cloudflare-ech.com'; dns.value = 'udp://8.8.8.8'; }
+    else if (v === 'cf_h3') { dom.value = 'cloudflare-ech.com'; dns.value = 'h3://1.1.1.1/dns-query'; }
+    else if (v === 'clear') { dom.value = ''; dns.value = ''; }
+});
+
+const SUB_VAL_DEFAULTS = {
+    name: '', path: '/sub', coreType: 'singbox', outputFormat: 'plain',
+    extraServers: '', fragmentFallbackDelay: '450ms', fnfCsId: '', fnfFmId: '',
+    echConfig: '', echDns: '', echSingboxMode: 'modern',
+    fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
+    packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
+    headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
+    proxyAuthMode: 'inherit', proxyAuthToken: ''
+};
+const SUB_BOOL_MAP = [
+    ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'],
+    ['includeSubLinks', 'includeSubLinks'], ['allowInsecure', 'allowInsecure'],
+    ['randomizeSniPrefix', 'randomizeSniPrefix'], ['randomizeHeaders', 'randomizeHeaders']
+];
+const SUB_POOL_KEYS = ['customIpList', 'customDomainsWorker', 'customDomainsPages'];
+
+window.openSubModal = (idx = -1) => {
+    editingSubIdx = idx;
+    const isNew = idx === -1;
+    document.getElementById('sub-modal-title').textContent = isNew ? 'Create Subscription' : 'Edit Subscription';
+    const sub = isNew ? {
+        ...SUB_VAL_DEFAULTS,
+        id: 'sub_' + Math.random().toString(36).slice(2, 9),
+        name: 'New Subscription',
+        path: '/sub-' + ((state.subscriptions || []).length + 1),
+        enabled: true, includeCustomServers: true, includeSubLinks: true,
+        genModes: ['ip_tls'],
+        fnfCsId: (state.csPresets?.[0]?.id || ''),
+        fnfFmId: (state.fmPresets?.[0]?.id || ''),
+        allowInsecure: true, randomizeSniPrefix: true, randomizeHeaders: true,
+        customIpList: [], customDomainsWorker: [], customDomainsPages: [],
+        customPortsTLS: [], customPortsNoTLS: []
+    } : state.subscriptions[idx];
+
+    populatePresetSelects(sub.fnfCsId, sub.fnfFmId);
+    Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
+        const el = document.getElementById('sm-' + k);
+        if (el) el.value = (sub[k] !== undefined && sub[k] !== null && sub[k] !== '') ? sub[k] : SUB_VAL_DEFAULTS[k];
+    });
+    SUB_BOOL_MAP.forEach(([domKey, prop]) => {
+        document.getElementById('sm-' + domKey).checked = sub[prop] !== false;
+    });
+    SUB_POOL_KEYS.forEach(k => {
+        document.getElementById('sm-' + k).value = (sub[k] || []).join(', ');
+    });
+    document.querySelectorAll('#sm-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
+    const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
+    if (fragRadio) fragRadio.checked = true;
+    document.getElementById('sm-echPreset').value = '';
+    renderSubPortChecks(sub.customPortsTLS || [], sub.customPortsNoTLS || []);
+    smSelectionDraft = {
+        customMode: sub.customServerMode === 'selected' ? 'selected' : 'all',
+        selectedCustom: [...(sub.selectedCustomServers || [])],
+        subMode: sub.subLinksMode === 'selected' ? 'selected' : 'all',
+        selectedSubs: [...(sub.selectedSubLinks || [])]
+    };
+    ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(id => document.getElementById(id).classList.remove('expanded'));
+    ['sm-expand-ip', 'sm-expand-worker', 'sm-expand-pages'].forEach(id => { document.getElementById(id).textContent = 'Expand'; });
+
+    syncSubModalVisibility();
+    openModal('sub-modal');
+};
+
+function collectSubFromModal() {
+    const out = {
+        id: editingSubIdx >= 0 ? state.subscriptions[editingSubIdx].id : ('sub_' + Math.random().toString(36).slice(2, 9)),
+        genModes: Array.from(document.querySelectorAll('#sm-genModes input:checked')).map(c => c.value),
+        fragmentMode: document.querySelector('input[name="sm-fragmentMode"]:checked')?.value || 'none',
+        customPortsTLS: Array.from(document.querySelectorAll('#sm-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
+        customPortsNoTLS: Array.from(document.querySelectorAll('#sm-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
+    };
+    out.customServerMode = smSelectionDraft.customMode;
+    out.selectedCustomServers = smSelectionDraft.customMode === 'selected' ? [...smSelectionDraft.selectedCustom] : [];
+    out.subLinksMode = smSelectionDraft.subMode;
+    out.selectedSubLinks = smSelectionDraft.subMode === 'selected' ? [...smSelectionDraft.selectedSubs] : [];
+    Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
+        const raw = document.getElementById('sm-' + k).value;
+        out[k] = k === 'extraServers' ? raw : raw.trim();
+    });
+    if (!out.name) out.name = 'Untitled Subscription';
+    if (!out.path.startsWith('/')) out.path = '/' + out.path;
+    if (out.path.length > 1) out.path = out.path.replace(/\/+$/, '');
+    if (out.fragmentMode === 'fnf') out.coreType = 'xray';
+    if (!out.fragmentFallbackDelay) out.fragmentFallbackDelay = '450ms';
+    SUB_BOOL_MAP.forEach(([domKey, prop]) => {
+        out[prop] = document.getElementById('sm-' + domKey).checked;
+    });
+    SUB_POOL_KEYS.forEach(k => {
+        out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
+    });
+    return out;
+}
+
+window.saveSubModal = () => {
+    const sub = collectSubFromModal();
+    if (!sub.genModes.length && !sub.extraServers.trim()) {
+        return toast('Select at least one generation mode or add extra servers', 'error');
+    }
+    if (sub.portsMode === 'custom' && !sub.customPortsTLS.length && !sub.customPortsNoTLS.length) {
+        return toast('Select at least one TLS or No-TLS port in Custom Ports', 'error');
+    }
+    if (sub.proxyAuthMode === 'custom' && !sub.proxyAuthToken) {
+        return toast('Generate or enter a Custom Subscription Token', 'error');
+    }
+    if (sub.proxyAuthMode === 'global' && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
+        return toast('Set a Global Proxy Secret Token in General & Security first', 'error');
+    }
+    const adminP = document.getElementById('cfg-adminPath').value.trim();
+    if (sub.path === adminP) return toast('Subscription path cannot match Admin Path', 'error');
+
+    const dup = state.subscriptions.findIndex((s, i) => i !== editingSubIdx && s.path === sub.path);
+    if (dup !== -1) toast('Warning: another profile also uses path ' + sub.path, 'info');
+
+    if (editingSubIdx === -1) state.subscriptions.push(sub);
+    else state.subscriptions[editingSubIdx] = sub;
+
+    markDirty(true);
+    updateCounts();
+    renderSubscriptions();
+    closeModal('sub-modal');
+};
+
+document.getElementById('btn-new-sub').onclick = () => openSubModal(-1);
+
+function syncNetworkAndSettingsToState() {
+    commitIpPoolTextareaToState();
+    state.domainsWorker = splitPoolEntries(document.getElementById('cfg-domainsWorker').value);
+    state.domainsPages = splitPoolEntries(document.getElementById('cfg-domainsPages').value);
+    state.alpnList = document.getElementById('cfg-alpnList').value.split(';').map(x => x.trim()).filter(Boolean);
+    state.fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
+    state.portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
+    state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
+    state.defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
+    state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+    state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
+    state.proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
+
+    renderIpPoolTextarea();
+    document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\n' : ', ');
+    document.getElementById('cfg-domainsPages').value = state.domainsPages.join(poolDisplayMode['cfg-domainsPages'] === 'lines' ? '\n' : ', ');
+    ['cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+}
+
+async function runPreview(sub) {
+    syncNetworkAndSettingsToState();
+    document.getElementById('pv-title').textContent = 'Preview: ' + sub.name + ' (' + sub.path + ')';
+    document.getElementById('pv-meta').textContent = 'Generating live output...';
+    document.getElementById('pv-output').value = '';
+    document.getElementById('pv-decoded-wrap').classList.add('hidden');
+    openModal('preview-modal');
+
+    try {
+        const res = await fetch(ADMIN_PATH + '/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ subscription: sub, draftConfig: state })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        document.getElementById('pv-meta').textContent = 'Generated ' + data.count + ' server node(s) · ' + (sub.coreType === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + sub.outputFormat;
+        document.getElementById('pv-output').value = data.output || '(empty output)';
+        if (sub.outputFormat === 'base64') {
+            document.getElementById('pv-decoded').value = data.plainText || '';
+            document.getElementById('pv-decoded-wrap').classList.remove('hidden');
+        }
+    } catch (e) {
+        document.getElementById('pv-meta').textContent = 'Error';
+        document.getElementById('pv-output').value = e.message;
+    }
+}
+
+window.previewSubscription = (idx) => runPreview(state.subscriptions[idx]);
+window.previewFromEditor = () => runPreview(collectSubFromModal());
+
+function renderNetworkAndSettings() {
+    renderIpPoolTextarea();
+    document.getElementById('cfg-domainsWorker').value = (state.domainsWorker || []).join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\n' : ', ');
+    document.getElementById('cfg-domainsPages').value = (state.domainsPages || []).join(poolDisplayMode['cfg-domainsPages'] === 'lines' ? '\n' : ', ');
+    document.getElementById('cfg-alpnList').value = (state.alpnList || []).join('; ');
+    document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
+    document.getElementById('cfg-defaultWebsite').value = state.defaultWebsite || '';
+    document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
+    document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
+    document.getElementById('cfg-proxyAuthToken').value = state.proxyAuthToken || '';
+
+    renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
+    renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
+    ['cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
+    renderPoolChips();
+    ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(updatePoolDedupeBadge);
+}
+
+const COMMON_ALPN_OPTIONS = ['http/1.1', 'h2', 'h3'];
+const COMMON_FP_OPTIONS = ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'];
+
+function renderPoolChips() {
+    const groups = [
+        ['cfg-alpnList', 'alpn-chips', ';', COMMON_ALPN_OPTIONS],
+        ['cfg-fpList', 'fp-chips', ',', COMMON_FP_OPTIONS]
+    ];
+    groups.forEach(([inputId, boxId, sep, options]) => {
+        const cur = document.getElementById(inputId).value.split(sep).map(x => x.trim().toLowerCase()).filter(Boolean);
+        const box = document.getElementById(boxId);
+        box.innerHTML = '';
+        options.forEach(opt => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'chip-btn mono' + (cur.includes(opt.toLowerCase()) ? ' active' : '');
+            b.textContent = opt;
+            b.onclick = () => togglePoolChip(inputId, sep, opt);
+            box.appendChild(b);
+        });
+    });
+}
+
+function togglePoolChip(inputId, sep, val) {
+    const inp = document.getElementById(inputId);
+    const list = inp.value.split(sep).map(x => x.trim()).filter(Boolean);
+    const idx = list.findIndex(x => x.toLowerCase() === val.toLowerCase());
+    if (idx !== -1) list.splice(idx, 1);
+    else list.push(val);
+    inp.value = list.join(sep === ';' ? '; ' : ', ');
+    markDirty(true);
+    renderPoolChips();
+}
+
+document.getElementById('cfg-enableProxyAuth').addEventListener('change', (e) => {
+    if (e.target.checked && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
+        document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
+    }
+    state.enableProxyAuth = e.target.checked;
+    markDirty(true);
+    updateCounts();
+    renderSubscriptions();
+});
+['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken'].forEach(id => {
+    document.getElementById(id).addEventListener('input', () => {
+        if (id === 'cfg-ipList') commitIpPoolTextareaToState();
+        if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) {
+            refreshExpandedHeight(id);
+            updatePoolDedupeBadge(id);
+        }
+        if (id === 'cfg-alpnList' || id === 'cfg-fpList') renderPoolChips();
+        markDirty(true);
+    });
+});
+
+async function loadConfig() {
+    const res = await fetch(ADMIN_PATH + '/config');
+    if (res.status === 401) {
+        showLogin();
+        return;
+    }
+    if (!res.ok) throw new Error('Failed to load config');
+    state = await res.json();
+    savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
+    applyStateToUi();
+    checkForUpdates(false);
+    loadBackups();
+    hydrateCustomServerGeoFromCache();
+}
+
+function applyStateToUi() {
+    document.getElementById('cfg-newPassword').value = '';
+    renderNetworkAndSettings();
+    updateCounts();
+    renderSubscriptions();
+    renderSources();
+    renderPresets();
+    markDirty(false);
+    renderGeoProviders();
+    populateQcSelects();
+}
+
+let qcResult = null;
+let qcActivePresetSub = null;
+
+function populateQcSelects() {
+    if (!state) return;
+    const pSel = document.getElementById('qc-preset-select');
+    const prevP = pSel.value;
+    pSel.innerHTML = '<option value="">Default Settings</option>';
+    (state.subscriptions || []).forEach((s, i) => {
+        const o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = 'From Sub: ' + s.name + ' (' + s.path + ')';
+        pSel.appendChild(o);
+    });
+    if (prevP && pSel.querySelector('option[value="' + prevP + '"]')) pSel.value = prevP;
+
+    const prevCs = document.getElementById('qc-fnfCsId').value || (state.csPresets?.[0]?.id || '');
+    const prevFm = document.getElementById('qc-fnfFmId').value || (state.fmPresets?.[0]?.id || '');
+    fillPresetSelects('qc-fnfCsId', 'qc-fnfFmId', prevCs, prevFm);
+    if (!document.getElementById('qc-customPortsTLS').children.length) {
+        renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, []);
+        renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, []);
+    }
+    syncQcOptionsVisibility();
+}
+
+function syncQcOptionsVisibility() {
+    const frag = document.getElementById('qc-fragmentMode').value;
+    const coreSel = document.getElementById('qc-coreType');
+    const isFnf = frag === 'fnf';
+    if (isFnf) coreSel.value = 'xray';
+    coreSel.disabled = isFnf;
+    document.getElementById('qc-fnf-cs-wrap').classList.toggle('hidden', !isFnf);
+    document.getElementById('qc-fnf-fm-wrap').classList.toggle('hidden', !isFnf);
+
+    const { customIp, customDom, customPorts } = syncPoolOverrideVisibility('qc');
+
+    const modes = document.querySelectorAll('#qc-genModes input:checked').length;
+    const fragMap = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Record Frag', fnf: 'F&F' };
+    const hasExtra = !!document.getElementById('qc-extraServers').value.trim();
+    const ov = [hasExtra ? 'Extra' : '', customIp ? 'Custom IPs' : '', customDom ? 'Custom Domains' : '', customPorts ? 'Custom Ports' : ''].filter(Boolean);
+    document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + modes + ' mode(s) · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
+}
+
+window.toggleQcOptions = () => {
+    const panel = document.getElementById('qc-opts-panel');
+    const hidden = panel.classList.toggle('hidden');
+    document.getElementById('qc-opts-btn').innerHTML = hidden ? 'Settings &#9662;' : 'Settings &#9652;';
+    if (!hidden) ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(resizeSubPoolBox);
+};
+
+document.getElementById('qc-fragmentMode').addEventListener('change', () => {
+    if (document.getElementById('qc-fragmentMode').value === 'fnf' && document.getElementById('qc-fpMode').value === 'random_list') {
+        document.getElementById('qc-fpMode').value = 'unsafe';
+    }
+    syncQcOptionsVisibility();
+});
+['qc-coreType', 'qc-fpMode', 'qc-alpnMode'].forEach(id => {
+    document.getElementById(id).addEventListener('change', syncQcOptionsVisibility);
+});
+document.getElementById('qc-extraServers').addEventListener('input', syncQcOptionsVisibility);
+bindPoolOverrideEvents('qc', syncQcOptionsVisibility);
+document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
+
+document.getElementById('qc-preset-select').addEventListener('change', (e) => {
+    const v = e.target.value;
+    if (v === '') {
+        qcActivePresetSub = null;
+        document.getElementById('qc-coreType').value = 'singbox';
+        document.getElementById('qc-fragmentMode').value = 'none';
+        document.getElementById('qc-fpMode').value = 'random_list';
+        document.getElementById('qc-alpnMode').value = 'random_list';
+        document.getElementById('qc-echConfig').value = '';
+        document.getElementById('qc-echDns').value = '';
+        document.getElementById('qc-extraServers').value = '';
+        document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
+        document.getElementById('qc-allowInsecure').checked = true;
+        document.getElementById('qc-randomizeSniPrefix').checked = true;
+        document.getElementById('qc-randomizeHeaders').checked = true;
+        document.getElementById('qc-autoFlag').checked = true;
+        document.getElementById('qc-dedupe').checked = true;
+        document.getElementById('qc-ipPoolMode').value = 'global';
+        document.getElementById('qc-customIpList').value = '';
+        document.getElementById('qc-domainsMode').value = 'global';
+        document.getElementById('qc-customDomainsWorker').value = '';
+        document.getElementById('qc-customDomainsPages').value = '';
+        document.getElementById('qc-portsMode').value = 'global';
+        renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, []);
+        renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, []);
+    } else {
+        const sub = state.subscriptions[parseInt(v, 10)];
+        if (!sub) return;
+        qcActivePresetSub = sub;
+        document.getElementById('qc-coreType').value = sub.coreType || 'singbox';
+        document.getElementById('qc-fragmentMode').value = sub.fragmentMode || 'none';
+        document.getElementById('qc-fnfCsId').value = sub.fnfCsId || '';
+        document.getElementById('qc-fnfFmId').value = sub.fnfFmId || '';
+        document.getElementById('qc-fpMode').value = ['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'random'].includes(sub.fpMode) ? sub.fpMode : 'random_list';
+        document.getElementById('qc-alpnMode').value = ['random_list', 'h3', 'h2', 'http/1.1', 'none'].includes(sub.alpnMode) ? sub.alpnMode : 'random_list';
+        document.getElementById('qc-echConfig').value = sub.echConfig || '';
+        document.getElementById('qc-echDns').value = sub.echDns || '';
+        document.getElementById('qc-extraServers').value = sub.extraServers || '';
+        document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
+        document.getElementById('qc-allowInsecure').checked = sub.allowInsecure !== false;
+        document.getElementById('qc-randomizeSniPrefix').checked = sub.randomizeSniPrefix !== false;
+        document.getElementById('qc-randomizeHeaders').checked = sub.randomizeHeaders !== false;
+        document.getElementById('qc-ipPoolMode').value = sub.ipPoolMode || 'global';
+        document.getElementById('qc-customIpList').value = (sub.customIpList || []).join(', ');
+        document.getElementById('qc-domainsMode').value = sub.domainsMode || 'global';
+        document.getElementById('qc-customDomainsWorker').value = (sub.customDomainsWorker || []).join(', ');
+        document.getElementById('qc-customDomainsPages').value = (sub.customDomainsPages || []).join(', ');
+        document.getElementById('qc-portsMode').value = sub.portsMode || 'global';
+        renderPortCheckboxes('qc-customPortsTLS', ALL_TLS_PORTS, sub.customPortsTLS || []);
+        renderPortCheckboxes('qc-customPortsNoTLS', ALL_NOTLS_PORTS, sub.customPortsNoTLS || []);
+    }
+    ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(id => document.getElementById(id).classList.remove('expanded'));
+    ['qc-expand-ip', 'qc-expand-worker', 'qc-expand-pages'].forEach(id => { document.getElementById(id).textContent = 'Expand'; });
+    syncQcOptionsVisibility();
+});
+
+window.clearQuickConvert = () => {
+    document.getElementById('qc-input').value = '';
+    document.getElementById('qc-results-card').classList.add('hidden');
+    qcResult = null;
+};
+
+window.runQuickConvert = async () => {
+    const rawInput = document.getElementById('qc-input').value.trim();
+    if (!rawInput) return toast('Paste at least one server link first', 'error');
+    const genModes = Array.from(document.querySelectorAll('#qc-genModes input:checked')).map(c => c.value);
+    const extraServers = document.getElementById('qc-extraServers').value;
+    if (!genModes.length && !extraServers.trim()) return toast('Select at least one generation mode or add extra servers', 'error');
+
+    syncNetworkAndSettingsToState();
+    const frag = document.getElementById('qc-fragmentMode').value;
+    const options = {
+        ...(qcActivePresetSub || {}),
+        extraServers,
+        coreType: frag === 'fnf' ? 'xray' : document.getElementById('qc-coreType').value,
+        fragmentMode: frag,
+        fnfCsId: document.getElementById('qc-fnfCsId').value,
+        fnfFmId: document.getElementById('qc-fnfFmId').value,
+        fpMode: document.getElementById('qc-fpMode').value,
+        alpnMode: document.getElementById('qc-alpnMode').value,
+        echConfig: document.getElementById('qc-echConfig').value.trim(),
+        echDns: document.getElementById('qc-echDns').value.trim(),
+        genModes,
+        allowInsecure: document.getElementById('qc-allowInsecure').checked,
+        randomizeSniPrefix: document.getElementById('qc-randomizeSniPrefix').checked,
+        randomizeHeaders: document.getElementById('qc-randomizeHeaders').checked,
+        autoFlag: document.getElementById('qc-autoFlag').checked,
+        dedupe: document.getElementById('qc-dedupe').checked,
+        ipPoolMode: document.getElementById('qc-ipPoolMode').value,
+        customIpList: splitPoolEntries(document.getElementById('qc-customIpList').value),
+        domainsMode: document.getElementById('qc-domainsMode').value,
+        customDomainsWorker: splitPoolEntries(document.getElementById('qc-customDomainsWorker').value),
+        customDomainsPages: splitPoolEntries(document.getElementById('qc-customDomainsPages').value),
+        portsMode: document.getElementById('qc-portsMode').value,
+        customPortsTLS: Array.from(document.querySelectorAll('#qc-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
+        customPortsNoTLS: Array.from(document.querySelectorAll('#qc-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
+    };
+    if (options.portsMode === 'custom' && !options.customPortsTLS.length && !options.customPortsNoTLS.length) {
+        return toast('Select at least one TLS or No-TLS port in Custom Ports', 'error');
+    }
+
+    const btn = document.getElementById('qc-run-btn');
+    btn.disabled = true; btn.textContent = 'Converting...';
+    try {
+        const callConvert = async () => {
+            const r = await fetch(ADMIN_PATH + '/convert', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ rawInput, options, draftConfig: state })
+            });
+            if (!r.ok) throw new Error(await r.text());
+            return r.json();
+        };
+        let data = await callConvert();
+        if (options.autoFlag && data.pendingGeoHosts?.length) {
+            const pending = data.pendingGeoHosts;
+            for (let i = 0; i < pending.length; i += 15) {
+                btn.textContent = 'Resolving GeoIP (' + Math.min(i + 15, pending.length) + '/' + pending.length + ')...';
+                await fetch(ADMIN_PATH + '/geo-lookup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ hosts: pending.slice(i, i + 15) })
+                }).catch(() => {});
+            }
+            btn.textContent = 'Finalizing...';
+            data = await callConvert();
+        }
+        qcResult = data;
+        renderQcResults(data);
+        if (!data.tunnelableCount) toast('No tunnelable WebSocket servers found in input', 'info');
+    } catch (e) {
+        toast('Convert error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = 'Filter & Convert';
+    }
+};
+
+function renderQcResults(data) {
+    const card = document.getElementById('qc-results-card');
+    card.classList.remove('hidden');
+    const parts = [data.convertedCount + ' converted from ' + data.tunnelableCount + ' tunnelable WS server(s)'];
+    if (data.fetchedSubsCount) parts.push(data.fetchedSubsCount + ' sub(s) fetched');
+    if (data.failedSubsCount) parts.push(data.failedSubsCount + ' sub(s) failed');
+    if (data.dedupedCount) parts.push(data.dedupedCount + ' duplicate(s) removed');
+    if (data.skippedCount) parts.push(data.skippedCount + ' non-WS/unsupported skipped');
+    document.getElementById('qc-stats').textContent = parts.join(' · ');
+    document.getElementById('qc-all-output').value = data.plainAll || '';
+
+    const list = document.getElementById('qc-items-list');
+    if (!data.items || !data.items.length) {
+        list.innerHTML = '<div class="empty-state">No tunnelable WebSocket servers could be converted. Only VMess, VLESS, and Trojan over WS can be relayed via Cloudflare.</div>';
+        return;
+    }
+    list.innerHTML = '';
+    data.items.forEach((item, idx) => {
+        const row = document.createElement('div');
+        row.className = 'qc-item';
+        const geoBtnLabel = item.geo?.flag ? item.geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
+        row.innerHTML =
+            '<div class="qc-item-info">' +
+                '<div class="qc-item-tag"></div>' +
+                '<div class="qc-item-meta">' +
+                    '<span class="badge badge-neutral">#' + (idx + 1) + '</span>' +
+                    '<span class="badge badge-primary">' + item.protocol.toUpperCase() + '</span>' +
+                    '<span class="badge ' + (item.tls ? 'badge-success' : 'badge-warning') + '">' + (item.tls ? 'TLS' : 'No-TLS') + '</span>' +
+                    '<span class="mono">' + escapeHtml(item.server + ':' + item.port) + '</span>' +
+                '</div>' +
+            '</div>' +
+            '<div class="qc-item-actions">' +
+                '<button class="btn btn-sm btn-icon qc-geo-btn" type="button" title="Server IP &amp; Country">' + geoBtnLabel + '</button>' +
+                '<button class="btn btn-sm btn-soft qc-copy-btn" type="button">Copy</button>' +
+                '<button class="btn btn-sm qc-b64-btn" type="button">Base64</button>' +
+                '<button class="btn btn-sm btn-icon qc-qr-btn" type="button" title="QR Code"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h3v3h-3v-3zm4 0h3v3h-3v-3zm-4 4h3v3h-3v-3zm4 0h3v3h-3v-3z"/></svg></button>' +
+            '</div>';
+        row.querySelector('.qc-item-tag').textContent = item.tag;
+        row.querySelector('.qc-geo-btn').onclick = async () => {
+            if (item.geo?.ip) return openGeoModal(item.tag, item.originHost, item.geo);
+            try {
+                const r = await fetch(ADMIN_PATH + '/geo-lookup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ hosts: [item.originHost] })
+                });
+                const d = await r.json();
+                item.geo = d.results?.[String(item.originHost || '').replace(/[\[\]]/g, '')] || null;
+                openGeoModal(item.tag, item.originHost, item.geo);
+            } catch (e) { toast('Geo lookup error: ' + e.message, 'error'); }
+        };
+        row.querySelector('.qc-copy-btn').onclick = () => copyText(item.plain);
+        row.querySelector('.qc-b64-btn').onclick = () => copyText(item.base64);
+        row.querySelector('.qc-qr-btn').onclick = () => openQrModal(item.tag, item.uri, item.protocol.toUpperCase() + ' · ' + item.server + ':' + item.port);
+        list.appendChild(row);
+    });
+}
+
+window.discardChanges = async () => {
+    if (!dirty || !savedSnapshot) return;
+    const ok = await confirmDelete('Discard Unsaved Changes', 'All unsaved edits across all tabs will be reverted to the last saved state.', '', 'Discard', 'warning');
+    if (!ok) return;
+    state = JSON.parse(savedSnapshot);
+    applyStateToUi();
+    toast('Unsaved changes discarded', 'info');
+};
+
+function escapeHtml(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function renderReleaseNotes(md) {
+    const text = escapeHtml(md || 'No release notes provided.');
+    const lines = text.split(/\r?\n/);
+    let html = '', inList = false;
+    lines.forEach(rawLine => {
+        const line = rawLine.trim();
+        const fmt = (s) => s
+            .replace(/\x60([^\x60]+)\x60/g, '<code>$1</code>')
+            .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+        if (/^#{1,3}\s+/.test(line)) {
+            if (inList) { html += '</ul>'; inList = false; }
+            html += '<h3>' + fmt(line.replace(/^#{1,3}\s+/, '')) + '</h3>';
+        } else if (/^[-*]\s+/.test(line)) {
+            if (!inList) { html += '<ul>'; inList = true; }
+            html += '<li>' + fmt(line.replace(/^[-*]\s+/, '')) + '</li>';
+        } else if (!line) {
+            if (inList) { html += '</ul>'; inList = false; }
+        } else {
+            if (inList) { html += '</ul>'; inList = false; }
+            html += '<p style="margin:4px 0;">' + fmt(line) + '</p>';
+        }
+    });
+    if (inList) html += '</ul>';
+    return html || '<p style="margin:0;">No release notes provided.</p>';
+}
+
+window.openUpdateModal = () => {
+    if (!latestUpdateInfo) return;
+    const d = latestUpdateInfo;
+    document.getElementById('upd-title').textContent = d.name || ('Update ' + d.tagName);
+    document.getElementById('upd-meta').textContent = d.updateAvailable ? 'A new release is available on GitHub' : 'You are on the latest release';
+    document.getElementById('upd-cur-ver').textContent = 'Current: ' + (d.currentVersion || APP_VERSION);
+    document.getElementById('upd-new-ver').textContent = 'Latest: ' + (d.tagName || APP_VERSION);
+    document.getElementById('upd-date').textContent = d.publishedAt ? ('Published: ' + d.publishedAt.slice(0, 10)) : '';
+    document.getElementById('upd-notes').innerHTML = renderReleaseNotes(d.body);
+    document.getElementById('upd-github-link').href = d.htmlUrl || (GITHUB_REPO_URL + '/releases/latest');
+
+    const assetsWrap = document.getElementById('upd-assets-wrap');
+    const assetsBox = document.getElementById('upd-assets');
+    assetsBox.innerHTML = '';
+    const safeAssets = (d.assets || []).filter(a => /^https:\/\//i.test(a.url || ''));
+    if (safeAssets.length) {
+        safeAssets.forEach(a => {
+            const link = document.createElement('a');
+            link.className = 'btn btn-sm btn-soft mono';
+            link.href = a.url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = a.name;
+            assetsBox.appendChild(link);
+        });
+        assetsWrap.classList.remove('hidden');
+    } else {
+        assetsWrap.classList.add('hidden');
+    }
+    openModal('update-modal');
+};
+
+window.checkForUpdates = async (manual = false) => {
+    const btn = document.getElementById('check-update-btn');
+    if (manual && btn) { btn.disabled = true; btn.textContent = 'Checking...'; }
+    try {
+        const res = await fetch(ADMIN_PATH + '/check-update' + (manual ? '?force=1' : ''));
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        if (data.tagName) latestUpdateInfo = data;
+
+        const badge = document.getElementById('update-badge-btn');
+        if (data.updateAvailable) {
+            document.getElementById('update-badge-tag').textContent = data.tagName;
+            badge.classList.remove('hidden');
+            if (!document.getElementById('update-modal').classList.contains('hidden')) openUpdateModal();
+            else if (manual) openUpdateModal();
+        } else {
+            badge.classList.add('hidden');
+            if (manual) {
+                if (data.rateLimited) toast('GitHub rate limit reached; try again later', 'info');
+                else if (data.error) toast('Update check failed: ' + data.error, 'error');
+                else toast('You are running the latest version (' + APP_VERSION + ')');
+            }
+        }
+    } catch (e) {
+        if (manual) toast('Update check error: ' + e.message, 'error');
+    } finally {
+        if (manual && btn) { btn.disabled = false; btn.textContent = 'Check for Updates'; }
+    }
+};
+
+async function saveAll() {
+    syncNetworkAndSettingsToState();
+    if (state.enableProxyAuth && !state.proxyAuthToken) {
+        return toast('Generate or enter a Global Proxy Secret Token before saving', 'error');
+    }
+    const payload = {
+        ...state,
+        customServers: (state.customServers || []).map(x => x.trim()).filter(Boolean),
+        defaultSublink: (state.defaultSublink || []).map(x => x.trim()).filter(Boolean)
+    };
+    const newPass = document.getElementById('cfg-newPassword').value.trim();
+    if (newPass) payload.newAdminPassword = newPass;
+
+    try {
+        const btn = document.getElementById('save-all-btn');
+        btn.textContent = 'Saving...';
+        btn.disabled = true;
+        const res = await fetch(ADMIN_PATH + '/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        state.customServers = payload.customServers;
+        state.defaultSublink = payload.defaultSublink;
+        savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
+        document.getElementById('cfg-newPassword').value = '';
+        updateCounts();
+        renderSources();
+        markDirty(false);
+        toast('All settings saved to Cloudflare KV!');
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
+            toast('Admin path changed. Redirecting...', 'info');
+            setTimeout(() => { location.pathname = data.adminPath; }, 900);
+        }
+    } catch (e) {
+        toast('Save error: ' + e.message, 'error');
+    } finally {
+        const btn = document.getElementById('save-all-btn');
+        btn.textContent = 'Save Changes';
+        btn.disabled = false;
+    }
+}
+document.getElementById('save-all-btn').onclick = saveAll;
+
+async function loadBackups() {
+    const el = document.getElementById('kv-backups-list');
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const list = await res.json();
+        renderBackups(list);
+    } catch {
+        el.innerHTML = '<div class="empty-state">Could not load KV snapshots.</div>';
+    }
+}
+
+function renderBackups(list) {
+    const el = document.getElementById('kv-backups-list');
+    if (!list || !list.length) {
+        el.innerHTML = '<div class="empty-state">No KV snapshots saved yet. Click <strong>+ Save Snapshot</strong> or use <strong>Export JSON</strong>.</div>';
+        return;
+    }
+    el.innerHTML = '';
+    list.forEach(bk => {
+        const row = document.createElement('div');
+        row.className = 'backup-row';
+        const dt = bk.createdAt ? bk.createdAt.slice(0, 16).replace('T', ' ') + ' UTC' : '';
+        const sm = bk.summary || {};
+        row.innerHTML =
+            '<div class="backup-info">' +
+                '<div class="backup-title"></div>' +
+                '<div class="backup-meta">' +
+                    '<span class="mono">' + dt + '</span>' +
+                    '<span class="badge badge-neutral">' + (sm.subs || 0) + ' Subs</span>' +
+                    '<span class="badge badge-neutral">' + (sm.sources || 0) + ' Sources</span>' +
+                    '<span class="badge badge-neutral">' + (sm.ips || 0) + ' IPs</span>' +
+                '</div>' +
+            '</div>' +
+            '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
+                '<button class="btn btn-sm btn-soft" type="button" onclick="restoreKvSnapshot(\'' + bk.id + '\', \'' + (bk.name || '').replace(/'/g, "\\'") + '\')">Restore</button>' +
+                '<button class="btn btn-sm" type="button" onclick="downloadKvSnapshot(\'' + bk.id + '\', \'' + (bk.name || 'backup').replace(/'/g, "\\'") + '\')">Download</button>' +
+                '<button class="btn btn-sm btn-danger" type="button" onclick="deleteKvSnapshot(\'' + bk.id + '\', \'' + (bk.name || '').replace(/'/g, "\\'") + '\')">&#10005;</button>' +
+            '</div>';
+        row.querySelector('.backup-title').textContent = bk.name || 'Snapshot';
+        el.appendChild(row);
+    });
+}
+
+window.createKvSnapshot = async () => {
+    syncNetworkAndSettingsToState();
+    const nameInp = document.getElementById('backup-name-input');
+    const btn = document.getElementById('create-snapshot-btn');
+    btn.disabled = true; btn.textContent = 'Saving...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: nameInp.value.trim(), draftConfig: state })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        nameInp.value = '';
+        toast('Snapshot saved to Cloudflare KV');
+        await loadBackups();
+    } catch (e) {
+        toast('Snapshot failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = '+ Save Snapshot';
+    }
+};
+
+window.restoreKvSnapshot = async (id, name) => {
+    const ok = await confirmDelete('Restore Snapshot', 'This will overwrite your current configuration and save immediately.', name || id, 'Restore', 'primary');
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups/restore', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        state = data.config;
+        savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
+        applyStateToUi();
+        toast('Configuration restored from snapshot!');
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
+            setTimeout(() => { location.pathname = data.adminPath; }, 900);
+        }
+    } catch (e) {
+        toast('Restore failed: ' + e.message, 'error');
+    }
+};
+
+window.downloadKvSnapshot = async (id, name) => {
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups/download?id=' + encodeURIComponent(id));
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const text = await res.text();
+        const blob = new Blob([text], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = (name || 'edgerelay-snapshot').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() + '.json';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    } catch (e) {
+        toast('Download failed: ' + e.message, 'error');
+    }
+};
+
+window.deleteKvSnapshot = async (id, name) => {
+    const ok = await confirmDelete('Delete KV Snapshot', 'Permanently delete this stored snapshot?', name || id);
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/backups?id=' + encodeURIComponent(id), { method: 'DELETE' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        toast('Snapshot deleted');
+        await loadBackups();
+    } catch (e) {
+        toast('Delete failed: ' + e.message, 'error');
+    }
+};
+
+window.exportBackupFile = () => {
+    syncNetworkAndSettingsToState();
+    const { adminPassword, ...safeCfg } = state;
+    const bundle = { app: 'EdgeRelay', version: APP_VERSION, exportedAt: new Date().toISOString(), config: safeCfg };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'edgerelay-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('Backup JSON exported');
+};
+
+window.triggerImportBackup = () => {
+    const inp = document.getElementById('backup-file-input');
+    inp.value = '';
+    inp.click();
+};
+
+document.getElementById('backup-file-input').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+        const parsed = JSON.parse(await file.text());
+        const cfg = parsed?.config && typeof parsed.config === 'object' ? parsed.config : parsed;
+        if (!cfg || typeof cfg !== 'object' || (!Array.isArray(cfg.subscriptions) && !Array.isArray(cfg.ipList) && !Array.isArray(cfg.customServers))) {
+            throw new Error('Invalid EdgeRelay backup JSON file');
+        }
+        const summary = (cfg.subscriptions || []).length + ' Subs · ' + ((cfg.customServers || []).length + (cfg.defaultSublink || []).length) + ' Sources · ' + (cfg.ipList || []).length + ' IPs';
+        const ok = await confirmDelete('Import Backup File', 'Restore configuration from "' + file.name + '" and save to Cloudflare KV?', summary, 'Import & Save', 'primary');
+        if (!ok) return;
+
+        const { adminPassword, newAdminPassword, ...safeImport } = cfg;
+        const res = await fetch(ADMIN_PATH + '/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(safeImport)
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        await loadConfig();
+        toast('Backup imported and saved!');
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
+            setTimeout(() => { location.pathname = data.adminPath; }, 900);
+        }
+    } catch (err) {
+        toast('Import error: ' + err.message, 'error');
+    }
+});
+
+document.getElementById('clear-cache-btn').onclick = async () => {
+    const ok = await confirmDelete(
+        'Clear Subscription Cache',
+        'All cached external subscription responses will be cleared and fetched fresh on the next request.',
+        'KV Cache Prefix: sub_cache:*',
+        'Clear Cache',
+        'primary'
+    );
+    if (!ok) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/clear-cache', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Error');
+        toast('Cleared ' + data.cleared + ' cached subscription(s)');
+    } catch (e) {
+        toast('Error clearing cache: ' + e.message, 'error');
+    }
+};
+
+function showLogin() {
+    document.getElementById('app-view').classList.add('hidden');
+    document.getElementById('login-view').classList.remove('hidden');
+}
+
+function showApp() {
+    document.getElementById('login-view').classList.add('hidden');
+    document.getElementById('app-view').classList.remove('hidden');
+}
+
+async function doLogin() {
+    const pw = document.getElementById('login-password').value;
+    try {
+        const res = await fetch(ADMIN_PATH + '/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: pw })
+        });
+        if (!res.ok) throw new Error('Invalid password');
+        document.getElementById('login-password').value = '';
+        showApp();
+        await loadConfig();
+    } catch (e) {
+        toast(e.message, 'error');
+    }
+}
+document.getElementById('login-btn').onclick = doLogin;
+document.getElementById('login-password').addEventListener('keypress', e => { if (e.key === 'Enter') doLogin(); });
+
+document.getElementById('logout-btn').onclick = async () => {
+    await fetch(ADMIN_PATH + '/logout', { method: 'POST' });
+    state = null;
+    showLogin();
+};
+
+window.addEventListener('beforeunload', (e) => {
+    if (dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+(async function init() {
+    try {
+        const res = await fetch(ADMIN_PATH + '/session');
+        const data = await res.json();
+        if (data.authenticated) {
+            showApp();
+            await loadConfig();
+        } else {
+            showLogin();
+        }
+    } catch {
+        showLogin();
+    }
+})();

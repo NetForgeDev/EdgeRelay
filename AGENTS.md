@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v1.9.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v1.9.1)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -10,9 +10,22 @@ It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** bac
 ---
 
 ## 1. Repository Structure
-- `worker.js` — Entire Worker backend + embedded HTML/CSS/JS Admin Panel (must remain a single self-contained file for direct Workers deployment and Pages `_worker.js` packaging).
+Source code is organized modularly under `src/` and compiled into a single self-contained `worker.js` (plus `_worker.zip`) using the stdlib-only Python builder `build.py` (no Node.js / npm required):
+- `src/config.js` — License header, constants (`APP_VERSION`, `GITHUB_REPO_URL`), `DEFAULT_CONFIG`, `DEFAULT_GEO_PROVIDERS`, `BASE_SUB_DEFAULTS`, normalization, `migrateLegacyConfig`, `getConfig`.
+- `src/utils.js` — `Base64`, IPv4/IPv6/CIDR helpers, `addressSelector`, `fetchWithTimeout`, version & URL helpers.
+- `src/crypto.js` — Admin HMAC-SHA256 cookie auth (`signHmac`, `createSessionCookie`, `isAuthenticated`) & Stealth Base62 proxy token (`bytesToBase62`, `base62ToBytes`, `hmacKeyCache`, `resolveWsPathPrefix`, `verifyWsSegment`).
+- `src/parsers.js` — `cleanParsedServer`, `decodeUriConfig`, `extractOutboundFromJson`, `parseConfigSource`.
+- `src/geoip.js` — Cloudflare DoH, GeoIP provider chain, `lookupGeoBatch` with 50-subrequest budget protection.
+- `src/generator.js` — Sing-box / Xray / F&F / ECH builders, `generateServerVariants`, `formatVariantsOutput`, `buildSubscriptionContent`, `handleSubscriptionRequest`.
+- `src/proxy.js` — `handleWebSocketProxy` (pure `fetch()` WebSocket reverse proxy with 5-min `PROXY_CACHE_TTL` + 30s `FORCE_REFRESH_COOLDOWN`).
+- `src/admin-api.js` — `handleAdminPanel` (all Admin Panel REST API routes).
+- `src/index.js` — `export default { async fetch(...) }` top-level request router.
+- `src/ui/` — Pure, unescaped Admin Panel UI sources: `panel.html`, `styles.css`, `qr.js` (offline ISO/IEC 18004 SVG QR engine), `app.js`.
+- `build.py` — Standalone Python 3 stdlib-only builder & unpacker (`auto-py-to-exe --onefile` compatible). Injects `src/ui/*` into `getAdminPanelHtml` with automatic JS template literal escaping & validation, concatenates `src/*.js` in deterministic order with lightweight module/UI markers (`// @edgerelay-module: ...`, `// @edgerelay-ui`, `/* @edgerelay-start: ... */`), and outputs `worker.js` + `_worker.zip` (with `_worker.js` at archive root). Supports `python build.py --unpack` for lossless reverse extraction.
+- `split_worker.py` — Permanent future-proof unpacker (`auto-py-to-exe --onefile` compatible) that restores any `build.py`-generated `worker.js` back into `src/*` using embedded markers (supports `--out <dir>` and `--force`, safe across future modules and UI changes).
+- `worker.js` — Built single-file output kept committed at repo root so direct Cloudflare Workers copy-paste and Cloudflare Pages Git Integration (`mkdir -p dist && cp worker.js dist/_worker.js`) work without Node.js.
 - `assets/logo.svg` — Official **Edge Bridge** vector emblem.
-- `.github/workflows/release.yml` — Automated release on `v*` tag push: copies `worker.js` → `_worker.js`, zips `_worker.js` into `_worker.zip` (for Cloudflare Pages Direct Upload), extracts annotated tag notes via Python 3 (stripping `-----BEGIN (SSH|PGP|X509) SIGNATURE-----` even if concatenated without a trailing newline), and publishes `worker.js` + `_worker.zip`.
+- `.github/workflows/release.yml` — Automated release on `v*` tag push: runs `python3 build.py --ci` to produce `worker.js` + `_worker.zip`, extracts annotated tag notes via Python 3 (stripping `-----BEGIN (SSH|PGP|X509) SIGNATURE-----` even if concatenated without a trailing newline), and publishes `worker.js` + `_worker.zip`.
 - `README.md`, `README.fa.md`, `LICENSE` (GNU AGPL-3.0).
 
 ---
@@ -43,7 +56,7 @@ Requests are routed strictly in this order:
 
 ---
 
-## 4. Core Backend Subsystems (`worker.js`)
+## 4. Core Backend Subsystems (`src/*.js` → `worker.js`)
 - **Config Normalization & Migration:** `BASE_SUB_DEFAULTS`, `DEFAULT_GEO_PROVIDERS`, `DEFAULT_CONFIG`, `normalizeSubscription`, `normalizeGeoProvider`, `migrateLegacyConfig`, `toStrArray`, `toPortArray`.
 - **Stealth Base62 Proxy Access Token (DPI-Resistant):**
   - Functions: `bytesToBase62`, `base62ToBytes`, `subScopeTagBytes`, `getWsHmacKey`, `computeWsHmac8`, `resolveWsPathPrefix`, `verifyWsSegment`.
@@ -61,7 +74,7 @@ Requests are routed strictly in this order:
 
 ---
 
-## 5. Admin Panel UI Architecture (`getAdminPanelHtml`)
+## 5. Admin Panel UI Architecture (`src/ui/*` → `getAdminPanelHtml`)
 Six top-level tabs:
 1. **Subscriptions:** Search bar, profile cards (Copy URL with `#Name`, offline QR Code modal, Live Preview, Duplicate, Delete), rich modal editor with selective source picker (`#source-picker-modal`, matched by entry string not index), Fragment/F&F method, ECH+DNS, Proxy Access Token, Random Path generator, and Network & Pools Override.
 2. **Quick Convert:** Universal input (URIs, Base64, Sing-box/Xray JSON, up to 15 `http/https` subLinks), visible `Auto Country Flag` toggle (default ON), collapsible Settings (`Remove Duplicates`, `Extra Servers`, Network & Pools Override, load preset from any Subscription), automatic 15-host GeoIP chunk hydration, bulk & per-item Copy/Base64/QR/Geo Inspect.
@@ -79,16 +92,14 @@ Other built-in UI components:
 ---
 
 ## 6. Strict Engineering & Editing Constraints (DO NOT VIOLATE)
-1. **Single-File & Zero-CDN:** Keep everything inside `worker.js`. NEVER add external CSS, JS, fonts, or external QR APIs.
-2. **Template Literal Escaping (CRITICAL):** `getAdminPanelHtml` returns a server-side backtick template literal `` `...` ``:
-   - NEVER use `${...}` inside client `<script>` (use `+` concatenation).
-   - NEVER use literal backticks `` ` `` inside client JS (use `\x60`).
-   - ALWAYS double-escape backslashes in client strings/regexes (`\\n`, `\\r`, `\\\\`, `\\[`, `\\]`).
-3. **Schema Compatibility:** Any new config/subscription/provider field MUST be added to `DEFAULT_CONFIG`/`BASE_SUB_DEFAULTS`, normalized in `normalizeSubscription`/`normalizeGeoProvider`/`migrateLegacyConfig`, and included in `buildComparableSnapshot` if editable in UI.
-4. **Mobile & Cross-Browser Safety:** Preserve `overflow-x: clip`, `minmax(0, 1fr)`, `min-width: 0`, and `@media (max-width: 600px)` rules (`.item-row`, `.backup-row`, `.qc-item` — always place `@media` overrides *after* base `flex: 1 1 220px` rules so column flex-basis does not create vertical gaps). NEVER use `<linearGradient id="...">` inside inline HTML `<svg>` elements inside `.hidden` containers (WebKit bug — keep gradients on CSS `.auth-logo`/`.brand-icon`). Keep `<title>EdgeRelay</title>`.
-5. **Cloudflare Free-Tier Safety:** Never add per-connection KV reads/writes in `handleWebSocketProxy`; keep batch operations safely under the **50 subrequest/invocation** limit via client-side chunking (15 items/chunk) and consolidated KV maps.
-6. **Always Preserve Attribution:** Keep `Profile-Web-Page-Url` and `Support-Url` headers pointing to `GITHUB_REPO_URL` and keep the AGPL-3.0 header.
-7. **Keep `AGENTS.md` Synchronized:** Whenever routes, KV keys, UI architecture, version milestones, or critical constraints change, update `AGENTS.md` alongside the code changes.
+1. **Modular Source → Single-File Output & Zero-CDN:** Edit modular source files under `src/` and ALWAYS rebuild `worker.js` via `python build.py` (or `build.exe`). Keep `build.py` 100% Python stdlib-only (no Node.js/npm/pip dependencies). NEVER add external CSS, JS, fonts, or external QR APIs.
+2. **Pure UI Sources & Build-Time Template Escaping:** Edit `src/ui/panel.html`, `src/ui/styles.css`, `src/ui/qr.js`, and `src/ui/app.js` as standard HTML/CSS/JS (no manual double-escaping needed). `build.py` automatically escapes `\`, `` ` ``, and `${` and substitutes the explicit runtime tokens (`{{APP_VERSION}}`, `__ADMIN_PATH__`, `__APP_VERSION__`, `__GITHUB_REPO_URL__`, `__ALL_TLS_PORTS__`, `__ALL_NOTLS_PORTS__`), failing the build if any unescaped backtick or unexpected `${...}` leaks.
+3. **No Direct Outbound TCP Sockets:** NEVER add `import { connect } from 'cloudflare:sockets'` — EdgeRelay MUST remain a pure `fetch()` WebSocket reverse proxy.
+4. **Schema Compatibility:** Any new config/subscription/provider field MUST be added to `DEFAULT_CONFIG`/`BASE_SUB_DEFAULTS`, normalized in `normalizeSubscription`/`normalizeGeoProvider`/`migrateLegacyConfig`, and included in `buildComparableSnapshot` if editable in UI.
+5. **Mobile & Cross-Browser Safety:** Preserve `overflow-x: clip`, `minmax(0, 1fr)`, `min-width: 0`, and `@media (max-width: 600px)` rules (`.item-row`, `.backup-row`, `.qc-item` — always place `@media` overrides *after* base `flex: 1 1 220px` rules so column flex-basis does not create vertical gaps). NEVER use `<linearGradient id="...">` inside inline HTML `<svg>` elements inside `.hidden` containers (WebKit bug — keep gradients on CSS `.auth-logo`/`.brand-icon`). Keep `<title>EdgeRelay</title>`.
+6. **Cloudflare Free-Tier Safety:** Never add per-connection KV reads/writes in `handleWebSocketProxy`; keep batch operations safely under the **50 subrequest/invocation** limit via client-side chunking (15 items/chunk) and consolidated KV maps.
+7. **Always Preserve Attribution:** Keep `Profile-Web-Page-Url` and `Support-Url` headers pointing to `GITHUB_REPO_URL` and keep the AGPL-3.0 header.
+8. **Keep `AGENTS.md` Synchronized:** Whenever routes, KV keys, UI architecture, version milestones, or critical constraints change, update `AGENTS.md` alongside the code changes.
 
 ---
 

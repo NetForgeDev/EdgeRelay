@@ -1,0 +1,519 @@
+function buildSingboxDnsBlock(dnsUrl, mode) {
+    const clean = normalizeDnsUrl(dnsUrl);
+    if (!clean || mode === 'outbound_only') return null;
+
+    if (mode === 'legacy') {
+        const isPlainIp = isIpv4(clean.replace(/^udp:\/\//i, '').split(':')[0]);
+        const servers = [{ tag: 'ech-dns', address: clean, detour: 'direct' }];
+        if (clean !== 'local' && !isPlainIp && !clean.includes('1.1.1.1') && !clean.includes('8.8.8.8')) {
+            servers[0].address_resolver = 'bootstrap-dns';
+            servers.push({ tag: 'bootstrap-dns', address: 'udp://1.1.1.1', detour: 'direct' });
+        }
+        return { servers };
+    }
+
+    if (clean === 'local') {
+        return { servers: [{ type: 'local', tag: 'ech-dns' }] };
+    }
+
+    let scheme = 'udp', host = clean, port = null, path = '';
+    try {
+        const u = new URL(clean);
+        scheme = u.protocol.replace(':', '').toLowerCase();
+        host = u.hostname.replace(/[\[\]]/g, '');
+        port = u.port ? parseInt(u.port, 10) : null;
+        path = u.pathname && u.pathname !== '/' ? u.pathname : '';
+    } catch {
+        const m = clean.match(/^([a-z0-9]+):\/\/(.+)$/i);
+        if (m) {
+            scheme = m[1].toLowerCase();
+            host = m[2].split('/')[0];
+        }
+    }
+
+    const supportedTypes = ['udp', 'tcp', 'tls', 'https', 'h3', 'quic'];
+    const type = supportedTypes.includes(scheme) ? scheme : 'udp';
+    const srv = { type, tag: 'ech-dns', server: host };
+    if (port) srv.server_port = port;
+    if (type === 'https' || type === 'h3') {
+        srv.path = path || '/dns-query';
+    }
+
+    const servers = [srv];
+    if (host && !isIpv4(host) && !isIpv6(host)) {
+        srv.domain_resolver = 'bootstrap-dns';
+        servers.push({ type: 'udp', tag: 'bootstrap-dns', server: '1.1.1.1', server_port: 53 });
+    }
+    return { servers };
+}
+
+function generateDpiBypassHeaders() {
+    const randPlatform = PLATFORMS[Math.floor(Math.random() * PLATFORMS.length)];
+    const chromeVer = Math.floor(Math.random() * 10) + 120;
+    const rIp = Array.from({ length: 4 }, () => Math.floor(Math.random() * 256)).join('.');
+    const pool = [
+        { "Sec-CH-UA": `Not_A Brand;v=8, Chromium;v=${chromeVer}, Google Chrome;v=${chromeVer}` },
+        { "Sec-CH-UA-Mobile": ['Android', 'iOS'].includes(randPlatform) ? '?1' : '?0' },
+        { "Sec-CH-UA-Platform": randPlatform },
+        { "X-Real-IP": rIp },
+        { "X-Forwarded-Proto": "https" },
+        { "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0" },
+        { "Pragma": "no-cache" },
+        { "Sec-Fetch-Dest": "empty" },
+        { "Sec-Fetch-Mode": "websocket" },
+        { "Sec-Fetch-Site": "same-origin" },
+        { "DNT": "1" }
+    ];
+    const headers = {};
+    const count = Math.floor(Math.random() * 3) + 2;
+    const indices = new Set();
+    while (indices.size < count) indices.add(Math.floor(Math.random() * pool.length));
+    indices.forEach(idx => Object.assign(headers, pool[idx]));
+    return headers;
+}
+
+function resolveFingerprint(sub, config) {
+    if (sub.fpMode === 'unsafe') return 'unsafe';
+    if (sub.fpMode === 'none') return 'none';
+    if (sub.fpMode === 'omit') return '';
+    if (sub.fpMode === 'custom') return cleanStr(sub.fpCustom);
+    if (sub.fpMode && sub.fpMode !== 'random_list') return sub.fpMode;
+    const pool = config.fpList?.length ? config.fpList : DEFAULT_CONFIG.fpList;
+    return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function resolveAlpn(sub, config) {
+    if (sub.alpnMode === 'none') return '';
+    if (sub.alpnMode === 'custom') return cleanStr(sub.alpnCustom);
+    if (sub.alpnMode && sub.alpnMode !== 'random_list') return sub.alpnMode;
+    const pool = config.alpnList?.length ? config.alpnList : DEFAULT_CONFIG.alpnList;
+    return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function buildServerDescriptor({
+    serverType, tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
+    fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
+    insecure, packetEncoding, earlyDataLength, earlyDataName,
+    randomizeHeaders, headerKey, headerValue, echDomain, echDns, echSingboxMode
+}) {
+    const headers = {};
+    if (cleanStr(host)) headers["Host"] = host.trim();
+    if (randomizeHeaders) {
+        Object.assign(headers, generateDpiBypassHeaders());
+    } else if (headerKey?.trim() && headerValue?.trim()) {
+        headers[headerKey.trim()] = headerValue.trim();
+    }
+    return {
+        serverType, tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
+        fingerprint, alpn, fragmentMode, fragmentFallbackDelay,
+        fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
+        insecure: !!insecure, packetEncoding,
+        earlyDataLength, earlyDataName,
+        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern',
+        headers
+    };
+}
+
+function toSingboxOutbound(v, hasDnsBlock = false) {
+    const outbound = {
+        type: v.serverType,
+        tag: v.tag,
+        server: v.server.replace(/[\[\]]/g, ''),
+        server_port: v.port
+    };
+
+    if (v.serverType === 'trojan') outbound.password = v.uuidOrPassword;
+    else {
+        outbound.uuid = v.uuidOrPassword;
+        if (v.serverType === 'vmess') outbound.security = 'auto';
+        if (v.packetEncoding && v.packetEncoding !== 'none') outbound.packet_encoding = v.packetEncoding;
+    }
+
+    if (v.tlsEnabled) {
+        outbound.tls = {
+            enabled: true,
+            server_name: v.sni,
+            insecure: v.insecure
+        };
+        if (v.fingerprint && !['none', 'unsafe'].includes(v.fingerprint)) {
+            outbound.tls.utls = { enabled: true, fingerprint: v.fingerprint };
+        }
+        if (v.alpn) outbound.tls.alpn = [v.alpn];
+        if (v.fragmentMode === 'tls_fragment') {
+            outbound.tls.fragment = true;
+            outbound.tls.fragment_fallback_delay = v.fragmentFallbackDelay;
+        } else if (v.fragmentMode === 'tls_record_fragment') {
+            outbound.tls.record_fragment = true;
+        }
+
+        if (v.echDomain || v.echDns) {
+            const echObj = { enabled: true };
+            if (v.echDomain) {
+                if (v.echDomain.includes('BEGIN ECH CONFIGS')) {
+                    echObj.config = v.echDomain.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                } else if (isStaticEchPayload(v.echDomain)) {
+                    echObj.config = ['-----BEGIN ECH CONFIGS-----', v.echDomain, '-----END ECH CONFIGS-----'];
+                } else {
+                    echObj.query_server_name = v.echDomain;
+                }
+            }
+            outbound.tls.ech = echObj;
+            if (hasDnsBlock && v.echSingboxMode === 'modern') {
+                outbound.domain_resolver = 'ech-dns';
+            }
+        }
+    }
+
+    outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
+    if (v.earlyDataLength) {
+        const ed = parseInt(v.earlyDataLength, 10);
+        if (ed > 0) outbound.transport.max_early_data = ed;
+    }
+    if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
+    return outbound;
+}
+
+function buildXrayEchValue(v) {
+    const dom = cleanStr(v.echDomain);
+    const dns = normalizeDnsUrl(v.echDns);
+    if (!dom && !dns) return '';
+    if (isStaticEchPayload(dom)) return dom.replace(/-----BEGIN ECH CONFIGS-----|-----END ECH CONFIGS-----|\s+/g, '');
+    if (dom && dns && dns !== 'local') return `${dom}+${dns}`;
+    if (dns && dns !== 'local') return dns;
+    if (dom) return `${dom}+udp://1.1.1.1`;
+    return '';
+}
+
+function buildXrayUriParams(v) {
+    const params = [];
+    params.push(`security=${v.tlsEnabled ? 'tls' : 'none'}`);
+    if (v.serverType === 'vless') params.push('encryption=none');
+    params.push('type=ws');
+    if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
+    params.push(`path=${encodeURIComponent(v.path)}`);
+
+    if (v.tlsEnabled) {
+        if (v.sni) params.push(`sni=${encodeURIComponent(v.sni)}`);
+        if (v.alpn) params.push(`alpn=${encodeURIComponent(v.alpn)}`);
+        if (v.fingerprint) params.push(`fp=${encodeURIComponent(v.fingerprint)}`);
+
+        if (v.fragmentMode === 'fnf') {
+            if (v.fnfCsValue) params.push(`cs=${encodeURIComponent(v.fnfCsValue)}`);
+            if (v.fnfFmValue) params.push(`fm=${encodeURIComponent(v.fnfFmValue)}`);
+        } else if (v.fragmentMode === 'tls_record_fragment') {
+            params.push('tls_record_fragment=true', 'record_fragment=1', 'recordFragment=1', 'fragment=100-200,10-20,tlshello');
+        } else if (v.fragmentMode === 'tls_fragment') {
+            params.push('tls_fragment=true', 'fragment=100-200,10-20,tlshello');
+            if (v.fragmentFallbackDelay) params.push(`fragment_fallback_delay=${encodeURIComponent(v.fragmentFallbackDelay)}`);
+        }
+
+        if (v.insecure) params.push('allowInsecure=1');
+        const echVal = buildXrayEchValue(v);
+        if (echVal) params.push(`ech=${encodeURIComponent(echVal)}`);
+    }
+
+    params.push('headerType=none');
+
+    if (v.headers) {
+        const hPairs = Object.entries(v.headers)
+            .filter(([k, val]) => k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '')
+            .map(([k, val]) => `${k}|${val}`);
+        if (hPairs.length) params.push(`headers=${encodeURIComponent(hPairs.join('|')).replace(/%7C/g, '|')}`);
+    }
+    if (v.earlyDataLength) {
+        params.push(`max_early_data=${encodeURIComponent(v.earlyDataLength)}`, `ed=${encodeURIComponent(v.earlyDataLength)}`, `early_data_length=${encodeURIComponent(v.earlyDataLength)}`);
+    }
+    if (v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
+    if (v.serverType === 'vless' && v.packetEncoding && v.packetEncoding !== 'none') {
+        params.push(`packetEncoding=${encodeURIComponent(v.packetEncoding)}`);
+    }
+    return params;
+}
+
+function toStandardUri(v) {
+    const formattedHost = formatHostForUri(v.server);
+    if (v.serverType === 'vless' || v.serverType === 'trojan') {
+        return `${v.serverType}://${encodeURIComponent(v.uuidOrPassword)}@${formattedHost}:${v.port}?${buildXrayUriParams(v).join('&')}#${encodeURIComponent(v.tag)}`;
+    }
+    if (v.serverType === 'vmess') {
+        const vmessObj = {
+            v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
+            aid: 0, scy: "auto", net: "ws", type: "none", host: v.host || "", path: v.path || "/", tls: v.tlsEnabled ? "tls" : ""
+        };
+        if (v.tlsEnabled) {
+            if (v.sni) vmessObj.sni = v.sni;
+            if (v.fingerprint) vmessObj.fp = v.fingerprint;
+            if (v.alpn) vmessObj.alpn = v.alpn;
+            if (v.fragmentMode === 'fnf') {
+                if (v.fnfCsValue) vmessObj.cs = v.fnfCsValue;
+                if (v.fnfFmValue) vmessObj.fm = v.fnfFmValue;
+            } else if (v.fragmentMode === 'tls_record_fragment') {
+                vmessObj.tls_record_fragment = true; vmessObj.record_fragment = true; vmessObj.recordFragment = true; vmessObj.fragment = "100-200,10-20,tlshello";
+            } else if (v.fragmentMode === 'tls_fragment') {
+                vmessObj.tls_fragment = true; vmessObj.fragment = "100-200,10-20,tlshello";
+                if (v.fragmentFallbackDelay) vmessObj.fragment_fallback_delay = v.fragmentFallbackDelay;
+            }
+            const echVal = buildXrayEchValue(v);
+            if (echVal) vmessObj.ech = echVal;
+        }
+        if (v.packetEncoding && v.packetEncoding !== 'none') {
+            vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
+        }
+        if (v.earlyDataLength) {
+            const ed = parseInt(v.earlyDataLength, 10) || 2560;
+            vmessObj.max_early_data = ed; vmessObj.ed = ed; vmessObj.early_data_length = ed;
+        }
+        if (v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
+        if (v.headers) {
+            const extraH = Object.fromEntries(Object.entries(v.headers).filter(([k]) => k.toLowerCase() !== 'host'));
+            if (Object.keys(extraH).length) vmessObj.headers = extraH;
+        }
+        return 'vmess://' + Base64.encode(JSON.stringify(vmessObj));
+    }
+    return '';
+}
+
+async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
+    const variants = [];
+    const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
+    const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
+    let rawPath = `${addr}:${parsedServer.port}`;
+    if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
+    const encodedRawPath = Base64.encode(rawPath);
+    const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
+    const finalPath = `/${pathPrefix}/${encodedRawPath}`;
+
+    const useCustomDomains = sub.domainsMode === 'custom';
+    const rawWorkerDomains = useCustomDomains ? (sub.customDomainsWorker || []) : (config.domainsWorker || []);
+    const rawPagesDomains = useCustomDomains ? (sub.customDomainsPages || []) : (config.domainsPages || []);
+    const isSubPagesDomain = (d) => {
+        if (!d) return false;
+        const low = d.toLowerCase();
+        return low.endsWith('.pages.dev') || rawPagesDomains.some(p => p.toLowerCase() === low) || (!useCustomDomains && isPagesDomain(d, config));
+    };
+    const workerDomains = rawWorkerDomains.length ? rawWorkerDomains : (rawPagesDomains.length ? [] : [urlHostname]);
+    const safeWorkerDomains = rawWorkerDomains.filter(d => !isSubPagesDomain(d));
+    const hostNoTlsList = safeWorkerDomains.length ? safeWorkerDomains : (!rawPagesDomains.length && !isSubPagesDomain(urlHostname) ? [urlHostname] : []);
+    const randomHostNoTls = () => hostNoTlsList.length ? hostNoTlsList[Math.floor(Math.random() * hostNoTlsList.length)] : null;
+    const tlsDomains = [...workerDomains, ...rawPagesDomains];
+    const randomSni = () => tlsDomains.length ? tlsDomains[Math.floor(Math.random() * tlsDomains.length)] : urlHostname;
+    const randomDomain = () => domainList.length ? domainList[Math.floor(Math.random() * domainList.length)] : null;
+    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
+
+    const activeTlsPorts = sub.portsMode === 'custom' && sub.customPortsTLS?.length ? sub.customPortsTLS : config.portListTLS;
+    const activeNoTlsPorts = sub.portsMode === 'custom' && sub.customPortsNoTLS?.length ? sub.customPortsNoTLS : config.portListNoTLS;
+    const tlsPorts = activeTlsPorts?.length ? activeTlsPorts : [443];
+    const noTlsPorts = activeNoTlsPorts?.length ? activeNoTlsPorts : [80];
+
+    const activeModes = Array.isArray(sub.genModes) ? sub.genModes : [];
+    const gen = {
+        ipTls: activeModes.includes('ip_tls'), ipNoTls: activeModes.includes('ip_notls'),
+        ipv6Tls: activeModes.includes('ipv6_tls'), ipv6NoTls: activeModes.includes('ipv6_notls'),
+        domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
+    };
+    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
+
+    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled, customSni, customHost) => {
+        variants.push(buildServerDescriptor({
+            serverType,
+            tag: getFullName(tagSuffix),
+            server: serverAddr,
+            port: portNum,
+            uuidOrPassword: uuid,
+            tlsEnabled,
+            sni: tlsEnabled ? randomizeCase(customSni) : '',
+            host: customHost,
+            path: finalPath,
+            fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
+            alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
+            fragmentMode: sub.fragmentMode,
+            fragmentFallbackDelay: sub.fragmentFallbackDelay,
+            fnfCsValue: tlsEnabled ? fnfCsValue : '',
+            fnfFmValue: tlsEnabled ? fnfFmValue : '',
+            insecure: sub.allowInsecure,
+            packetEncoding: sub.packetEncoding,
+            earlyDataLength: sub.earlyDataLength,
+            earlyDataName: sub.earlyDataName,
+            randomizeHeaders: sub.randomizeHeaders,
+            headerKey: sub.headerKey,
+            headerValue: sub.headerValue,
+            echDomain: tlsEnabled ? sub.echConfig : '',
+            echDns: tlsEnabled ? sub.echDns : '',
+            echSingboxMode: sub.echSingboxMode
+        }));
+    };
+
+    if (gen.ipTls && ipv4List.length) {
+        const d = randomSni();
+        addVariant('[TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+    }
+    if (gen.ipNoTls && ipv4List.length) {
+        const h = randomHostNoTls();
+        if (h) addVariant('[No-TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    }
+    if (gen.ipv6Tls && ipv6List.length) {
+        const d = randomSni();
+        addVariant('[TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+    }
+    if (gen.ipv6NoTls && ipv6List.length) {
+        const h = randomHostNoTls();
+        if (h) addVariant('[No-TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    }
+    const domTls = randomDomain();
+    if (gen.domainTls && domTls) {
+        const d = randomSni();
+        addVariant('[TLS-Domain]', domTls, tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+    }
+    const domNoTls = randomDomain();
+    if (gen.domainNoTls && domNoTls) {
+        const h = randomHostNoTls();
+        if (h) addVariant('[No-TLS-Domain]', domNoTls, noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    }
+
+    if (sub.extraServers) {
+        for (const line of sub.extraServers.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
+            const parsed = parseServerAddressAndPort(line);
+            if (parsed) {
+                const d = randomSni();
+                addVariant(`[Extra-${formatShortAddress(parsed.addr)}]`, parsed.addr, parsed.port, true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+            }
+        }
+    }
+    return variants;
+}
+
+function formatVariantsOutput(allVariants, sub) {
+    const isSingbox = sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf';
+    let plainText = '', contentType = 'text/plain; charset=utf-8', hasDnsBlock = false;
+    if (isSingbox) {
+        const dnsBlock = buildSingboxDnsBlock(sub.echDns, sub.echSingboxMode);
+        hasDnsBlock = !!(dnsBlock && allVariants.some(v => v.tlsEnabled && (v.echDomain || v.echDns)));
+        const outbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
+        outbounds.push({ type: 'direct', tag: 'direct' });
+        plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
+        if (sub.outputFormat === 'plain') contentType = 'application/json; charset=utf-8';
+    } else {
+        plainText = allVariants.map(toStandardUri).join('\n');
+    }
+    return { isSingbox, hasDnsBlock, plainText, contentType };
+}
+
+function resolveSubResources(config, sub) {
+    const activeIpPool = sub.ipPoolMode === 'custom' ? (sub.customIpList || []) : (config.ipList || []);
+    return {
+        ipv4List: activeIpPool.filter(isIpv4),
+        ipv6List: activeIpPool.filter(isIpv6),
+        domainList: activeIpPool.filter(item => !isIpv4(item) && !isIpv6(item)),
+        fnfCsValue: sub.fragmentMode === 'fnf' && sub.fnfCsId ? (config.csPresets?.find(p => p.id === sub.fnfCsId)?.value || '') : '',
+        fnfFmValue: sub.fragmentMode === 'fnf' && sub.fnfFmId ? (config.fmPresets?.find(p => p.id === sub.fnfFmId)?.value || '') : ''
+    };
+}
+
+async function buildSubscriptionContent(request, env, ctx, config, sub) {
+    const allVariants = [];
+    const url = new URL(request.url);
+    const customSublink = url.searchParams.get('sublink');
+    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
+
+    if (sub.includeCustomServers && config.customServers?.length) {
+        const selSet = sub.customServerMode === 'selected' ? new Set((sub.selectedCustomServers || []).map(x => x.trim())) : null;
+        const activeCustom = selSet ? config.customServers.filter(s => selSet.has(s.trim())) : config.customServers;
+        let counter = 1;
+        for (const serverLink of activeCustom) {
+            try {
+                let parsed, type;
+                if (serverLink.startsWith('vmess://')) {
+                    parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
+                    type = 'vmess';
+                } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
+                    parsed = decodeUriConfig(serverLink);
+                    type = parsed.protocol;
+                } else continue;
+
+                if (!((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws'))) continue;
+
+                if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
+                else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
+
+                const variants = await generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
+                if (variants.length) { allVariants.push(...variants); counter++; }
+            } catch (e) { console.error('Error processing custom server:', e); }
+        }
+    }
+
+    if (sub.includeSubLinks || customSublink) {
+        const subSet = sub.subLinksMode === 'selected' ? new Set((sub.selectedSubLinks || []).map(x => x.trim())) : null;
+        const sublinksToFetch = sub.includeSubLinks
+            ? (subSet ? (config.defaultSublink || []).filter(s => subSet.has(s.trim())) : [...(config.defaultSublink || [])])
+            : [];
+        if (customSublink) sublinksToFetch.push(customSublink);
+
+        const fetchedResults = await Promise.all(sublinksToFetch.map(async (subLink) => {
+            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
+            try {
+                const cachedData = await env.KV.get(cacheKey);
+                if (cachedData) return { subLink, text: cachedData };
+            } catch {}
+
+            try {
+                const resp = await fetchWithTimeout(subLink, 2500);
+                if (!resp.ok) return null;
+                const text = await resp.text();
+                ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
+                return { subLink, text };
+            } catch { return null; }
+        }));
+
+        let subCounter = 1;
+        const seenServers = new Set();
+
+        for (const result of fetchedResults) {
+            if (!result) { subCounter++; continue; }
+            const { tunnelable } = parseConfigSource(result.text);
+            let serverCounter = 1;
+            for (const item of tunnelable) {
+                try {
+                    const { parsed, type } = item;
+
+                    const uuid = type === 'vmess' ? parsed.id : (type === 'trojan' ? parsed.password : parsed.id);
+                    const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+                    if (seenServers.has(dupKey)) continue;
+                    seenServers.add(dupKey);
+
+                    const prefix = `🔗 [${subCounter}/${serverCounter}]`;
+                    const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
+                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
+                    if (variants.length) { allVariants.push(...variants); serverCounter++; }
+                } catch (e) { console.error('Error processing config item:', e); }
+            }
+            subCounter++;
+        }
+    }
+
+    const { plainText, contentType } = formatVariantsOutput(allVariants, sub);
+
+    const output = sub.outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
+    return {
+        output,
+        plainText,
+        count: allVariants.length,
+        contentType: sub.outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
+    };
+}
+
+async function handleSubscriptionRequest(request, env, ctx, config, sub) {
+    const { output, contentType } = await buildSubscriptionContent(request, env, ctx, config, sub);
+    const profileName = cleanStr(sub.name) || 'EdgeRelay';
+    const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
+        || (sub.path || '').replace(/^\/+/, '').replace(/[^\x20-\x7E]/g, '')
+        || 'subscription';
+    return new Response(output, {
+        headers: {
+            'Content-Type': contentType,
+            'Profile-Title': 'base64:' + Base64.encode(profileName),
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`,
+            'Profile-Web-Page-Url': GITHUB_REPO_URL,
+            'Support-Url': GITHUB_REPO_URL
+        }
+    });
+}

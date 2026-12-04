@@ -1,9 +1,10 @@
+// @edgerelay-module: src/config.js
 /**
  * EdgeRelay — Cloudflare Workers & Pages WebSocket Relay & Subscription Engine
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.9.0';
+const APP_VERSION = 'v1.9.1';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -151,15 +152,6 @@ const DEFAULT_CONFIG = {
     ]
 };
 
-const Base64 = {
-    encode: (str) => btoa(encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (_, p) => String.fromCharCode('0x' + p))),
-    decode: (str) => {
-        let normalized = String(str).trim().replace(/-/g, '+').replace(/_/g, '/');
-        while (normalized.length % 4) normalized += '=';
-        return decodeURIComponent(atob(normalized).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
-    }
-};
-
 let cachedConfig = null, lastCacheFetch = 0, lastForceRefresh = 0;
 const CACHE_TTL = 30000;
 const PROXY_CACHE_TTL = 300000;
@@ -167,147 +159,6 @@ const FORCE_REFRESH_COOLDOWN = 30000;
 const PLATFORMS = ['Windows', 'macOS', 'Android', 'iOS', 'Linux'];
 const ALL_TLS_PORTS = [443, 8443, 2053, 2083, 2087, 2096];
 const ALL_NOTLS_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
-
-const isIpv4 = (str) => str ? /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/[0-9]{1,2})?$/.test(str.trim()) : false;
-const isIpv6 = (str) => {
-    if (!str) return false;
-    const clean = str.trim().replace(/[\[\]]/g, '').split('/')[0];
-    return clean.includes(':') && /^[0-9a-fA-F:]+$/.test(clean);
-};
-const isIpOrCidr = (str) => isIpv4(str) || isIpv6(str);
-const formatHostForUri = (addr) => !addr ? '' : (addr.includes(':') ? `[${addr.replace(/[\[\]]/g, '')}]` : addr);
-
-function formatShortAddress(addr) {
-    if (!addr) return '';
-    const clean = addr.trim().replace(/[\[\]]/g, '');
-    const parts = isIpv6(clean) ? clean.split(':').filter(Boolean) : (isIpv4(clean) ? clean.split('.') : null);
-    if (parts?.length >= 2) return `${parts[0]}...${parts[parts.length - 1]}`;
-    return clean.length > 12 ? `${clean.slice(0, 4)}...${clean.slice(-4)}` : clean;
-}
-
-function normalizePath(path, fallback = '/sub') {
-    let p = (path || fallback).trim();
-    if (!p.startsWith('/')) p = '/' + p;
-    if (p.length > 1) p = p.replace(/\/+$/, '');
-    return p;
-}
-
-function normalizeDnsUrl(dnsStr) {
-    let s = cleanStr(dnsStr);
-    if (!s) return '';
-    if (s.toLowerCase() === 'local') return 'local';
-    s = s.replace(/^(udp|tcp|tls|https|http|h3|h2c|quic|dhcp|rcode)\/\//i, '$1://');
-    if (!s.includes('://') && (isIpv4(s.split(':')[0]) || isIpv6(s.replace(/[\[\]]/g, '').split(':')[0]))) {
-        s = 'udp://' + s;
-    }
-    return s;
-}
-
-function splitEchInput(echConfigRaw, echDnsRaw) {
-    let domain = cleanStr(echConfigRaw);
-    let dns = normalizeDnsUrl(echDnsRaw);
-
-    if (domain && domain.includes('+') && !domain.includes('BEGIN ECH CONFIGS')) {
-        const plusIdx = domain.indexOf('+');
-        const left = domain.slice(0, plusIdx).trim();
-        const right = normalizeDnsUrl(domain.slice(plusIdx + 1));
-        domain = left;
-        if (!dns && right) dns = right;
-    } else if (domain && /^(udp|tcp|tls|https|h3|h2c|quic)(:\/\/|\/\/)/i.test(domain)) {
-        if (!dns) dns = normalizeDnsUrl(domain);
-        domain = '';
-    }
-    return { domain, dns };
-}
-
-function isStaticEchPayload(val) {
-    if (!val) return false;
-    if (val.includes('BEGIN ECH CONFIGS')) return true;
-    return /^[A-Za-z0-9+/=]{28,}$/.test(val) && !val.includes('.');
-}
-
-function buildSingboxDnsBlock(dnsUrl, mode) {
-    const clean = normalizeDnsUrl(dnsUrl);
-    if (!clean || mode === 'outbound_only') return null;
-
-    if (mode === 'legacy') {
-        const isPlainIp = isIpv4(clean.replace(/^udp:\/\//i, '').split(':')[0]);
-        const servers = [{ tag: 'ech-dns', address: clean, detour: 'direct' }];
-        if (clean !== 'local' && !isPlainIp && !clean.includes('1.1.1.1') && !clean.includes('8.8.8.8')) {
-            servers[0].address_resolver = 'bootstrap-dns';
-            servers.push({ tag: 'bootstrap-dns', address: 'udp://1.1.1.1', detour: 'direct' });
-        }
-        return { servers };
-    }
-
-    if (clean === 'local') {
-        return { servers: [{ type: 'local', tag: 'ech-dns' }] };
-    }
-
-    let scheme = 'udp', host = clean, port = null, path = '';
-    try {
-        const u = new URL(clean);
-        scheme = u.protocol.replace(':', '').toLowerCase();
-        host = u.hostname.replace(/[\[\]]/g, '');
-        port = u.port ? parseInt(u.port, 10) : null;
-        path = u.pathname && u.pathname !== '/' ? u.pathname : '';
-    } catch {
-        const m = clean.match(/^([a-z0-9]+):\/\/(.+)$/i);
-        if (m) {
-            scheme = m[1].toLowerCase();
-            host = m[2].split('/')[0];
-        }
-    }
-
-    const supportedTypes = ['udp', 'tcp', 'tls', 'https', 'h3', 'quic'];
-    const type = supportedTypes.includes(scheme) ? scheme : 'udp';
-    const srv = { type, tag: 'ech-dns', server: host };
-    if (port) srv.server_port = port;
-    if (type === 'https' || type === 'h3') {
-        srv.path = path || '/dns-query';
-    }
-
-    const servers = [srv];
-    if (host && !isIpv4(host) && !isIpv6(host)) {
-        srv.domain_resolver = 'bootstrap-dns';
-        servers.push({ type: 'udp', tag: 'bootstrap-dns', server: '1.1.1.1', server_port: 53 });
-    }
-    return { servers };
-}
-
-function parseServerAddressAndPort(line) {
-    if (!line?.trim()) return null;
-    line = line.trim();
-    if (line.startsWith('[')) {
-        const closeB = line.indexOf(']');
-        if (closeB !== -1) {
-            const addr = line.substring(1, closeB).trim();
-            const port = parseInt(line.substring(closeB + 1).replace(/^:/, '').trim(), 10);
-            if (port > 0 && port <= 65535) return { addr, port };
-        }
-    }
-    const lastColon = line.lastIndexOf(':');
-    if (lastColon !== -1) {
-        const addr = line.substring(0, lastColon).trim().replace(/[\[\]]/g, '');
-        const port = parseInt(line.substring(lastColon + 1).trim(), 10);
-        if (port > 0 && port <= 65535) return { addr, port };
-    }
-    return null;
-}
-
-function generateRandomToken(len = 8) {
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    return Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-}
-
-const randomizeCase = (str) => (str || '').split('').map(c => Math.random() < 0.5 ? c.toUpperCase() : c.toLowerCase()).join('');
-
-function randomizeSubdomain(domain) {
-    if (!domain || isIpOrCidr(domain)) return domain;
-    const parts = domain.split('.');
-    parts[0] = generateRandomToken(Math.floor(Math.random() * 11) + 8).toLowerCase();
-    return parts.join('.');
-}
 
 function migrateOldMode(mode) {
     const map = {
@@ -317,143 +168,6 @@ function migrateOldMode(mode) {
     };
     return map[mode] || ['ip_tls'];
 }
-
-const isPagesDomain = (domain, cfg) => {
-    if (!domain) return false;
-    const d = domain.toLowerCase();
-    return d.endsWith('.pages.dev') || !!cfg.domainsPages?.some(p => p.toLowerCase() === d);
-};
-
-const cleanStr = (val) => {
-    if (val === null || val === undefined) return '';
-    const s = String(val).trim();
-    return (s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') ? '' : s;
-};
-
-function cleanParsedServer(obj) {
-    if (!obj) return obj;
-    ['host', 'add', 'sni', 'path', 'ps', 'address', 'password', 'name'].forEach(k => {
-        if (obj[k] !== undefined) obj[k] = cleanStr(obj[k]);
-    });
-    return obj;
-}
-
-function decodeUriConfig(conf) {
-    const proto = conf.startsWith('trojan://') ? 'trojan' : 'vless';
-    const raw = conf.replace(`${proto}://`, '');
-    const [mainPart, afterQ] = raw.split('?');
-    const [queryPart, hashPart] = (afterQ || '').split('#');
-    const atIdx = mainPart.indexOf('@');
-    const cred = atIdx !== -1 ? mainPart.substring(0, atIdx) : '';
-    const hostPort = atIdx !== -1 ? mainPart.substring(atIdx + 1) : mainPart;
-    const parsedAddr = parseServerAddressAndPort(hostPort);
-
-    const result = {
-        protocol: proto,
-        name: hashPart ? decodeURIComponent(hashPart) : '',
-        id: proto === 'trojan' ? decodeURIComponent(cred) : cred,
-        password: proto === 'trojan' ? decodeURIComponent(cred) : '',
-        add: parsedAddr ? parsedAddr.addr : hostPort.replace(/[\[\]]/g, ''),
-        port: parsedAddr ? String(parsedAddr.port) : ''
-    };
-
-    if (queryPart) {
-        new URLSearchParams(queryPart).forEach((val, key) => {
-            result[key] = key === 'path' ? decodeURIComponent(val) : val;
-            if (key === 'security' || key === 'tls') result.tls = (val === 'tls' || val === '1');
-        });
-    }
-    result.address = result.add;
-    return cleanParsedServer(result);
-}
-
-const addressSelector = {
-    select(ipOrRangeOrDomain) {
-        if (!ipOrRangeOrDomain) return null;
-        const trimmed = ipOrRangeOrDomain.trim();
-
-        if (isIpv4(trimmed)) {
-            if (trimmed.includes('/')) {
-                const [subnet, maskStr] = trimmed.split('/');
-                const mask = parseInt(maskStr, 10);
-                if (isNaN(mask) || mask < 0 || mask > 32) return subnet;
-                const subnetLon = this.ip2lon(subnet);
-                const numHosts = Math.pow(2, 32 - mask);
-                let offset = Math.floor(Math.random() * numHosts);
-                if (mask < 32 && numHosts > 2) offset = Math.max(1, Math.min(numHosts - 2, offset));
-                return this.lon2ip(subnetLon | offset);
-            }
-            return trimmed;
-        }
-
-        if (isIpv6(trimmed)) {
-            const cleanV6 = trimmed.replace(/[\[\]]/g, '');
-            if (cleanV6.includes('/')) {
-                const [subnetStr, maskStr] = cleanV6.split('/');
-                const mask = parseInt(maskStr, 10);
-                if (isNaN(mask) || mask < 0 || mask > 128) return subnetStr;
-                const subnetBigInt = this.ipv6ToBigInt(subnetStr);
-                if (subnetBigInt === null) return subnetStr;
-
-                const hostBits = 128 - mask;
-                if (hostBits === 0) return this.bigIntToIpv6(subnetBigInt);
-
-                const networkMask = ((1n << BigInt(mask)) - 1n) << BigInt(hostBits);
-                const offset = this.randomBigInt(hostBits);
-                return this.bigIntToIpv6((subnetBigInt & networkMask) | offset);
-            }
-            return cleanV6;
-        }
-        return trimmed;
-    },
-
-    ip2lon: (addr) => addr.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0,
-    lon2ip: (lon) => [lon >>> 24, (lon >> 16) & 255, (lon >> 8) & 255, lon & 255].join('.'),
-
-    ipv6ToBigInt(ipStr) {
-        const clean = ipStr.trim().replace(/[\[\]]/g, '');
-        if (clean.split('::').length > 2) return null;
-        let hextets = [];
-        if (clean.includes('::')) {
-            const [left, right] = clean.split('::');
-            const leftParts = left ? left.split(':') : [];
-            const rightParts = right ? right.split(':') : [];
-            const missing = 8 - (leftParts.length + rightParts.length);
-            if (missing < 1) return null;
-            hextets = [...leftParts, ...Array(missing).fill('0'), ...rightParts];
-        } else {
-            hextets = clean.split(':');
-        }
-        if (hextets.length !== 8) return null;
-        let val = 0n;
-        for (const h of hextets) {
-            if (!/^[0-9a-fA-F]{1,4}$/.test(h)) return null;
-            val = (val << 16n) + BigInt(parseInt(h, 16));
-        }
-        return val;
-    },
-
-    bigIntToIpv6(val) {
-        const hextets = [];
-        for (let i = 0; i < 8; i++) {
-            hextets.push(Number((val >> BigInt((7 - i) * 16)) & 0xffffn).toString(16));
-        }
-        return hextets.join(':');
-    },
-
-    randomBigInt(hostBits) {
-        if (hostBits <= 0) return 0n;
-        let randomVal = 0n, remaining = hostBits;
-        while (remaining > 0) {
-            const chunk = Math.min(remaining, 30);
-            randomVal = (randomVal << BigInt(chunk)) | BigInt(Math.floor(Math.random() * (1 << chunk)));
-            remaining -= chunk;
-        }
-        let offset = randomVal & ((1n << BigInt(hostBits)) - 1n);
-        if (hostBits > 2 && offset === 0n) offset = 1n;
-        return offset;
-    }
-};
 
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
@@ -644,6 +358,208 @@ async function getConfig(env, forceRefresh = false, maxAge = CACHE_TTL) {
     return config;
 }
 
+// @edgerelay-module: src/utils.js
+const Base64 = {
+    encode: (str) => btoa(encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (_, p) => String.fromCharCode('0x' + p))),
+    decode: (str) => {
+        let normalized = String(str).trim().replace(/-/g, '+').replace(/_/g, '/');
+        while (normalized.length % 4) normalized += '=';
+        return decodeURIComponent(atob(normalized).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+    }
+};
+
+const isIpv4 = (str) => str ? /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/[0-9]{1,2})?$/.test(str.trim()) : false;
+const isIpv6 = (str) => {
+    if (!str) return false;
+    const clean = str.trim().replace(/[\[\]]/g, '').split('/')[0];
+    return clean.includes(':') && /^[0-9a-fA-F:]+$/.test(clean);
+};
+const isIpOrCidr = (str) => isIpv4(str) || isIpv6(str);
+const formatHostForUri = (addr) => !addr ? '' : (addr.includes(':') ? `[${addr.replace(/[\[\]]/g, '')}]` : addr);
+
+function formatShortAddress(addr) {
+    if (!addr) return '';
+    const clean = addr.trim().replace(/[\[\]]/g, '');
+    const parts = isIpv6(clean) ? clean.split(':').filter(Boolean) : (isIpv4(clean) ? clean.split('.') : null);
+    if (parts?.length >= 2) return `${parts[0]}...${parts[parts.length - 1]}`;
+    return clean.length > 12 ? `${clean.slice(0, 4)}...${clean.slice(-4)}` : clean;
+}
+
+function normalizePath(path, fallback = '/sub') {
+    let p = (path || fallback).trim();
+    if (!p.startsWith('/')) p = '/' + p;
+    if (p.length > 1) p = p.replace(/\/+$/, '');
+    return p;
+}
+
+function normalizeDnsUrl(dnsStr) {
+    let s = cleanStr(dnsStr);
+    if (!s) return '';
+    if (s.toLowerCase() === 'local') return 'local';
+    s = s.replace(/^(udp|tcp|tls|https|http|h3|h2c|quic|dhcp|rcode)\/\//i, '$1://');
+    if (!s.includes('://') && (isIpv4(s.split(':')[0]) || isIpv6(s.replace(/[\[\]]/g, '').split(':')[0]))) {
+        s = 'udp://' + s;
+    }
+    return s;
+}
+
+function splitEchInput(echConfigRaw, echDnsRaw) {
+    let domain = cleanStr(echConfigRaw);
+    let dns = normalizeDnsUrl(echDnsRaw);
+
+    if (domain && domain.includes('+') && !domain.includes('BEGIN ECH CONFIGS')) {
+        const plusIdx = domain.indexOf('+');
+        const left = domain.slice(0, plusIdx).trim();
+        const right = normalizeDnsUrl(domain.slice(plusIdx + 1));
+        domain = left;
+        if (!dns && right) dns = right;
+    } else if (domain && /^(udp|tcp|tls|https|h3|h2c|quic)(:\/\/|\/\/)/i.test(domain)) {
+        if (!dns) dns = normalizeDnsUrl(domain);
+        domain = '';
+    }
+    return { domain, dns };
+}
+
+function isStaticEchPayload(val) {
+    if (!val) return false;
+    if (val.includes('BEGIN ECH CONFIGS')) return true;
+    return /^[A-Za-z0-9+/=]{28,}$/.test(val) && !val.includes('.');
+}
+
+function parseServerAddressAndPort(line) {
+    if (!line?.trim()) return null;
+    line = line.trim();
+    if (line.startsWith('[')) {
+        const closeB = line.indexOf(']');
+        if (closeB !== -1) {
+            const addr = line.substring(1, closeB).trim();
+            const port = parseInt(line.substring(closeB + 1).replace(/^:/, '').trim(), 10);
+            if (port > 0 && port <= 65535) return { addr, port };
+        }
+    }
+    const lastColon = line.lastIndexOf(':');
+    if (lastColon !== -1) {
+        const addr = line.substring(0, lastColon).trim().replace(/[\[\]]/g, '');
+        const port = parseInt(line.substring(lastColon + 1).trim(), 10);
+        if (port > 0 && port <= 65535) return { addr, port };
+    }
+    return null;
+}
+
+function generateRandomToken(len = 8) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    return Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+}
+
+const randomizeCase = (str) => (str || '').split('').map(c => Math.random() < 0.5 ? c.toUpperCase() : c.toLowerCase()).join('');
+
+function randomizeSubdomain(domain) {
+    if (!domain || isIpOrCidr(domain)) return domain;
+    const parts = domain.split('.');
+    parts[0] = generateRandomToken(Math.floor(Math.random() * 11) + 8).toLowerCase();
+    return parts.join('.');
+}
+
+const isPagesDomain = (domain, cfg) => {
+    if (!domain) return false;
+    const d = domain.toLowerCase();
+    return d.endsWith('.pages.dev') || !!cfg.domainsPages?.some(p => p.toLowerCase() === d);
+};
+
+const cleanStr = (val) => {
+    if (val === null || val === undefined) return '';
+    const s = String(val).trim();
+    return (s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') ? '' : s;
+};
+
+const addressSelector = {
+    select(ipOrRangeOrDomain) {
+        if (!ipOrRangeOrDomain) return null;
+        const trimmed = ipOrRangeOrDomain.trim();
+
+        if (isIpv4(trimmed)) {
+            if (trimmed.includes('/')) {
+                const [subnet, maskStr] = trimmed.split('/');
+                const mask = parseInt(maskStr, 10);
+                if (isNaN(mask) || mask < 0 || mask > 32) return subnet;
+                const subnetLon = this.ip2lon(subnet);
+                const numHosts = Math.pow(2, 32 - mask);
+                let offset = Math.floor(Math.random() * numHosts);
+                if (mask < 32 && numHosts > 2) offset = Math.max(1, Math.min(numHosts - 2, offset));
+                return this.lon2ip(subnetLon | offset);
+            }
+            return trimmed;
+        }
+
+        if (isIpv6(trimmed)) {
+            const cleanV6 = trimmed.replace(/[\[\]]/g, '');
+            if (cleanV6.includes('/')) {
+                const [subnetStr, maskStr] = cleanV6.split('/');
+                const mask = parseInt(maskStr, 10);
+                if (isNaN(mask) || mask < 0 || mask > 128) return subnetStr;
+                const subnetBigInt = this.ipv6ToBigInt(subnetStr);
+                if (subnetBigInt === null) return subnetStr;
+
+                const hostBits = 128 - mask;
+                if (hostBits === 0) return this.bigIntToIpv6(subnetBigInt);
+
+                const networkMask = ((1n << BigInt(mask)) - 1n) << BigInt(hostBits);
+                const offset = this.randomBigInt(hostBits);
+                return this.bigIntToIpv6((subnetBigInt & networkMask) | offset);
+            }
+            return cleanV6;
+        }
+        return trimmed;
+    },
+
+    ip2lon: (addr) => addr.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0,
+    lon2ip: (lon) => [lon >>> 24, (lon >> 16) & 255, (lon >> 8) & 255, lon & 255].join('.'),
+
+    ipv6ToBigInt(ipStr) {
+        const clean = ipStr.trim().replace(/[\[\]]/g, '');
+        if (clean.split('::').length > 2) return null;
+        let hextets = [];
+        if (clean.includes('::')) {
+            const [left, right] = clean.split('::');
+            const leftParts = left ? left.split(':') : [];
+            const rightParts = right ? right.split(':') : [];
+            const missing = 8 - (leftParts.length + rightParts.length);
+            if (missing < 1) return null;
+            hextets = [...leftParts, ...Array(missing).fill('0'), ...rightParts];
+        } else {
+            hextets = clean.split(':');
+        }
+        if (hextets.length !== 8) return null;
+        let val = 0n;
+        for (const h of hextets) {
+            if (!/^[0-9a-fA-F]{1,4}$/.test(h)) return null;
+            val = (val << 16n) + BigInt(parseInt(h, 16));
+        }
+        return val;
+    },
+
+    bigIntToIpv6(val) {
+        const hextets = [];
+        for (let i = 0; i < 8; i++) {
+            hextets.push(Number((val >> BigInt((7 - i) * 16)) & 0xffffn).toString(16));
+        }
+        return hextets.join(':');
+    },
+
+    randomBigInt(hostBits) {
+        if (hostBits <= 0) return 0n;
+        let randomVal = 0n, remaining = hostBits;
+        while (remaining > 0) {
+            const chunk = Math.min(remaining, 30);
+            randomVal = (randomVal << BigInt(chunk)) | BigInt(Math.floor(Math.random() * (1 << chunk)));
+            remaining -= chunk;
+        }
+        let offset = randomVal & ((1n << BigInt(hostBits)) - 1n);
+        if (hostBits > 2 && offset === 0n) offset = 1n;
+        return offset;
+    }
+};
+
 function compareVersions(latest, current) {
     const parse = (v) => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
     const a = parse(latest), b = parse(current);
@@ -668,6 +584,7 @@ async function fetchWithTimeout(url, timeout = 2500, options = {}) {
     }
 }
 
+// @edgerelay-module: src/crypto.js
 async function signHmac(message, secret) {
     const enc = new TextEncoder();
     const key = await crypto.subtle.importKey(
@@ -818,6 +735,155 @@ async function isAuthenticated(request, config) {
     return sig === expected;
 }
 
+// @edgerelay-module: src/parsers.js
+function cleanParsedServer(obj) {
+    if (!obj) return obj;
+    ['host', 'add', 'sni', 'path', 'ps', 'address', 'password', 'name'].forEach(k => {
+        if (obj[k] !== undefined) obj[k] = cleanStr(obj[k]);
+    });
+    return obj;
+}
+
+function decodeUriConfig(conf) {
+    const proto = conf.startsWith('trojan://') ? 'trojan' : 'vless';
+    const raw = conf.replace(`${proto}://`, '');
+    const [mainPart, afterQ] = raw.split('?');
+    const [queryPart, hashPart] = (afterQ || '').split('#');
+    const atIdx = mainPart.indexOf('@');
+    const cred = atIdx !== -1 ? mainPart.substring(0, atIdx) : '';
+    const hostPort = atIdx !== -1 ? mainPart.substring(atIdx + 1) : mainPart;
+    const parsedAddr = parseServerAddressAndPort(hostPort);
+
+    const result = {
+        protocol: proto,
+        name: hashPart ? decodeURIComponent(hashPart) : '',
+        id: proto === 'trojan' ? decodeURIComponent(cred) : cred,
+        password: proto === 'trojan' ? decodeURIComponent(cred) : '',
+        add: parsedAddr ? parsedAddr.addr : hostPort.replace(/[\[\]]/g, ''),
+        port: parsedAddr ? String(parsedAddr.port) : ''
+    };
+
+    if (queryPart) {
+        new URLSearchParams(queryPart).forEach((val, key) => {
+            result[key] = key === 'path' ? decodeURIComponent(val) : val;
+            if (key === 'security' || key === 'tls') result.tls = (val === 'tls' || val === '1');
+        });
+    }
+    result.address = result.add;
+    return cleanParsedServer(result);
+}
+
+function extractOutboundFromJson(out) {
+    if (!out || typeof out !== 'object') return { status: 'ignore' };
+    if (out.type) {
+        if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
+        if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws' && !out.tls?.reality?.enabled) {
+            const parsed = {
+                add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
+                path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
+                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
+            };
+            if (out.type === 'vmess') parsed.ps = out.tag || '';
+            else parsed.name = out.tag || '';
+            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
+        }
+        return { status: 'skip' };
+    }
+    if (out.protocol) {
+        if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
+        const stream = out.streamSettings || {};
+        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
+            const ws = stream.wsSettings || {};
+            const tlsSet = stream.tlsSettings || {};
+            const target = out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0];
+            const cred = out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id;
+            if (!target?.address || !target?.port || !cred) return { status: 'skip' };
+            const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
+            const parsed = {
+                add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
+                path: ws.path || '', host, tls: stream.security === 'tls', sni: tlsSet.serverName || host || '', net: 'ws', type: 'ws'
+            };
+            if (out.protocol === 'vmess') parsed.ps = out.tag || '';
+            else parsed.name = out.tag || '';
+            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
+        }
+        return { status: 'skip' };
+    }
+    return { status: 'ignore' };
+}
+
+function parseConfigSource(rawText, depth = 0) {
+    let text = String(rawText || '').trim();
+    if (text && /^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
+        try {
+            const decoded = Base64.decode(text);
+            if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) text = decoded.trim();
+        } catch {}
+    }
+
+    const tunnelable = [];
+    const subLinks = [];
+    let skippedCount = 0;
+    let isJsonInput = false;
+
+    try {
+        if (text.startsWith('{') || text.startsWith('[')) {
+            const json = JSON.parse(text);
+            const list = Array.isArray(json) ? json : (Array.isArray(json?.outbounds) ? json.outbounds : ((json?.type || json?.protocol) ? [json] : null));
+            if (list) {
+                isJsonInput = true;
+                for (const out of list) {
+                    const res = extractOutboundFromJson(out);
+                    if (res.status === 'ok') tunnelable.push(res.item);
+                    else if (res.status === 'skip') skippedCount++;
+                }
+            }
+        }
+    } catch {}
+
+    if (!isJsonInput && text) {
+        for (const rawLine of text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
+            if (/^https?:\/\/\S+$/i.test(rawLine)) {
+                subLinks.push(rawLine);
+                continue;
+            }
+            const protoMatch = rawLine.match(/(vmess|vless|trojan):\/\/.+$/i);
+            if (protoMatch) {
+                const link = protoMatch[0].replace(/[`"'<>]+$/, '').trim();
+                try {
+                    let parsed, type;
+                    if (link.toLowerCase().startsWith('vmess://')) {
+                        parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
+                        type = 'vmess';
+                    } else {
+                        parsed = decodeUriConfig(link);
+                        type = parsed.protocol;
+                    }
+                    if (((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) && parsed.security !== 'reality') {
+                        tunnelable.push({ parsed, type });
+                    } else skippedCount++;
+                } catch { skippedCount++; }
+                continue;
+            }
+            if (depth < 2 && !rawLine.includes(' ') && /^[A-Za-z0-9+/\-_]{20,}={0,2}$/.test(rawLine)) {
+                try {
+                    const decoded = Base64.decode(rawLine);
+                    if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
+                        const subRes = parseConfigSource(decoded, depth + 1);
+                        tunnelable.push(...subRes.tunnelable);
+                        subLinks.push(...subRes.subLinks);
+                        skippedCount += subRes.skippedCount;
+                        continue;
+                    }
+                } catch {}
+            }
+            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) skippedCount++;
+        }
+    }
+    return { tunnelable, skippedCount, subLinks };
+}
+
+// @edgerelay-module: src/geoip.js
 function countryCodeToFlag(cc) {
     const code = String(cc || '').trim().toUpperCase();
     if (!/^[A-Z]{2}$/.test(code)) return '';
@@ -1090,35 +1156,581 @@ async function lookupGeoBatch(env, ctx, rawHosts, config = DEFAULT_CONFIG, maxBu
     return out;
 }
 
-export default {
-    async fetch(request, env, ctx) {
-        const url = new URL(request.url);
-        if (request.headers.get('Upgrade') === 'websocket') return handleWebSocketProxy(request, env);
-        if (!env.KV) return new Response("Server configuration error: KV Namespace 'KV' is not set up.", { status: 500 });
+// @edgerelay-module: src/generator.js
+function buildSingboxDnsBlock(dnsUrl, mode) {
+    const clean = normalizeDnsUrl(dnsUrl);
+    if (!clean || mode === 'outbound_only') return null;
 
-        let config;
-        try { config = await getConfig(env); }
-        catch (e) { return new Response(`Server error: ${e.message}`, { status: 500 }); }
-
-        const reqPath = normalizePath(url.pathname, '/');
-        const adminPath = normalizePath(config.adminPath, '/panel');
-
-        if (reqPath === adminPath || reqPath.startsWith(adminPath + '/')) {
-            return handleAdminPanel(request, env, ctx, config, adminPath);
+    if (mode === 'legacy') {
+        const isPlainIp = isIpv4(clean.replace(/^udp:\/\//i, '').split(':')[0]);
+        const servers = [{ tag: 'ech-dns', address: clean, detour: 'direct' }];
+        if (clean !== 'local' && !isPlainIp && !clean.includes('1.1.1.1') && !clean.includes('8.8.8.8')) {
+            servers[0].address_resolver = 'bootstrap-dns';
+            servers.push({ tag: 'bootstrap-dns', address: 'udp://1.1.1.1', detour: 'direct' });
         }
-
-        const matchedSub = (config.subscriptions || []).find(s => s.enabled !== false && normalizePath(s.path, '/sub') === reqPath);
-        if (matchedSub) {
-            return handleSubscriptionRequest(request, env, ctx, config, matchedSub);
-        }
-
-        const targetHost = (config.defaultWebsite || 'https://www.w3schools.com').replace(/^https?:\/\//, '').replace(/\/+$/, '');
-        url.hostname = targetHost;
-        url.protocol = 'https:';
-        return fetch(new Request(url, request));
+        return { servers };
     }
-};
 
+    if (clean === 'local') {
+        return { servers: [{ type: 'local', tag: 'ech-dns' }] };
+    }
+
+    let scheme = 'udp', host = clean, port = null, path = '';
+    try {
+        const u = new URL(clean);
+        scheme = u.protocol.replace(':', '').toLowerCase();
+        host = u.hostname.replace(/[\[\]]/g, '');
+        port = u.port ? parseInt(u.port, 10) : null;
+        path = u.pathname && u.pathname !== '/' ? u.pathname : '';
+    } catch {
+        const m = clean.match(/^([a-z0-9]+):\/\/(.+)$/i);
+        if (m) {
+            scheme = m[1].toLowerCase();
+            host = m[2].split('/')[0];
+        }
+    }
+
+    const supportedTypes = ['udp', 'tcp', 'tls', 'https', 'h3', 'quic'];
+    const type = supportedTypes.includes(scheme) ? scheme : 'udp';
+    const srv = { type, tag: 'ech-dns', server: host };
+    if (port) srv.server_port = port;
+    if (type === 'https' || type === 'h3') {
+        srv.path = path || '/dns-query';
+    }
+
+    const servers = [srv];
+    if (host && !isIpv4(host) && !isIpv6(host)) {
+        srv.domain_resolver = 'bootstrap-dns';
+        servers.push({ type: 'udp', tag: 'bootstrap-dns', server: '1.1.1.1', server_port: 53 });
+    }
+    return { servers };
+}
+
+function generateDpiBypassHeaders() {
+    const randPlatform = PLATFORMS[Math.floor(Math.random() * PLATFORMS.length)];
+    const chromeVer = Math.floor(Math.random() * 10) + 120;
+    const rIp = Array.from({ length: 4 }, () => Math.floor(Math.random() * 256)).join('.');
+    const pool = [
+        { "Sec-CH-UA": `Not_A Brand;v=8, Chromium;v=${chromeVer}, Google Chrome;v=${chromeVer}` },
+        { "Sec-CH-UA-Mobile": ['Android', 'iOS'].includes(randPlatform) ? '?1' : '?0' },
+        { "Sec-CH-UA-Platform": randPlatform },
+        { "X-Real-IP": rIp },
+        { "X-Forwarded-Proto": "https" },
+        { "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0" },
+        { "Pragma": "no-cache" },
+        { "Sec-Fetch-Dest": "empty" },
+        { "Sec-Fetch-Mode": "websocket" },
+        { "Sec-Fetch-Site": "same-origin" },
+        { "DNT": "1" }
+    ];
+    const headers = {};
+    const count = Math.floor(Math.random() * 3) + 2;
+    const indices = new Set();
+    while (indices.size < count) indices.add(Math.floor(Math.random() * pool.length));
+    indices.forEach(idx => Object.assign(headers, pool[idx]));
+    return headers;
+}
+
+function resolveFingerprint(sub, config) {
+    if (sub.fpMode === 'unsafe') return 'unsafe';
+    if (sub.fpMode === 'none') return 'none';
+    if (sub.fpMode === 'omit') return '';
+    if (sub.fpMode === 'custom') return cleanStr(sub.fpCustom);
+    if (sub.fpMode && sub.fpMode !== 'random_list') return sub.fpMode;
+    const pool = config.fpList?.length ? config.fpList : DEFAULT_CONFIG.fpList;
+    return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function resolveAlpn(sub, config) {
+    if (sub.alpnMode === 'none') return '';
+    if (sub.alpnMode === 'custom') return cleanStr(sub.alpnCustom);
+    if (sub.alpnMode && sub.alpnMode !== 'random_list') return sub.alpnMode;
+    const pool = config.alpnList?.length ? config.alpnList : DEFAULT_CONFIG.alpnList;
+    return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function buildServerDescriptor({
+    serverType, tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
+    fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
+    insecure, packetEncoding, earlyDataLength, earlyDataName,
+    randomizeHeaders, headerKey, headerValue, echDomain, echDns, echSingboxMode
+}) {
+    const headers = {};
+    if (cleanStr(host)) headers["Host"] = host.trim();
+    if (randomizeHeaders) {
+        Object.assign(headers, generateDpiBypassHeaders());
+    } else if (headerKey?.trim() && headerValue?.trim()) {
+        headers[headerKey.trim()] = headerValue.trim();
+    }
+    return {
+        serverType, tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
+        fingerprint, alpn, fragmentMode, fragmentFallbackDelay,
+        fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
+        insecure: !!insecure, packetEncoding,
+        earlyDataLength, earlyDataName,
+        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern',
+        headers
+    };
+}
+
+function toSingboxOutbound(v, hasDnsBlock = false) {
+    const outbound = {
+        type: v.serverType,
+        tag: v.tag,
+        server: v.server.replace(/[\[\]]/g, ''),
+        server_port: v.port
+    };
+
+    if (v.serverType === 'trojan') outbound.password = v.uuidOrPassword;
+    else {
+        outbound.uuid = v.uuidOrPassword;
+        if (v.serverType === 'vmess') outbound.security = 'auto';
+        if (v.packetEncoding && v.packetEncoding !== 'none') outbound.packet_encoding = v.packetEncoding;
+    }
+
+    if (v.tlsEnabled) {
+        outbound.tls = {
+            enabled: true,
+            server_name: v.sni,
+            insecure: v.insecure
+        };
+        if (v.fingerprint && !['none', 'unsafe'].includes(v.fingerprint)) {
+            outbound.tls.utls = { enabled: true, fingerprint: v.fingerprint };
+        }
+        if (v.alpn) outbound.tls.alpn = [v.alpn];
+        if (v.fragmentMode === 'tls_fragment') {
+            outbound.tls.fragment = true;
+            outbound.tls.fragment_fallback_delay = v.fragmentFallbackDelay;
+        } else if (v.fragmentMode === 'tls_record_fragment') {
+            outbound.tls.record_fragment = true;
+        }
+
+        if (v.echDomain || v.echDns) {
+            const echObj = { enabled: true };
+            if (v.echDomain) {
+                if (v.echDomain.includes('BEGIN ECH CONFIGS')) {
+                    echObj.config = v.echDomain.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+                } else if (isStaticEchPayload(v.echDomain)) {
+                    echObj.config = ['-----BEGIN ECH CONFIGS-----', v.echDomain, '-----END ECH CONFIGS-----'];
+                } else {
+                    echObj.query_server_name = v.echDomain;
+                }
+            }
+            outbound.tls.ech = echObj;
+            if (hasDnsBlock && v.echSingboxMode === 'modern') {
+                outbound.domain_resolver = 'ech-dns';
+            }
+        }
+    }
+
+    outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
+    if (v.earlyDataLength) {
+        const ed = parseInt(v.earlyDataLength, 10);
+        if (ed > 0) outbound.transport.max_early_data = ed;
+    }
+    if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
+    return outbound;
+}
+
+function buildXrayEchValue(v) {
+    const dom = cleanStr(v.echDomain);
+    const dns = normalizeDnsUrl(v.echDns);
+    if (!dom && !dns) return '';
+    if (isStaticEchPayload(dom)) return dom.replace(/-----BEGIN ECH CONFIGS-----|-----END ECH CONFIGS-----|\s+/g, '');
+    if (dom && dns && dns !== 'local') return `${dom}+${dns}`;
+    if (dns && dns !== 'local') return dns;
+    if (dom) return `${dom}+udp://1.1.1.1`;
+    return '';
+}
+
+function buildXrayUriParams(v) {
+    const params = [];
+    params.push(`security=${v.tlsEnabled ? 'tls' : 'none'}`);
+    if (v.serverType === 'vless') params.push('encryption=none');
+    params.push('type=ws');
+    if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
+    params.push(`path=${encodeURIComponent(v.path)}`);
+
+    if (v.tlsEnabled) {
+        if (v.sni) params.push(`sni=${encodeURIComponent(v.sni)}`);
+        if (v.alpn) params.push(`alpn=${encodeURIComponent(v.alpn)}`);
+        if (v.fingerprint) params.push(`fp=${encodeURIComponent(v.fingerprint)}`);
+
+        if (v.fragmentMode === 'fnf') {
+            if (v.fnfCsValue) params.push(`cs=${encodeURIComponent(v.fnfCsValue)}`);
+            if (v.fnfFmValue) params.push(`fm=${encodeURIComponent(v.fnfFmValue)}`);
+        } else if (v.fragmentMode === 'tls_record_fragment') {
+            params.push('tls_record_fragment=true', 'record_fragment=1', 'recordFragment=1', 'fragment=100-200,10-20,tlshello');
+        } else if (v.fragmentMode === 'tls_fragment') {
+            params.push('tls_fragment=true', 'fragment=100-200,10-20,tlshello');
+            if (v.fragmentFallbackDelay) params.push(`fragment_fallback_delay=${encodeURIComponent(v.fragmentFallbackDelay)}`);
+        }
+
+        if (v.insecure) params.push('allowInsecure=1');
+        const echVal = buildXrayEchValue(v);
+        if (echVal) params.push(`ech=${encodeURIComponent(echVal)}`);
+    }
+
+    params.push('headerType=none');
+
+    if (v.headers) {
+        const hPairs = Object.entries(v.headers)
+            .filter(([k, val]) => k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '')
+            .map(([k, val]) => `${k}|${val}`);
+        if (hPairs.length) params.push(`headers=${encodeURIComponent(hPairs.join('|')).replace(/%7C/g, '|')}`);
+    }
+    if (v.earlyDataLength) {
+        params.push(`max_early_data=${encodeURIComponent(v.earlyDataLength)}`, `ed=${encodeURIComponent(v.earlyDataLength)}`, `early_data_length=${encodeURIComponent(v.earlyDataLength)}`);
+    }
+    if (v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
+    if (v.serverType === 'vless' && v.packetEncoding && v.packetEncoding !== 'none') {
+        params.push(`packetEncoding=${encodeURIComponent(v.packetEncoding)}`);
+    }
+    return params;
+}
+
+function toStandardUri(v) {
+    const formattedHost = formatHostForUri(v.server);
+    if (v.serverType === 'vless' || v.serverType === 'trojan') {
+        return `${v.serverType}://${encodeURIComponent(v.uuidOrPassword)}@${formattedHost}:${v.port}?${buildXrayUriParams(v).join('&')}#${encodeURIComponent(v.tag)}`;
+    }
+    if (v.serverType === 'vmess') {
+        const vmessObj = {
+            v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
+            aid: 0, scy: "auto", net: "ws", type: "none", host: v.host || "", path: v.path || "/", tls: v.tlsEnabled ? "tls" : ""
+        };
+        if (v.tlsEnabled) {
+            if (v.sni) vmessObj.sni = v.sni;
+            if (v.fingerprint) vmessObj.fp = v.fingerprint;
+            if (v.alpn) vmessObj.alpn = v.alpn;
+            if (v.fragmentMode === 'fnf') {
+                if (v.fnfCsValue) vmessObj.cs = v.fnfCsValue;
+                if (v.fnfFmValue) vmessObj.fm = v.fnfFmValue;
+            } else if (v.fragmentMode === 'tls_record_fragment') {
+                vmessObj.tls_record_fragment = true; vmessObj.record_fragment = true; vmessObj.recordFragment = true; vmessObj.fragment = "100-200,10-20,tlshello";
+            } else if (v.fragmentMode === 'tls_fragment') {
+                vmessObj.tls_fragment = true; vmessObj.fragment = "100-200,10-20,tlshello";
+                if (v.fragmentFallbackDelay) vmessObj.fragment_fallback_delay = v.fragmentFallbackDelay;
+            }
+            const echVal = buildXrayEchValue(v);
+            if (echVal) vmessObj.ech = echVal;
+        }
+        if (v.packetEncoding && v.packetEncoding !== 'none') {
+            vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
+        }
+        if (v.earlyDataLength) {
+            const ed = parseInt(v.earlyDataLength, 10) || 2560;
+            vmessObj.max_early_data = ed; vmessObj.ed = ed; vmessObj.early_data_length = ed;
+        }
+        if (v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
+        if (v.headers) {
+            const extraH = Object.fromEntries(Object.entries(v.headers).filter(([k]) => k.toLowerCase() !== 'host'));
+            if (Object.keys(extraH).length) vmessObj.headers = extraH;
+        }
+        return 'vmess://' + Base64.encode(JSON.stringify(vmessObj));
+    }
+    return '';
+}
+
+async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
+    const variants = [];
+    const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
+    const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
+    let rawPath = `${addr}:${parsedServer.port}`;
+    if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
+    const encodedRawPath = Base64.encode(rawPath);
+    const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
+    const finalPath = `/${pathPrefix}/${encodedRawPath}`;
+
+    const useCustomDomains = sub.domainsMode === 'custom';
+    const rawWorkerDomains = useCustomDomains ? (sub.customDomainsWorker || []) : (config.domainsWorker || []);
+    const rawPagesDomains = useCustomDomains ? (sub.customDomainsPages || []) : (config.domainsPages || []);
+    const isSubPagesDomain = (d) => {
+        if (!d) return false;
+        const low = d.toLowerCase();
+        return low.endsWith('.pages.dev') || rawPagesDomains.some(p => p.toLowerCase() === low) || (!useCustomDomains && isPagesDomain(d, config));
+    };
+    const workerDomains = rawWorkerDomains.length ? rawWorkerDomains : (rawPagesDomains.length ? [] : [urlHostname]);
+    const safeWorkerDomains = rawWorkerDomains.filter(d => !isSubPagesDomain(d));
+    const hostNoTlsList = safeWorkerDomains.length ? safeWorkerDomains : (!rawPagesDomains.length && !isSubPagesDomain(urlHostname) ? [urlHostname] : []);
+    const randomHostNoTls = () => hostNoTlsList.length ? hostNoTlsList[Math.floor(Math.random() * hostNoTlsList.length)] : null;
+    const tlsDomains = [...workerDomains, ...rawPagesDomains];
+    const randomSni = () => tlsDomains.length ? tlsDomains[Math.floor(Math.random() * tlsDomains.length)] : urlHostname;
+    const randomDomain = () => domainList.length ? domainList[Math.floor(Math.random() * domainList.length)] : null;
+    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
+
+    const activeTlsPorts = sub.portsMode === 'custom' && sub.customPortsTLS?.length ? sub.customPortsTLS : config.portListTLS;
+    const activeNoTlsPorts = sub.portsMode === 'custom' && sub.customPortsNoTLS?.length ? sub.customPortsNoTLS : config.portListNoTLS;
+    const tlsPorts = activeTlsPorts?.length ? activeTlsPorts : [443];
+    const noTlsPorts = activeNoTlsPorts?.length ? activeNoTlsPorts : [80];
+
+    const activeModes = Array.isArray(sub.genModes) ? sub.genModes : [];
+    const gen = {
+        ipTls: activeModes.includes('ip_tls'), ipNoTls: activeModes.includes('ip_notls'),
+        ipv6Tls: activeModes.includes('ipv6_tls'), ipv6NoTls: activeModes.includes('ipv6_notls'),
+        domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
+    };
+    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
+
+    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled, customSni, customHost) => {
+        variants.push(buildServerDescriptor({
+            serverType,
+            tag: getFullName(tagSuffix),
+            server: serverAddr,
+            port: portNum,
+            uuidOrPassword: uuid,
+            tlsEnabled,
+            sni: tlsEnabled ? randomizeCase(customSni) : '',
+            host: customHost,
+            path: finalPath,
+            fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
+            alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
+            fragmentMode: sub.fragmentMode,
+            fragmentFallbackDelay: sub.fragmentFallbackDelay,
+            fnfCsValue: tlsEnabled ? fnfCsValue : '',
+            fnfFmValue: tlsEnabled ? fnfFmValue : '',
+            insecure: sub.allowInsecure,
+            packetEncoding: sub.packetEncoding,
+            earlyDataLength: sub.earlyDataLength,
+            earlyDataName: sub.earlyDataName,
+            randomizeHeaders: sub.randomizeHeaders,
+            headerKey: sub.headerKey,
+            headerValue: sub.headerValue,
+            echDomain: tlsEnabled ? sub.echConfig : '',
+            echDns: tlsEnabled ? sub.echDns : '',
+            echSingboxMode: sub.echSingboxMode
+        }));
+    };
+
+    if (gen.ipTls && ipv4List.length) {
+        const d = randomSni();
+        addVariant('[TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+    }
+    if (gen.ipNoTls && ipv4List.length) {
+        const h = randomHostNoTls();
+        if (h) addVariant('[No-TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    }
+    if (gen.ipv6Tls && ipv6List.length) {
+        const d = randomSni();
+        addVariant('[TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+    }
+    if (gen.ipv6NoTls && ipv6List.length) {
+        const h = randomHostNoTls();
+        if (h) addVariant('[No-TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    }
+    const domTls = randomDomain();
+    if (gen.domainTls && domTls) {
+        const d = randomSni();
+        addVariant('[TLS-Domain]', domTls, tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+    }
+    const domNoTls = randomDomain();
+    if (gen.domainNoTls && domNoTls) {
+        const h = randomHostNoTls();
+        if (h) addVariant('[No-TLS-Domain]', domNoTls, noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    }
+
+    if (sub.extraServers) {
+        for (const line of sub.extraServers.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
+            const parsed = parseServerAddressAndPort(line);
+            if (parsed) {
+                const d = randomSni();
+                addVariant(`[Extra-${formatShortAddress(parsed.addr)}]`, parsed.addr, parsed.port, true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
+            }
+        }
+    }
+    return variants;
+}
+
+function formatVariantsOutput(allVariants, sub) {
+    const isSingbox = sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf';
+    let plainText = '', contentType = 'text/plain; charset=utf-8', hasDnsBlock = false;
+    if (isSingbox) {
+        const dnsBlock = buildSingboxDnsBlock(sub.echDns, sub.echSingboxMode);
+        hasDnsBlock = !!(dnsBlock && allVariants.some(v => v.tlsEnabled && (v.echDomain || v.echDns)));
+        const outbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
+        outbounds.push({ type: 'direct', tag: 'direct' });
+        plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
+        if (sub.outputFormat === 'plain') contentType = 'application/json; charset=utf-8';
+    } else {
+        plainText = allVariants.map(toStandardUri).join('\n');
+    }
+    return { isSingbox, hasDnsBlock, plainText, contentType };
+}
+
+function resolveSubResources(config, sub) {
+    const activeIpPool = sub.ipPoolMode === 'custom' ? (sub.customIpList || []) : (config.ipList || []);
+    return {
+        ipv4List: activeIpPool.filter(isIpv4),
+        ipv6List: activeIpPool.filter(isIpv6),
+        domainList: activeIpPool.filter(item => !isIpv4(item) && !isIpv6(item)),
+        fnfCsValue: sub.fragmentMode === 'fnf' && sub.fnfCsId ? (config.csPresets?.find(p => p.id === sub.fnfCsId)?.value || '') : '',
+        fnfFmValue: sub.fragmentMode === 'fnf' && sub.fnfFmId ? (config.fmPresets?.find(p => p.id === sub.fnfFmId)?.value || '') : ''
+    };
+}
+
+async function buildSubscriptionContent(request, env, ctx, config, sub) {
+    const allVariants = [];
+    const url = new URL(request.url);
+    const customSublink = url.searchParams.get('sublink');
+    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
+
+    if (sub.includeCustomServers && config.customServers?.length) {
+        const selSet = sub.customServerMode === 'selected' ? new Set((sub.selectedCustomServers || []).map(x => x.trim())) : null;
+        const activeCustom = selSet ? config.customServers.filter(s => selSet.has(s.trim())) : config.customServers;
+        let counter = 1;
+        for (const serverLink of activeCustom) {
+            try {
+                let parsed, type;
+                if (serverLink.startsWith('vmess://')) {
+                    parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
+                    type = 'vmess';
+                } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
+                    parsed = decodeUriConfig(serverLink);
+                    type = parsed.protocol;
+                } else continue;
+
+                if (!((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws'))) continue;
+
+                if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
+                else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
+
+                const variants = await generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
+                if (variants.length) { allVariants.push(...variants); counter++; }
+            } catch (e) { console.error('Error processing custom server:', e); }
+        }
+    }
+
+    if (sub.includeSubLinks || customSublink) {
+        const subSet = sub.subLinksMode === 'selected' ? new Set((sub.selectedSubLinks || []).map(x => x.trim())) : null;
+        const sublinksToFetch = sub.includeSubLinks
+            ? (subSet ? (config.defaultSublink || []).filter(s => subSet.has(s.trim())) : [...(config.defaultSublink || [])])
+            : [];
+        if (customSublink) sublinksToFetch.push(customSublink);
+
+        const fetchedResults = await Promise.all(sublinksToFetch.map(async (subLink) => {
+            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
+            try {
+                const cachedData = await env.KV.get(cacheKey);
+                if (cachedData) return { subLink, text: cachedData };
+            } catch {}
+
+            try {
+                const resp = await fetchWithTimeout(subLink, 2500);
+                if (!resp.ok) return null;
+                const text = await resp.text();
+                ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
+                return { subLink, text };
+            } catch { return null; }
+        }));
+
+        let subCounter = 1;
+        const seenServers = new Set();
+
+        for (const result of fetchedResults) {
+            if (!result) { subCounter++; continue; }
+            const { tunnelable } = parseConfigSource(result.text);
+            let serverCounter = 1;
+            for (const item of tunnelable) {
+                try {
+                    const { parsed, type } = item;
+
+                    const uuid = type === 'vmess' ? parsed.id : (type === 'trojan' ? parsed.password : parsed.id);
+                    const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+                    if (seenServers.has(dupKey)) continue;
+                    seenServers.add(dupKey);
+
+                    const prefix = `🔗 [${subCounter}/${serverCounter}]`;
+                    const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
+                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
+                    if (variants.length) { allVariants.push(...variants); serverCounter++; }
+                } catch (e) { console.error('Error processing config item:', e); }
+            }
+            subCounter++;
+        }
+    }
+
+    const { plainText, contentType } = formatVariantsOutput(allVariants, sub);
+
+    const output = sub.outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
+    return {
+        output,
+        plainText,
+        count: allVariants.length,
+        contentType: sub.outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
+    };
+}
+
+async function handleSubscriptionRequest(request, env, ctx, config, sub) {
+    const { output, contentType } = await buildSubscriptionContent(request, env, ctx, config, sub);
+    const profileName = cleanStr(sub.name) || 'EdgeRelay';
+    const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
+        || (sub.path || '').replace(/^\/+/, '').replace(/[^\x20-\x7E]/g, '')
+        || 'subscription';
+    return new Response(output, {
+        headers: {
+            'Content-Type': contentType,
+            'Profile-Title': 'base64:' + Base64.encode(profileName),
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`,
+            'Profile-Web-Page-Url': GITHUB_REPO_URL,
+            'Support-Url': GITHUB_REPO_URL
+        }
+    });
+}
+
+// @edgerelay-module: src/proxy.js
+async function handleWebSocketProxy(request, env) {
+    const url = new URL(request.url);
+    const pathSegments = url.pathname.replace(/^\/+/, '').split('/');
+    if (!pathSegments[0]) return new Response('Bad Request: Invalid URL path.', { status: 400 });
+
+    const firstSeg = pathSegments[0];
+    const encodedTarget = pathSegments[1] || pathSegments[0];
+    const additionalPath = pathSegments.length > 2 ? pathSegments.slice(2).join('/') : '';
+
+    if (env?.KV) {
+        let config = null;
+        try { config = await getConfig(env, false, PROXY_CACHE_TTL); } catch {}
+        if (config) {
+            const checkAuth = async (cfg) => {
+                const hasSubAuth = (cfg.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
+                const mustVerify = !!cfg.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
+                if (!mustVerify) return true;
+                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg));
+            };
+            let allowed = await checkAuth(config);
+            if (!allowed && (Date.now() - lastForceRefresh >= FORCE_REFRESH_COOLDOWN)) {
+                lastForceRefresh = Date.now();
+                try {
+                    const fresh = await getConfig(env, true, PROXY_CACHE_TTL);
+                    if (fresh) allowed = await checkAuth(fresh);
+                } catch {}
+            }
+            if (!allowed) return new Response('Forbidden', { status: 403 });
+        }
+    }
+    let decoded;
+    try {
+        decoded = Base64.decode(encodedTarget);
+    } catch {
+        return new Response('Bad Request: Invalid encoded target.', { status: 400 });
+    }
+
+    const firstSlash = decoded.indexOf('/');
+    const addressPart = firstSlash === -1 ? decoded : decoded.substring(0, firstSlash);
+    let targetPath = firstSlash !== -1 ? decoded.substring(firstSlash) : '/';
+
+    const parsed = parseServerAddressAndPort(addressPart);
+    const host = parsed ? parsed.addr : addressPart.replace(/[\[\]]/g, '');
+    const port = parsed ? parsed.port : '';
+
+    const newUrl = new URL(`https://${formatHostForUri(host)}`);
+    if (port) newUrl.port = port;
+    if (additionalPath) targetPath = targetPath.replace(/\/+$/, '') + '/' + additionalPath;
+    newUrl.pathname = targetPath;
+    return fetch(new Request(newUrl, request));
+}
+
+// @edgerelay-module: src/admin-api.js
 async function handleAdminPanel(request, env, ctx, config, adminPath) {
     const url = new URL(request.url);
     const reqPath = normalizePath(url.pathname, '/');
@@ -1553,639 +2165,37 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     return new Response(getAdminPanelHtml(adminPath), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 }
 
-function generateDpiBypassHeaders() {
-    const randPlatform = PLATFORMS[Math.floor(Math.random() * PLATFORMS.length)];
-    const chromeVer = Math.floor(Math.random() * 10) + 120;
-    const rIp = Array.from({ length: 4 }, () => Math.floor(Math.random() * 256)).join('.');
-    const pool = [
-        { "Sec-CH-UA": `Not_A Brand;v=8, Chromium;v=${chromeVer}, Google Chrome;v=${chromeVer}` },
-        { "Sec-CH-UA-Mobile": ['Android', 'iOS'].includes(randPlatform) ? '?1' : '?0' },
-        { "Sec-CH-UA-Platform": randPlatform },
-        { "X-Real-IP": rIp },
-        { "X-Forwarded-Proto": "https" },
-        { "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0" },
-        { "Pragma": "no-cache" },
-        { "Sec-Fetch-Dest": "empty" },
-        { "Sec-Fetch-Mode": "websocket" },
-        { "Sec-Fetch-Site": "same-origin" },
-        { "DNT": "1" }
-    ];
-    const headers = {};
-    const count = Math.floor(Math.random() * 3) + 2;
-    const indices = new Set();
-    while (indices.size < count) indices.add(Math.floor(Math.random() * pool.length));
-    indices.forEach(idx => Object.assign(headers, pool[idx]));
-    return headers;
-}
+// @edgerelay-module: src/index.js
+export default {
+    async fetch(request, env, ctx) {
+        const url = new URL(request.url);
+        if (request.headers.get('Upgrade') === 'websocket') return handleWebSocketProxy(request, env);
+        if (!env.KV) return new Response("Server configuration error: KV Namespace 'KV' is not set up.", { status: 500 });
 
-function resolveFingerprint(sub, config) {
-    if (sub.fpMode === 'unsafe') return 'unsafe';
-    if (sub.fpMode === 'none') return 'none';
-    if (sub.fpMode === 'omit') return '';
-    if (sub.fpMode === 'custom') return cleanStr(sub.fpCustom);
-    if (sub.fpMode && sub.fpMode !== 'random_list') return sub.fpMode;
-    const pool = config.fpList?.length ? config.fpList : DEFAULT_CONFIG.fpList;
-    return pool[Math.floor(Math.random() * pool.length)];
-}
+        let config;
+        try { config = await getConfig(env); }
+        catch (e) { return new Response(`Server error: ${e.message}`, { status: 500 }); }
 
-function resolveAlpn(sub, config) {
-    if (sub.alpnMode === 'none') return '';
-    if (sub.alpnMode === 'custom') return cleanStr(sub.alpnCustom);
-    if (sub.alpnMode && sub.alpnMode !== 'random_list') return sub.alpnMode;
-    const pool = config.alpnList?.length ? config.alpnList : DEFAULT_CONFIG.alpnList;
-    return pool[Math.floor(Math.random() * pool.length)];
-}
+        const reqPath = normalizePath(url.pathname, '/');
+        const adminPath = normalizePath(config.adminPath, '/panel');
 
-function buildServerDescriptor({
-    serverType, tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
-    fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
-    insecure, packetEncoding, earlyDataLength, earlyDataName,
-    randomizeHeaders, headerKey, headerValue, echDomain, echDns, echSingboxMode
-}) {
-    const headers = {};
-    if (cleanStr(host)) headers["Host"] = host.trim();
-    if (randomizeHeaders) {
-        Object.assign(headers, generateDpiBypassHeaders());
-    } else if (headerKey?.trim() && headerValue?.trim()) {
-        headers[headerKey.trim()] = headerValue.trim();
-    }
-    return {
-        serverType, tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
-        fingerprint, alpn, fragmentMode, fragmentFallbackDelay,
-        fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
-        insecure: !!insecure, packetEncoding,
-        earlyDataLength, earlyDataName,
-        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern',
-        headers
-    };
-}
-
-function toSingboxOutbound(v, hasDnsBlock = false) {
-    const outbound = {
-        type: v.serverType,
-        tag: v.tag,
-        server: v.server.replace(/[\[\]]/g, ''),
-        server_port: v.port
-    };
-
-    if (v.serverType === 'trojan') outbound.password = v.uuidOrPassword;
-    else {
-        outbound.uuid = v.uuidOrPassword;
-        if (v.serverType === 'vmess') outbound.security = 'auto';
-        if (v.packetEncoding && v.packetEncoding !== 'none') outbound.packet_encoding = v.packetEncoding;
-    }
-
-    if (v.tlsEnabled) {
-        outbound.tls = {
-            enabled: true,
-            server_name: v.sni,
-            insecure: v.insecure
-        };
-        if (v.fingerprint && !['none', 'unsafe'].includes(v.fingerprint)) {
-            outbound.tls.utls = { enabled: true, fingerprint: v.fingerprint };
-        }
-        if (v.alpn) outbound.tls.alpn = [v.alpn];
-        if (v.fragmentMode === 'tls_fragment') {
-            outbound.tls.fragment = true;
-            outbound.tls.fragment_fallback_delay = v.fragmentFallbackDelay;
-        } else if (v.fragmentMode === 'tls_record_fragment') {
-            outbound.tls.record_fragment = true;
+        if (reqPath === adminPath || reqPath.startsWith(adminPath + '/')) {
+            return handleAdminPanel(request, env, ctx, config, adminPath);
         }
 
-        if (v.echDomain || v.echDns) {
-            const echObj = { enabled: true };
-            if (v.echDomain) {
-                if (v.echDomain.includes('BEGIN ECH CONFIGS')) {
-                    echObj.config = v.echDomain.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-                } else if (isStaticEchPayload(v.echDomain)) {
-                    echObj.config = ['-----BEGIN ECH CONFIGS-----', v.echDomain, '-----END ECH CONFIGS-----'];
-                } else {
-                    echObj.query_server_name = v.echDomain;
-                }
-            }
-            outbound.tls.ech = echObj;
-            if (hasDnsBlock && v.echSingboxMode === 'modern') {
-                outbound.domain_resolver = 'ech-dns';
-            }
-        }
-    }
-
-    outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
-    if (v.earlyDataLength) {
-        const ed = parseInt(v.earlyDataLength, 10);
-        if (ed > 0) outbound.transport.max_early_data = ed;
-    }
-    if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
-    return outbound;
-}
-
-function buildXrayEchValue(v) {
-    const dom = cleanStr(v.echDomain);
-    const dns = normalizeDnsUrl(v.echDns);
-    if (!dom && !dns) return '';
-    if (isStaticEchPayload(dom)) return dom.replace(/-----BEGIN ECH CONFIGS-----|-----END ECH CONFIGS-----|\s+/g, '');
-    if (dom && dns && dns !== 'local') return `${dom}+${dns}`;
-    if (dns && dns !== 'local') return dns;
-    if (dom) return `${dom}+udp://1.1.1.1`;
-    return '';
-}
-
-function buildXrayUriParams(v) {
-    const params = [];
-    params.push(`security=${v.tlsEnabled ? 'tls' : 'none'}`);
-    if (v.serverType === 'vless') params.push('encryption=none');
-    params.push('type=ws');
-    if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
-    params.push(`path=${encodeURIComponent(v.path)}`);
-
-    if (v.tlsEnabled) {
-        if (v.sni) params.push(`sni=${encodeURIComponent(v.sni)}`);
-        if (v.alpn) params.push(`alpn=${encodeURIComponent(v.alpn)}`);
-        if (v.fingerprint) params.push(`fp=${encodeURIComponent(v.fingerprint)}`);
-
-        if (v.fragmentMode === 'fnf') {
-            if (v.fnfCsValue) params.push(`cs=${encodeURIComponent(v.fnfCsValue)}`);
-            if (v.fnfFmValue) params.push(`fm=${encodeURIComponent(v.fnfFmValue)}`);
-        } else if (v.fragmentMode === 'tls_record_fragment') {
-            params.push('tls_record_fragment=true', 'record_fragment=1', 'recordFragment=1', 'fragment=100-200,10-20,tlshello');
-        } else if (v.fragmentMode === 'tls_fragment') {
-            params.push('tls_fragment=true', 'fragment=100-200,10-20,tlshello');
-            if (v.fragmentFallbackDelay) params.push(`fragment_fallback_delay=${encodeURIComponent(v.fragmentFallbackDelay)}`);
+        const matchedSub = (config.subscriptions || []).find(s => s.enabled !== false && normalizePath(s.path, '/sub') === reqPath);
+        if (matchedSub) {
+            return handleSubscriptionRequest(request, env, ctx, config, matchedSub);
         }
 
-        if (v.insecure) params.push('allowInsecure=1');
-        const echVal = buildXrayEchValue(v);
-        if (echVal) params.push(`ech=${encodeURIComponent(echVal)}`);
+        const targetHost = (config.defaultWebsite || 'https://www.w3schools.com').replace(/^https?:\/\//, '').replace(/\/+$/, '');
+        url.hostname = targetHost;
+        url.protocol = 'https:';
+        return fetch(new Request(url, request));
     }
+};
 
-    params.push('headerType=none');
-
-    if (v.headers) {
-        const hPairs = Object.entries(v.headers)
-            .filter(([k, val]) => k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '')
-            .map(([k, val]) => `${k}|${val}`);
-        if (hPairs.length) params.push(`headers=${encodeURIComponent(hPairs.join('|')).replace(/%7C/g, '|')}`);
-    }
-    if (v.earlyDataLength) {
-        params.push(`max_early_data=${encodeURIComponent(v.earlyDataLength)}`, `ed=${encodeURIComponent(v.earlyDataLength)}`, `early_data_length=${encodeURIComponent(v.earlyDataLength)}`);
-    }
-    if (v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
-    if (v.serverType === 'vless' && v.packetEncoding && v.packetEncoding !== 'none') {
-        params.push(`packetEncoding=${encodeURIComponent(v.packetEncoding)}`);
-    }
-    return params;
-}
-
-function toStandardUri(v) {
-    const formattedHost = formatHostForUri(v.server);
-    if (v.serverType === 'vless' || v.serverType === 'trojan') {
-        return `${v.serverType}://${encodeURIComponent(v.uuidOrPassword)}@${formattedHost}:${v.port}?${buildXrayUriParams(v).join('&')}#${encodeURIComponent(v.tag)}`;
-    }
-    if (v.serverType === 'vmess') {
-        const vmessObj = {
-            v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
-            aid: 0, scy: "auto", net: "ws", type: "none", host: v.host || "", path: v.path || "/", tls: v.tlsEnabled ? "tls" : ""
-        };
-        if (v.tlsEnabled) {
-            if (v.sni) vmessObj.sni = v.sni;
-            if (v.fingerprint) vmessObj.fp = v.fingerprint;
-            if (v.alpn) vmessObj.alpn = v.alpn;
-            if (v.fragmentMode === 'fnf') {
-                if (v.fnfCsValue) vmessObj.cs = v.fnfCsValue;
-                if (v.fnfFmValue) vmessObj.fm = v.fnfFmValue;
-            } else if (v.fragmentMode === 'tls_record_fragment') {
-                vmessObj.tls_record_fragment = true; vmessObj.record_fragment = true; vmessObj.recordFragment = true; vmessObj.fragment = "100-200,10-20,tlshello";
-            } else if (v.fragmentMode === 'tls_fragment') {
-                vmessObj.tls_fragment = true; vmessObj.fragment = "100-200,10-20,tlshello";
-                if (v.fragmentFallbackDelay) vmessObj.fragment_fallback_delay = v.fragmentFallbackDelay;
-            }
-            const echVal = buildXrayEchValue(v);
-            if (echVal) vmessObj.ech = echVal;
-        }
-        if (v.packetEncoding && v.packetEncoding !== 'none') {
-            vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
-        }
-        if (v.earlyDataLength) {
-            const ed = parseInt(v.earlyDataLength, 10) || 2560;
-            vmessObj.max_early_data = ed; vmessObj.ed = ed; vmessObj.early_data_length = ed;
-        }
-        if (v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
-        if (v.headers) {
-            const extraH = Object.fromEntries(Object.entries(v.headers).filter(([k]) => k.toLowerCase() !== 'host'));
-            if (Object.keys(extraH).length) vmessObj.headers = extraH;
-        }
-        return 'vmess://' + Base64.encode(JSON.stringify(vmessObj));
-    }
-    return '';
-}
-
-async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
-    const variants = [];
-    const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
-    const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
-    let rawPath = `${addr}:${parsedServer.port}`;
-    if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
-    const encodedRawPath = Base64.encode(rawPath);
-    const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
-    const finalPath = `/${pathPrefix}/${encodedRawPath}`;
-
-    const useCustomDomains = sub.domainsMode === 'custom';
-    const rawWorkerDomains = useCustomDomains ? (sub.customDomainsWorker || []) : (config.domainsWorker || []);
-    const rawPagesDomains = useCustomDomains ? (sub.customDomainsPages || []) : (config.domainsPages || []);
-    const isSubPagesDomain = (d) => {
-        if (!d) return false;
-        const low = d.toLowerCase();
-        return low.endsWith('.pages.dev') || rawPagesDomains.some(p => p.toLowerCase() === low) || (!useCustomDomains && isPagesDomain(d, config));
-    };
-    const workerDomains = rawWorkerDomains.length ? rawWorkerDomains : (rawPagesDomains.length ? [] : [urlHostname]);
-    const safeWorkerDomains = rawWorkerDomains.filter(d => !isSubPagesDomain(d));
-    const hostNoTlsList = safeWorkerDomains.length ? safeWorkerDomains : (!rawPagesDomains.length && !isSubPagesDomain(urlHostname) ? [urlHostname] : []);
-    const randomHostNoTls = () => hostNoTlsList.length ? hostNoTlsList[Math.floor(Math.random() * hostNoTlsList.length)] : null;
-    const tlsDomains = [...workerDomains, ...rawPagesDomains];
-    const randomSni = () => tlsDomains.length ? tlsDomains[Math.floor(Math.random() * tlsDomains.length)] : urlHostname;
-    const randomDomain = () => domainList.length ? domainList[Math.floor(Math.random() * domainList.length)] : null;
-    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
-
-    const activeTlsPorts = sub.portsMode === 'custom' && sub.customPortsTLS?.length ? sub.customPortsTLS : config.portListTLS;
-    const activeNoTlsPorts = sub.portsMode === 'custom' && sub.customPortsNoTLS?.length ? sub.customPortsNoTLS : config.portListNoTLS;
-    const tlsPorts = activeTlsPorts?.length ? activeTlsPorts : [443];
-    const noTlsPorts = activeNoTlsPorts?.length ? activeNoTlsPorts : [80];
-
-    const activeModes = Array.isArray(sub.genModes) ? sub.genModes : [];
-    const gen = {
-        ipTls: activeModes.includes('ip_tls'), ipNoTls: activeModes.includes('ip_notls'),
-        ipv6Tls: activeModes.includes('ipv6_tls'), ipv6NoTls: activeModes.includes('ipv6_notls'),
-        domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
-    };
-    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
-
-    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled, customSni, customHost) => {
-        variants.push(buildServerDescriptor({
-            serverType,
-            tag: getFullName(tagSuffix),
-            server: serverAddr,
-            port: portNum,
-            uuidOrPassword: uuid,
-            tlsEnabled,
-            sni: tlsEnabled ? randomizeCase(customSni) : '',
-            host: customHost,
-            path: finalPath,
-            fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
-            alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
-            fragmentMode: sub.fragmentMode,
-            fragmentFallbackDelay: sub.fragmentFallbackDelay,
-            fnfCsValue: tlsEnabled ? fnfCsValue : '',
-            fnfFmValue: tlsEnabled ? fnfFmValue : '',
-            insecure: sub.allowInsecure,
-            packetEncoding: sub.packetEncoding,
-            earlyDataLength: sub.earlyDataLength,
-            earlyDataName: sub.earlyDataName,
-            randomizeHeaders: sub.randomizeHeaders,
-            headerKey: sub.headerKey,
-            headerValue: sub.headerValue,
-            echDomain: tlsEnabled ? sub.echConfig : '',
-            echDns: tlsEnabled ? sub.echDns : '',
-            echSingboxMode: sub.echSingboxMode
-        }));
-    };
-
-    if (gen.ipTls && ipv4List.length) {
-        const d = randomSni();
-        addVariant('[TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    if (gen.ipNoTls && ipv4List.length) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-    if (gen.ipv6Tls && ipv6List.length) {
-        const d = randomSni();
-        addVariant('[TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    if (gen.ipv6NoTls && ipv6List.length) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-    const domTls = randomDomain();
-    if (gen.domainTls && domTls) {
-        const d = randomSni();
-        addVariant('[TLS-Domain]', domTls, tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    const domNoTls = randomDomain();
-    if (gen.domainNoTls && domNoTls) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-Domain]', domNoTls, noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-
-    if (sub.extraServers) {
-        for (const line of sub.extraServers.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
-            const parsed = parseServerAddressAndPort(line);
-            if (parsed) {
-                const d = randomSni();
-                addVariant(`[Extra-${formatShortAddress(parsed.addr)}]`, parsed.addr, parsed.port, true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-            }
-        }
-    }
-    return variants;
-}
-
-function extractOutboundFromJson(out) {
-    if (!out || typeof out !== 'object') return { status: 'ignore' };
-    if (out.type) {
-        if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws' && !out.tls?.reality?.enabled) {
-            const parsed = {
-                add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
-                path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
-                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
-            };
-            if (out.type === 'vmess') parsed.ps = out.tag || '';
-            else parsed.name = out.tag || '';
-            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
-        }
-        return { status: 'skip' };
-    }
-    if (out.protocol) {
-        if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
-        const stream = out.streamSettings || {};
-        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
-            const ws = stream.wsSettings || {};
-            const tlsSet = stream.tlsSettings || {};
-            const target = out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0];
-            const cred = out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id;
-            if (!target?.address || !target?.port || !cred) return { status: 'skip' };
-            const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
-            const parsed = {
-                add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
-                path: ws.path || '', host, tls: stream.security === 'tls', sni: tlsSet.serverName || host || '', net: 'ws', type: 'ws'
-            };
-            if (out.protocol === 'vmess') parsed.ps = out.tag || '';
-            else parsed.name = out.tag || '';
-            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
-        }
-        return { status: 'skip' };
-    }
-    return { status: 'ignore' };
-}
-
-function parseConfigSource(rawText, depth = 0) {
-    let text = String(rawText || '').trim();
-    if (text && /^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
-        try {
-            const decoded = Base64.decode(text);
-            if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) text = decoded.trim();
-        } catch {}
-    }
-
-    const tunnelable = [];
-    const subLinks = [];
-    let skippedCount = 0;
-    let isJsonInput = false;
-
-    try {
-        if (text.startsWith('{') || text.startsWith('[')) {
-            const json = JSON.parse(text);
-            const list = Array.isArray(json) ? json : (Array.isArray(json?.outbounds) ? json.outbounds : ((json?.type || json?.protocol) ? [json] : null));
-            if (list) {
-                isJsonInput = true;
-                for (const out of list) {
-                    const res = extractOutboundFromJson(out);
-                    if (res.status === 'ok') tunnelable.push(res.item);
-                    else if (res.status === 'skip') skippedCount++;
-                }
-            }
-        }
-    } catch {}
-
-    if (!isJsonInput && text) {
-        for (const rawLine of text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
-            if (/^https?:\/\/\S+$/i.test(rawLine)) {
-                subLinks.push(rawLine);
-                continue;
-            }
-            const protoMatch = rawLine.match(/(vmess|vless|trojan):\/\/.+$/i);
-            if (protoMatch) {
-                const link = protoMatch[0].replace(/[`"'<>]+$/, '').trim();
-                try {
-                    let parsed, type;
-                    if (link.toLowerCase().startsWith('vmess://')) {
-                        parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
-                        type = 'vmess';
-                    } else {
-                        parsed = decodeUriConfig(link);
-                        type = parsed.protocol;
-                    }
-                    if (((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) && parsed.security !== 'reality') {
-                        tunnelable.push({ parsed, type });
-                    } else skippedCount++;
-                } catch { skippedCount++; }
-                continue;
-            }
-            if (depth < 2 && !rawLine.includes(' ') && /^[A-Za-z0-9+/\-_]{20,}={0,2}$/.test(rawLine)) {
-                try {
-                    const decoded = Base64.decode(rawLine);
-                    if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
-                        const subRes = parseConfigSource(decoded, depth + 1);
-                        tunnelable.push(...subRes.tunnelable);
-                        subLinks.push(...subRes.subLinks);
-                        skippedCount += subRes.skippedCount;
-                        continue;
-                    }
-                } catch {}
-            }
-            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) skippedCount++;
-        }
-    }
-    return { tunnelable, skippedCount, subLinks };
-}
-
-function formatVariantsOutput(allVariants, sub) {
-    const isSingbox = sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf';
-    let plainText = '', contentType = 'text/plain; charset=utf-8', hasDnsBlock = false;
-    if (isSingbox) {
-        const dnsBlock = buildSingboxDnsBlock(sub.echDns, sub.echSingboxMode);
-        hasDnsBlock = !!(dnsBlock && allVariants.some(v => v.tlsEnabled && (v.echDomain || v.echDns)));
-        const outbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
-        outbounds.push({ type: 'direct', tag: 'direct' });
-        plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
-        if (sub.outputFormat === 'plain') contentType = 'application/json; charset=utf-8';
-    } else {
-        plainText = allVariants.map(toStandardUri).join('\n');
-    }
-    return { isSingbox, hasDnsBlock, plainText, contentType };
-}
-
-function resolveSubResources(config, sub) {
-    const activeIpPool = sub.ipPoolMode === 'custom' ? (sub.customIpList || []) : (config.ipList || []);
-    return {
-        ipv4List: activeIpPool.filter(isIpv4),
-        ipv6List: activeIpPool.filter(isIpv6),
-        domainList: activeIpPool.filter(item => !isIpv4(item) && !isIpv6(item)),
-        fnfCsValue: sub.fragmentMode === 'fnf' && sub.fnfCsId ? (config.csPresets?.find(p => p.id === sub.fnfCsId)?.value || '') : '',
-        fnfFmValue: sub.fragmentMode === 'fnf' && sub.fnfFmId ? (config.fmPresets?.find(p => p.id === sub.fnfFmId)?.value || '') : ''
-    };
-}
-
-async function buildSubscriptionContent(request, env, ctx, config, sub) {
-    const allVariants = [];
-    const url = new URL(request.url);
-    const customSublink = url.searchParams.get('sublink');
-    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
-
-    if (sub.includeCustomServers && config.customServers?.length) {
-        const selSet = sub.customServerMode === 'selected' ? new Set((sub.selectedCustomServers || []).map(x => x.trim())) : null;
-        const activeCustom = selSet ? config.customServers.filter(s => selSet.has(s.trim())) : config.customServers;
-        let counter = 1;
-        for (const serverLink of activeCustom) {
-            try {
-                let parsed, type;
-                if (serverLink.startsWith('vmess://')) {
-                    parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
-                    type = 'vmess';
-                } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
-                    parsed = decodeUriConfig(serverLink);
-                    type = parsed.protocol;
-                } else continue;
-
-                if (!((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws'))) continue;
-
-                if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
-                else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
-
-                const variants = await generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
-                if (variants.length) { allVariants.push(...variants); counter++; }
-            } catch (e) { console.error('Error processing custom server:', e); }
-        }
-    }
-
-    if (sub.includeSubLinks || customSublink) {
-        const subSet = sub.subLinksMode === 'selected' ? new Set((sub.selectedSubLinks || []).map(x => x.trim())) : null;
-        const sublinksToFetch = sub.includeSubLinks
-            ? (subSet ? (config.defaultSublink || []).filter(s => subSet.has(s.trim())) : [...(config.defaultSublink || [])])
-            : [];
-        if (customSublink) sublinksToFetch.push(customSublink);
-
-        const fetchedResults = await Promise.all(sublinksToFetch.map(async (subLink) => {
-            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
-            try {
-                const cachedData = await env.KV.get(cacheKey);
-                if (cachedData) return { subLink, text: cachedData };
-            } catch {}
-
-            try {
-                const resp = await fetchWithTimeout(subLink, 2500);
-                if (!resp.ok) return null;
-                const text = await resp.text();
-                ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
-                return { subLink, text };
-            } catch { return null; }
-        }));
-
-        let subCounter = 1;
-        const seenServers = new Set();
-
-        for (const result of fetchedResults) {
-            if (!result) { subCounter++; continue; }
-            const { tunnelable } = parseConfigSource(result.text);
-            let serverCounter = 1;
-            for (const item of tunnelable) {
-                try {
-                    const { parsed, type } = item;
-
-                    const uuid = type === 'vmess' ? parsed.id : (type === 'trojan' ? parsed.password : parsed.id);
-                    const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
-                    if (seenServers.has(dupKey)) continue;
-                    seenServers.add(dupKey);
-
-                    const prefix = `🔗 [${subCounter}/${serverCounter}]`;
-                    const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
-                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
-                    if (variants.length) { allVariants.push(...variants); serverCounter++; }
-                } catch (e) { console.error('Error processing config item:', e); }
-            }
-            subCounter++;
-        }
-    }
-
-    const { plainText, contentType } = formatVariantsOutput(allVariants, sub);
-
-    const output = sub.outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
-    return {
-        output,
-        plainText,
-        count: allVariants.length,
-        contentType: sub.outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
-    };
-}
-
-async function handleSubscriptionRequest(request, env, ctx, config, sub) {
-    const { output, contentType } = await buildSubscriptionContent(request, env, ctx, config, sub);
-    const profileName = cleanStr(sub.name) || 'EdgeRelay';
-    const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
-        || (sub.path || '').replace(/^\/+/, '').replace(/[^\x20-\x7E]/g, '')
-        || 'subscription';
-    return new Response(output, {
-        headers: {
-            'Content-Type': contentType,
-            'Profile-Title': 'base64:' + Base64.encode(profileName),
-            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`,
-            'Profile-Web-Page-Url': GITHUB_REPO_URL,
-            'Support-Url': GITHUB_REPO_URL
-        }
-    });
-}
-
-async function handleWebSocketProxy(request, env) {
-    const url = new URL(request.url);
-    const pathSegments = url.pathname.replace(/^\/+/, '').split('/');
-    if (!pathSegments[0]) return new Response('Bad Request: Invalid URL path.', { status: 400 });
-
-    const firstSeg = pathSegments[0];
-    const encodedTarget = pathSegments[1] || pathSegments[0];
-    const additionalPath = pathSegments.length > 2 ? pathSegments.slice(2).join('/') : '';
-
-    if (env?.KV) {
-        let config = null;
-        try { config = await getConfig(env, false, PROXY_CACHE_TTL); } catch {}
-        if (config) {
-            const checkAuth = async (cfg) => {
-                const hasSubAuth = (cfg.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
-                const mustVerify = !!cfg.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
-                if (!mustVerify) return true;
-                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg));
-            };
-            let allowed = await checkAuth(config);
-            if (!allowed && (Date.now() - lastForceRefresh >= FORCE_REFRESH_COOLDOWN)) {
-                lastForceRefresh = Date.now();
-                try {
-                    const fresh = await getConfig(env, true, PROXY_CACHE_TTL);
-                    if (fresh) allowed = await checkAuth(fresh);
-                } catch {}
-            }
-            if (!allowed) return new Response('Forbidden', { status: 403 });
-        }
-    }
-    let decoded;
-    try {
-        decoded = Base64.decode(encodedTarget);
-    } catch {
-        return new Response('Bad Request: Invalid encoded target.', { status: 400 });
-    }
-
-    const firstSlash = decoded.indexOf('/');
-    const addressPart = firstSlash === -1 ? decoded : decoded.substring(0, firstSlash);
-    let targetPath = firstSlash !== -1 ? decoded.substring(firstSlash) : '/';
-
-    const parsed = parseServerAddressAndPort(addressPart);
-    const host = parsed ? parsed.addr : addressPart.replace(/[\[\]]/g, '');
-    const port = parsed ? parsed.port : '';
-
-    const newUrl = new URL(`https://${formatHostForUri(host)}`);
-    if (port) newUrl.port = port;
-    if (additionalPath) targetPath = targetPath.replace(/\/+$/, '') + '/' + additionalPath;
-    newUrl.pathname = targetPath;
-    return fetch(new Request(newUrl, request));
-}
-
+// @edgerelay-ui
 function getAdminPanelHtml(adminPath) {
     const safeAdminPath = JSON.stringify(adminPath);
     const safeVersion = JSON.stringify(APP_VERSION);
@@ -2200,7 +2210,7 @@ function getAdminPanelHtml(adminPath) {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EdgeRelay</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
-<style>
+<style>/* @edgerelay-start: src/ui/styles.css */
 :root {
     --bg: #f3f5f9;
     --surface: #ffffff;
@@ -2681,7 +2691,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     .item-row .item-body { flex: 1 1 calc(100% - 28px); min-width: 0; }
     .item-row .item-actions { width: 100%; justify-content: flex-end; }
 }
-</style>
+/* @edgerelay-end: src/ui/styles.css */</style>
 </head>
 <body>
 <div id="toast-container" class="toast-container"></div>
@@ -3957,6 +3967,237 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 </div>
 
 <script>
+/* @edgerelay-start: src/ui/qr.js */
+const QR_ECC_L = [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30];
+const QR_BLK_L = [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25];
+
+function qrRawModules(v) {
+    let r = (16 * v + 128) * v + 64;
+    if (v >= 2) {
+        const n = Math.floor(v / 7) + 2;
+        r -= (25 * n - 10) * n - 55;
+        if (v >= 7) r -= 36;
+    }
+    return r;
+}
+
+function qrRsMul(x, y) {
+    let z = 0;
+    for (let i = 7; i >= 0; i--) {
+        z = (z << 1) ^ ((z >>> 7) * 0x11D);
+        z ^= ((y >>> i) & 1) * x;
+    }
+    return z;
+}
+
+function qrRsDivisor(deg) {
+    const res = new Array(deg - 1).fill(0);
+    res.push(1);
+    let root = 1;
+    for (let i = 0; i < deg; i++) {
+        for (let j = 0; j < res.length; j++) {
+            res[j] = qrRsMul(res[j], root);
+            if (j + 1 < res.length) res[j] ^= res[j + 1];
+        }
+        root = qrRsMul(root, 0x02);
+    }
+    return res;
+}
+
+function qrRsRemainder(data, div) {
+    const res = new Array(div.length).fill(0);
+    for (let k = 0; k < data.length; k++) {
+        const factor = data[k] ^ res.shift();
+        res.push(0);
+        for (let i = 0; i < div.length; i++) res[i] ^= qrRsMul(div[i], factor);
+    }
+    return res;
+}
+
+function qrPenalty(m, sz) {
+    let score = 0;
+    const pat = (h) => {
+        const n = h[1];
+        const ok = n > 0 && h[2] === n && h[3] === n * 3 && h[4] === n && h[5] === n;
+        return ((ok && h[0] >= n * 4 && h[6] >= n) ? 1 : 0) + ((ok && h[6] >= n * 4 && h[0] >= n) ? 1 : 0);
+    };
+    for (let dir = 0; dir < 2; dir++) {
+        for (let a = 0; a < sz; a++) {
+            let runC = false, runL = 0, hist = [0, 0, 0, 0, 0, 0, 0];
+            for (let b = 0; b < sz; b++) {
+                const c = dir ? m[b][a] : m[a][b];
+                if (c === runC) {
+                    runL++;
+                    if (runL === 5) score += 3;
+                    else if (runL > 5) score++;
+                } else {
+                    if (hist[0] === 0) runL += sz;
+                    hist.pop(); hist.unshift(runL);
+                    if (!runC) score += pat(hist) * 40;
+                    runC = c; runL = 1;
+                }
+            }
+            if (runC) { if (hist[0] === 0) runL += sz; hist.pop(); hist.unshift(runL); runL = 0; }
+            runL += sz;
+            if (hist[0] === 0) runL += sz;
+            hist.pop(); hist.unshift(runL);
+            score += pat(hist) * 40;
+        }
+    }
+    let dark = 0;
+    for (let y = 0; y < sz; y++) {
+        for (let x = 0; x < sz; x++) {
+            if (m[y][x]) dark++;
+            if (x < sz - 1 && y < sz - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) score += 3;
+        }
+    }
+    score += (Math.ceil(Math.abs(dark * 20 - sz * sz * 10) / (sz * sz)) - 1) * 10;
+    return score;
+}
+
+function generateQrSvg(text) {
+    const bytes = Array.from(new TextEncoder().encode(String(text || '')));
+    let ver = 0, capBytes = 0;
+    for (let v = 1; v <= 40; v++) {
+        const dcw = Math.floor(qrRawModules(v) / 8) - QR_ECC_L[v] * QR_BLK_L[v];
+        const needed = 4 + (v < 10 ? 8 : 16) + bytes.length * 8;
+        if (needed <= dcw * 8) { ver = v; capBytes = dcw; break; }
+    }
+    if (!ver) throw new Error('Data too long for QR Code (max 2953 bytes)');
+
+    const bb = [];
+    const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bb.push((val >>> i) & 1); };
+    pushBits(4, 4);
+    pushBits(bytes.length, ver < 10 ? 8 : 16);
+    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
+    const capBits = capBytes * 8;
+    pushBits(0, Math.min(4, capBits - bb.length));
+    pushBits(0, (8 - (bb.length % 8)) % 8);
+    for (let pad = 0xEC; bb.length < capBits; pad ^= 0xFD) pushBits(pad, 8);
+
+    const dataCw = new Array(capBytes).fill(0);
+    for (let i = 0; i < bb.length; i++) dataCw[i >>> 3] |= bb[i] << (7 - (i & 7));
+
+    const numBlk = QR_BLK_L[ver], eccLen = QR_ECC_L[ver];
+    const rawCw = Math.floor(qrRawModules(ver) / 8);
+    const shortBlks = numBlk - (rawCw % numBlk), shortLen = Math.floor(rawCw / numBlk);
+    const rsDiv = qrRsDivisor(eccLen), blocks = [];
+    for (let i = 0, k = 0; i < numBlk; i++) {
+        const d = dataCw.slice(k, k + shortLen - eccLen + (i < shortBlks ? 0 : 1));
+        k += d.length;
+        const ecc = qrRsRemainder(d, rsDiv);
+        if (i < shortBlks) d.push(0);
+        blocks.push(d.concat(ecc));
+    }
+    const allCw = [];
+    for (let i = 0; i < blocks[0].length; i++) {
+        for (let j = 0; j < numBlk; j++) {
+            if (i !== shortLen - eccLen || j >= shortBlks) allCw.push(blocks[j][i]);
+        }
+    }
+
+    const sz = ver * 4 + 17;
+    const mod = Array.from({ length: sz }, () => new Array(sz).fill(false));
+    const fn = Array.from({ length: sz }, () => new Array(sz).fill(false));
+    const setFn = (x, y, dark) => { mod[y][x] = dark; fn[y][x] = true; };
+
+    for (let i = 0; i < sz; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
+    [[3, 3], [sz - 4, 3], [3, sz - 4]].forEach(([cx, cy]) => {
+        for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+            const x = cx + dx, y = cy + dy;
+            if (x >= 0 && x < sz && y >= 0 && y < sz) {
+                const dist = Math.max(Math.abs(dx), Math.abs(dy));
+                setFn(x, y, dist !== 2 && dist !== 4);
+            }
+        }
+    });
+    if (ver >= 2) {
+        const nAl = Math.floor(ver / 7) + 2;
+        const step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (nAl * 2 - 2)) * 2;
+        const pos = [6];
+        for (let p = sz - 7; pos.length < nAl; p -= step) pos.splice(1, 0, p);
+        for (let i = 0; i < nAl; i++) for (let j = 0; j < nAl; j++) {
+            if (!((i === 0 && j === 0) || (i === 0 && j === nAl - 1) || (i === nAl - 1 && j === 0))) {
+                for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+                    setFn(pos[i] + dx, pos[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+                }
+            }
+        }
+    }
+    if (ver >= 7) {
+        let rem = ver;
+        for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+        const vbits = (ver << 12) | rem;
+        for (let i = 0; i < 18; i++) {
+            const c = ((vbits >>> i) & 1) !== 0, a = sz - 11 + (i % 3), b = Math.floor(i / 3);
+            setFn(a, b, c); setFn(b, a, c);
+        }
+    }
+    const drawFmt = (msk) => {
+        const d = (1 << 3) | msk;
+        let rem = d;
+        for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+        const bits = ((d << 10) | rem) ^ 0x5412;
+        for (let i = 0; i <= 5; i++) setFn(8, i, ((bits >>> i) & 1) !== 0);
+        setFn(8, 7, ((bits >>> 6) & 1) !== 0);
+        setFn(8, 8, ((bits >>> 7) & 1) !== 0);
+        setFn(7, 8, ((bits >>> 8) & 1) !== 0);
+        for (let i = 9; i < 15; i++) setFn(14 - i, 8, ((bits >>> i) & 1) !== 0);
+        for (let i = 0; i < 8; i++) setFn(sz - 1 - i, 8, ((bits >>> i) & 1) !== 0);
+        for (let i = 8; i < 15; i++) setFn(8, sz - 15 + i, ((bits >>> i) & 1) !== 0);
+        setFn(8, sz - 8, true);
+    };
+    drawFmt(0);
+
+    let bitIdx = 0;
+    for (let right = sz - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (let vert = 0; vert < sz; vert++) {
+            for (let j = 0; j < 2; j++) {
+                const x = right - j, y = ((right + 1) & 2) === 0 ? sz - 1 - vert : vert;
+                if (!fn[y][x] && bitIdx < allCw.length * 8) {
+                    mod[y][x] = ((allCw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1) !== 0;
+                    bitIdx++;
+                }
+            }
+        }
+    }
+
+    const applyMask = (msk) => {
+        for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+            if (fn[y][x]) continue;
+            let inv = false;
+            if (msk === 0) inv = (x + y) % 2 === 0;
+            else if (msk === 1) inv = y % 2 === 0;
+            else if (msk === 2) inv = x % 3 === 0;
+            else if (msk === 3) inv = (x + y) % 3 === 0;
+            else if (msk === 4) inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+            else if (msk === 5) inv = (x * y) % 2 + (x * y) % 3 === 0;
+            else if (msk === 6) inv = ((x * y) % 2 + (x * y) % 3) % 2 === 0;
+            else inv = ((x + y) % 2 + (x * y) % 3) % 2 === 0;
+            if (inv) mod[y][x] = !mod[y][x];
+        }
+    };
+    let bestMask = 0, minPen = 1e9;
+    for (let m = 0; m < 8; m++) {
+        applyMask(m); drawFmt(m);
+        const p = qrPenalty(mod, sz);
+        if (p < minPen) { minPen = p; bestMask = m; }
+        applyMask(m);
+    }
+    applyMask(bestMask);
+    drawFmt(bestMask);
+
+    const b = 4, total = sz + b * 2;
+    let path = '';
+    for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
+        if (mod[y][x]) path += 'M' + (x + b) + ',' + (y + b) + 'h1v1h-1z';
+    }
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + total + ' ' + total + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path d="' + path + '" fill="#0f172a"/></svg>';
+}
+/* @edgerelay-end: src/ui/qr.js */
+
+/* @edgerelay-start: src/ui/app.js */
 const ADMIN_PATH = ${safeAdminPath};
 const APP_VERSION = ${safeVersion};
 const GITHUB_REPO_URL = ${safeGithubUrl};
@@ -4386,234 +4627,6 @@ document.addEventListener('keydown', (e) => {
         resolveConfirm(false);
     }
 });
-
-const QR_ECC_L = [-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30];
-const QR_BLK_L = [-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25];
-
-function qrRawModules(v) {
-    let r = (16 * v + 128) * v + 64;
-    if (v >= 2) {
-        const n = Math.floor(v / 7) + 2;
-        r -= (25 * n - 10) * n - 55;
-        if (v >= 7) r -= 36;
-    }
-    return r;
-}
-
-function qrRsMul(x, y) {
-    let z = 0;
-    for (let i = 7; i >= 0; i--) {
-        z = (z << 1) ^ ((z >>> 7) * 0x11D);
-        z ^= ((y >>> i) & 1) * x;
-    }
-    return z;
-}
-
-function qrRsDivisor(deg) {
-    const res = new Array(deg - 1).fill(0);
-    res.push(1);
-    let root = 1;
-    for (let i = 0; i < deg; i++) {
-        for (let j = 0; j < res.length; j++) {
-            res[j] = qrRsMul(res[j], root);
-            if (j + 1 < res.length) res[j] ^= res[j + 1];
-        }
-        root = qrRsMul(root, 0x02);
-    }
-    return res;
-}
-
-function qrRsRemainder(data, div) {
-    const res = new Array(div.length).fill(0);
-    for (let k = 0; k < data.length; k++) {
-        const factor = data[k] ^ res.shift();
-        res.push(0);
-        for (let i = 0; i < div.length; i++) res[i] ^= qrRsMul(div[i], factor);
-    }
-    return res;
-}
-
-function qrPenalty(m, sz) {
-    let score = 0;
-    const pat = (h) => {
-        const n = h[1];
-        const ok = n > 0 && h[2] === n && h[3] === n * 3 && h[4] === n && h[5] === n;
-        return ((ok && h[0] >= n * 4 && h[6] >= n) ? 1 : 0) + ((ok && h[6] >= n * 4 && h[0] >= n) ? 1 : 0);
-    };
-    for (let dir = 0; dir < 2; dir++) {
-        for (let a = 0; a < sz; a++) {
-            let runC = false, runL = 0, hist = [0, 0, 0, 0, 0, 0, 0];
-            for (let b = 0; b < sz; b++) {
-                const c = dir ? m[b][a] : m[a][b];
-                if (c === runC) {
-                    runL++;
-                    if (runL === 5) score += 3;
-                    else if (runL > 5) score++;
-                } else {
-                    if (hist[0] === 0) runL += sz;
-                    hist.pop(); hist.unshift(runL);
-                    if (!runC) score += pat(hist) * 40;
-                    runC = c; runL = 1;
-                }
-            }
-            if (runC) { if (hist[0] === 0) runL += sz; hist.pop(); hist.unshift(runL); runL = 0; }
-            runL += sz;
-            if (hist[0] === 0) runL += sz;
-            hist.pop(); hist.unshift(runL);
-            score += pat(hist) * 40;
-        }
-    }
-    let dark = 0;
-    for (let y = 0; y < sz; y++) {
-        for (let x = 0; x < sz; x++) {
-            if (m[y][x]) dark++;
-            if (x < sz - 1 && y < sz - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) score += 3;
-        }
-    }
-    score += (Math.ceil(Math.abs(dark * 20 - sz * sz * 10) / (sz * sz)) - 1) * 10;
-    return score;
-}
-
-function generateQrSvg(text) {
-    const bytes = Array.from(new TextEncoder().encode(String(text || '')));
-    let ver = 0, capBytes = 0;
-    for (let v = 1; v <= 40; v++) {
-        const dcw = Math.floor(qrRawModules(v) / 8) - QR_ECC_L[v] * QR_BLK_L[v];
-        const needed = 4 + (v < 10 ? 8 : 16) + bytes.length * 8;
-        if (needed <= dcw * 8) { ver = v; capBytes = dcw; break; }
-    }
-    if (!ver) throw new Error('Data too long for QR Code (max 2953 bytes)');
-
-    const bb = [];
-    const pushBits = (val, len) => { for (let i = len - 1; i >= 0; i--) bb.push((val >>> i) & 1); };
-    pushBits(4, 4);
-    pushBits(bytes.length, ver < 10 ? 8 : 16);
-    for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
-    const capBits = capBytes * 8;
-    pushBits(0, Math.min(4, capBits - bb.length));
-    pushBits(0, (8 - (bb.length % 8)) % 8);
-    for (let pad = 0xEC; bb.length < capBits; pad ^= 0xFD) pushBits(pad, 8);
-
-    const dataCw = new Array(capBytes).fill(0);
-    for (let i = 0; i < bb.length; i++) dataCw[i >>> 3] |= bb[i] << (7 - (i & 7));
-
-    const numBlk = QR_BLK_L[ver], eccLen = QR_ECC_L[ver];
-    const rawCw = Math.floor(qrRawModules(ver) / 8);
-    const shortBlks = numBlk - (rawCw % numBlk), shortLen = Math.floor(rawCw / numBlk);
-    const rsDiv = qrRsDivisor(eccLen), blocks = [];
-    for (let i = 0, k = 0; i < numBlk; i++) {
-        const d = dataCw.slice(k, k + shortLen - eccLen + (i < shortBlks ? 0 : 1));
-        k += d.length;
-        const ecc = qrRsRemainder(d, rsDiv);
-        if (i < shortBlks) d.push(0);
-        blocks.push(d.concat(ecc));
-    }
-    const allCw = [];
-    for (let i = 0; i < blocks[0].length; i++) {
-        for (let j = 0; j < numBlk; j++) {
-            if (i !== shortLen - eccLen || j >= shortBlks) allCw.push(blocks[j][i]);
-        }
-    }
-
-    const sz = ver * 4 + 17;
-    const mod = Array.from({ length: sz }, () => new Array(sz).fill(false));
-    const fn = Array.from({ length: sz }, () => new Array(sz).fill(false));
-    const setFn = (x, y, dark) => { mod[y][x] = dark; fn[y][x] = true; };
-
-    for (let i = 0; i < sz; i++) { setFn(6, i, i % 2 === 0); setFn(i, 6, i % 2 === 0); }
-    [[3, 3], [sz - 4, 3], [3, sz - 4]].forEach(([cx, cy]) => {
-        for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
-            const x = cx + dx, y = cy + dy;
-            if (x >= 0 && x < sz && y >= 0 && y < sz) {
-                const dist = Math.max(Math.abs(dx), Math.abs(dy));
-                setFn(x, y, dist !== 2 && dist !== 4);
-            }
-        }
-    });
-    if (ver >= 2) {
-        const nAl = Math.floor(ver / 7) + 2;
-        const step = ver === 32 ? 26 : Math.ceil((ver * 4 + 4) / (nAl * 2 - 2)) * 2;
-        const pos = [6];
-        for (let p = sz - 7; pos.length < nAl; p -= step) pos.splice(1, 0, p);
-        for (let i = 0; i < nAl; i++) for (let j = 0; j < nAl; j++) {
-            if (!((i === 0 && j === 0) || (i === 0 && j === nAl - 1) || (i === nAl - 1 && j === 0))) {
-                for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
-                    setFn(pos[i] + dx, pos[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
-                }
-            }
-        }
-    }
-    if (ver >= 7) {
-        let rem = ver;
-        for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
-        const vbits = (ver << 12) | rem;
-        for (let i = 0; i < 18; i++) {
-            const c = ((vbits >>> i) & 1) !== 0, a = sz - 11 + (i % 3), b = Math.floor(i / 3);
-            setFn(a, b, c); setFn(b, a, c);
-        }
-    }
-    const drawFmt = (msk) => {
-        const d = (1 << 3) | msk;
-        let rem = d;
-        for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
-        const bits = ((d << 10) | rem) ^ 0x5412;
-        for (let i = 0; i <= 5; i++) setFn(8, i, ((bits >>> i) & 1) !== 0);
-        setFn(8, 7, ((bits >>> 6) & 1) !== 0);
-        setFn(8, 8, ((bits >>> 7) & 1) !== 0);
-        setFn(7, 8, ((bits >>> 8) & 1) !== 0);
-        for (let i = 9; i < 15; i++) setFn(14 - i, 8, ((bits >>> i) & 1) !== 0);
-        for (let i = 0; i < 8; i++) setFn(sz - 1 - i, 8, ((bits >>> i) & 1) !== 0);
-        for (let i = 8; i < 15; i++) setFn(8, sz - 15 + i, ((bits >>> i) & 1) !== 0);
-        setFn(8, sz - 8, true);
-    };
-    drawFmt(0);
-
-    let bitIdx = 0;
-    for (let right = sz - 1; right >= 1; right -= 2) {
-        if (right === 6) right = 5;
-        for (let vert = 0; vert < sz; vert++) {
-            for (let j = 0; j < 2; j++) {
-                const x = right - j, y = ((right + 1) & 2) === 0 ? sz - 1 - vert : vert;
-                if (!fn[y][x] && bitIdx < allCw.length * 8) {
-                    mod[y][x] = ((allCw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1) !== 0;
-                    bitIdx++;
-                }
-            }
-        }
-    }
-
-    const applyMask = (msk) => {
-        for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
-            if (fn[y][x]) continue;
-            let inv = false;
-            if (msk === 0) inv = (x + y) % 2 === 0;
-            else if (msk === 1) inv = y % 2 === 0;
-            else if (msk === 2) inv = x % 3 === 0;
-            else if (msk === 3) inv = (x + y) % 3 === 0;
-            else if (msk === 4) inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
-            else if (msk === 5) inv = (x * y) % 2 + (x * y) % 3 === 0;
-            else if (msk === 6) inv = ((x * y) % 2 + (x * y) % 3) % 2 === 0;
-            else inv = ((x + y) % 2 + (x * y) % 3) % 2 === 0;
-            if (inv) mod[y][x] = !mod[y][x];
-        }
-    };
-    let bestMask = 0, minPen = 1e9;
-    for (let m = 0; m < 8; m++) {
-        applyMask(m); drawFmt(m);
-        const p = qrPenalty(mod, sz);
-        if (p < minPen) { minPen = p; bestMask = m; }
-        applyMask(m);
-    }
-    applyMask(bestMask);
-    drawFmt(bestMask);
-
-    const b = 4, total = sz + b * 2;
-    let path = '';
-    for (let y = 0; y < sz; y++) for (let x = 0; x < sz; x++) {
-        if (mod[y][x]) path += 'M' + (x + b) + ',' + (y + b) + 'h1v1h-1z';
-    }
-    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + total + ' ' + total + '" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path d="' + path + '" fill="#0f172a"/></svg>';
-}
 
 let currentQrText = '', currentQrSvg = '', currentQrName = 'edgerelay-qr';
 
@@ -6935,6 +6948,7 @@ window.addEventListener('beforeunload', (e) => {
         showLogin();
     }
 })();
+/* @edgerelay-end: src/ui/app.js */
 </script>
 </body>
 </html>`;

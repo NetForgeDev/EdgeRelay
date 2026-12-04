@@ -1,0 +1,224 @@
+const Base64 = {
+    encode: (str) => btoa(encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (_, p) => String.fromCharCode('0x' + p))),
+    decode: (str) => {
+        let normalized = String(str).trim().replace(/-/g, '+').replace(/_/g, '/');
+        while (normalized.length % 4) normalized += '=';
+        return decodeURIComponent(atob(normalized).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+    }
+};
+
+const isIpv4 = (str) => str ? /^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:\/[0-9]{1,2})?$/.test(str.trim()) : false;
+const isIpv6 = (str) => {
+    if (!str) return false;
+    const clean = str.trim().replace(/[\[\]]/g, '').split('/')[0];
+    return clean.includes(':') && /^[0-9a-fA-F:]+$/.test(clean);
+};
+const isIpOrCidr = (str) => isIpv4(str) || isIpv6(str);
+const formatHostForUri = (addr) => !addr ? '' : (addr.includes(':') ? `[${addr.replace(/[\[\]]/g, '')}]` : addr);
+
+function formatShortAddress(addr) {
+    if (!addr) return '';
+    const clean = addr.trim().replace(/[\[\]]/g, '');
+    const parts = isIpv6(clean) ? clean.split(':').filter(Boolean) : (isIpv4(clean) ? clean.split('.') : null);
+    if (parts?.length >= 2) return `${parts[0]}...${parts[parts.length - 1]}`;
+    return clean.length > 12 ? `${clean.slice(0, 4)}...${clean.slice(-4)}` : clean;
+}
+
+function normalizePath(path, fallback = '/sub') {
+    let p = (path || fallback).trim();
+    if (!p.startsWith('/')) p = '/' + p;
+    if (p.length > 1) p = p.replace(/\/+$/, '');
+    return p;
+}
+
+function normalizeDnsUrl(dnsStr) {
+    let s = cleanStr(dnsStr);
+    if (!s) return '';
+    if (s.toLowerCase() === 'local') return 'local';
+    s = s.replace(/^(udp|tcp|tls|https|http|h3|h2c|quic|dhcp|rcode)\/\//i, '$1://');
+    if (!s.includes('://') && (isIpv4(s.split(':')[0]) || isIpv6(s.replace(/[\[\]]/g, '').split(':')[0]))) {
+        s = 'udp://' + s;
+    }
+    return s;
+}
+
+function splitEchInput(echConfigRaw, echDnsRaw) {
+    let domain = cleanStr(echConfigRaw);
+    let dns = normalizeDnsUrl(echDnsRaw);
+
+    if (domain && domain.includes('+') && !domain.includes('BEGIN ECH CONFIGS')) {
+        const plusIdx = domain.indexOf('+');
+        const left = domain.slice(0, plusIdx).trim();
+        const right = normalizeDnsUrl(domain.slice(plusIdx + 1));
+        domain = left;
+        if (!dns && right) dns = right;
+    } else if (domain && /^(udp|tcp|tls|https|h3|h2c|quic)(:\/\/|\/\/)/i.test(domain)) {
+        if (!dns) dns = normalizeDnsUrl(domain);
+        domain = '';
+    }
+    return { domain, dns };
+}
+
+function isStaticEchPayload(val) {
+    if (!val) return false;
+    if (val.includes('BEGIN ECH CONFIGS')) return true;
+    return /^[A-Za-z0-9+/=]{28,}$/.test(val) && !val.includes('.');
+}
+
+function parseServerAddressAndPort(line) {
+    if (!line?.trim()) return null;
+    line = line.trim();
+    if (line.startsWith('[')) {
+        const closeB = line.indexOf(']');
+        if (closeB !== -1) {
+            const addr = line.substring(1, closeB).trim();
+            const port = parseInt(line.substring(closeB + 1).replace(/^:/, '').trim(), 10);
+            if (port > 0 && port <= 65535) return { addr, port };
+        }
+    }
+    const lastColon = line.lastIndexOf(':');
+    if (lastColon !== -1) {
+        const addr = line.substring(0, lastColon).trim().replace(/[\[\]]/g, '');
+        const port = parseInt(line.substring(lastColon + 1).trim(), 10);
+        if (port > 0 && port <= 65535) return { addr, port };
+    }
+    return null;
+}
+
+function generateRandomToken(len = 8) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    return Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+}
+
+const randomizeCase = (str) => (str || '').split('').map(c => Math.random() < 0.5 ? c.toUpperCase() : c.toLowerCase()).join('');
+
+function randomizeSubdomain(domain) {
+    if (!domain || isIpOrCidr(domain)) return domain;
+    const parts = domain.split('.');
+    parts[0] = generateRandomToken(Math.floor(Math.random() * 11) + 8).toLowerCase();
+    return parts.join('.');
+}
+
+const isPagesDomain = (domain, cfg) => {
+    if (!domain) return false;
+    const d = domain.toLowerCase();
+    return d.endsWith('.pages.dev') || !!cfg.domainsPages?.some(p => p.toLowerCase() === d);
+};
+
+const cleanStr = (val) => {
+    if (val === null || val === undefined) return '';
+    const s = String(val).trim();
+    return (s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') ? '' : s;
+};
+
+const addressSelector = {
+    select(ipOrRangeOrDomain) {
+        if (!ipOrRangeOrDomain) return null;
+        const trimmed = ipOrRangeOrDomain.trim();
+
+        if (isIpv4(trimmed)) {
+            if (trimmed.includes('/')) {
+                const [subnet, maskStr] = trimmed.split('/');
+                const mask = parseInt(maskStr, 10);
+                if (isNaN(mask) || mask < 0 || mask > 32) return subnet;
+                const subnetLon = this.ip2lon(subnet);
+                const numHosts = Math.pow(2, 32 - mask);
+                let offset = Math.floor(Math.random() * numHosts);
+                if (mask < 32 && numHosts > 2) offset = Math.max(1, Math.min(numHosts - 2, offset));
+                return this.lon2ip(subnetLon | offset);
+            }
+            return trimmed;
+        }
+
+        if (isIpv6(trimmed)) {
+            const cleanV6 = trimmed.replace(/[\[\]]/g, '');
+            if (cleanV6.includes('/')) {
+                const [subnetStr, maskStr] = cleanV6.split('/');
+                const mask = parseInt(maskStr, 10);
+                if (isNaN(mask) || mask < 0 || mask > 128) return subnetStr;
+                const subnetBigInt = this.ipv6ToBigInt(subnetStr);
+                if (subnetBigInt === null) return subnetStr;
+
+                const hostBits = 128 - mask;
+                if (hostBits === 0) return this.bigIntToIpv6(subnetBigInt);
+
+                const networkMask = ((1n << BigInt(mask)) - 1n) << BigInt(hostBits);
+                const offset = this.randomBigInt(hostBits);
+                return this.bigIntToIpv6((subnetBigInt & networkMask) | offset);
+            }
+            return cleanV6;
+        }
+        return trimmed;
+    },
+
+    ip2lon: (addr) => addr.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0,
+    lon2ip: (lon) => [lon >>> 24, (lon >> 16) & 255, (lon >> 8) & 255, lon & 255].join('.'),
+
+    ipv6ToBigInt(ipStr) {
+        const clean = ipStr.trim().replace(/[\[\]]/g, '');
+        if (clean.split('::').length > 2) return null;
+        let hextets = [];
+        if (clean.includes('::')) {
+            const [left, right] = clean.split('::');
+            const leftParts = left ? left.split(':') : [];
+            const rightParts = right ? right.split(':') : [];
+            const missing = 8 - (leftParts.length + rightParts.length);
+            if (missing < 1) return null;
+            hextets = [...leftParts, ...Array(missing).fill('0'), ...rightParts];
+        } else {
+            hextets = clean.split(':');
+        }
+        if (hextets.length !== 8) return null;
+        let val = 0n;
+        for (const h of hextets) {
+            if (!/^[0-9a-fA-F]{1,4}$/.test(h)) return null;
+            val = (val << 16n) + BigInt(parseInt(h, 16));
+        }
+        return val;
+    },
+
+    bigIntToIpv6(val) {
+        const hextets = [];
+        for (let i = 0; i < 8; i++) {
+            hextets.push(Number((val >> BigInt((7 - i) * 16)) & 0xffffn).toString(16));
+        }
+        return hextets.join(':');
+    },
+
+    randomBigInt(hostBits) {
+        if (hostBits <= 0) return 0n;
+        let randomVal = 0n, remaining = hostBits;
+        while (remaining > 0) {
+            const chunk = Math.min(remaining, 30);
+            randomVal = (randomVal << BigInt(chunk)) | BigInt(Math.floor(Math.random() * (1 << chunk)));
+            remaining -= chunk;
+        }
+        let offset = randomVal & ((1n << BigInt(hostBits)) - 1n);
+        if (hostBits > 2 && offset === 0n) offset = 1n;
+        return offset;
+    }
+};
+
+function compareVersions(latest, current) {
+    const parse = (v) => String(v || '').trim().replace(/^v/i, '').split('-')[0].split('.').map(n => parseInt(n, 10) || 0);
+    const a = parse(latest), b = parse(current);
+    for (let i = 0; i < Math.max(a.length, b.length, 3); i++) {
+        const x = a[i] || 0, y = b[i] || 0;
+        if (x > y) return 1;
+        if (x < y) return -1;
+    }
+    return 0;
+}
+
+async function fetchWithTimeout(url, timeout = 2500, options = {}) {
+    const controller = new AbortController();
+    const id = setTimeout(() => controller.abort(), timeout);
+    try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        clearTimeout(id);
+        return res;
+    } catch (e) {
+        clearTimeout(id);
+        throw e;
+    }
+}

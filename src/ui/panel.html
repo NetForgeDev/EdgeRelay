@@ -1,0 +1,1286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EdgeRelay</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div id="toast-container" class="toast-container"></div>
+
+<!-- Login Screen -->
+<div id="login-view" class="auth-wrap hidden">
+    <div class="auth-card">
+        <div class="auth-logo">
+            <svg width="44" height="44" viewBox="0 0 64 64" fill="none"><path d="M16 34 C16 21, 26 16, 36 16 M48 30 C48 43, 38 48, 28 48" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.8" stroke-linecap="round"/><path d="M20 43 C32 39, 32 25, 44 21" stroke="#bae6fd" stroke-width="5" stroke-linecap="round"/><circle cx="16" cy="46" r="6" fill="#ffffff"/><circle cx="48" cy="18" r="6" fill="#ffffff"/></svg>
+        </div>
+        <h1>EdgeRelay <span class="version-pill mono">{{APP_VERSION}}</span></h1>
+        <p>Cloudflare Edge Proxy &amp; Multi-Core Subscription Manager</p>
+        <div class="field">
+            <label class="field-label" for="login-password">Admin Password</label>
+            <input type="password" id="login-password" placeholder="Enter password...">
+        </div>
+        <button id="login-btn" class="btn btn-primary btn-block" style="margin-top: 8px;">Sign In</button>
+    </div>
+</div>
+
+<!-- Main App -->
+<div id="app-view" class="hidden">
+    <header class="app-header">
+        <div class="header-inner">
+            <div class="brand">
+                <div class="brand-icon">
+                    <svg width="30" height="30" viewBox="0 0 64 64" fill="none"><path d="M16 34 C16 21, 26 16, 36 16 M48 30 C48 43, 38 48, 28 48" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.8" stroke-linecap="round"/><path d="M20 43 C32 39, 32 25, 44 21" stroke="#bae6fd" stroke-width="5" stroke-linecap="round"/><circle cx="16" cy="46" r="6" fill="#ffffff"/><circle cx="48" cy="18" r="6" fill="#ffffff"/></svg>
+                </div>
+                <div>
+                    <div class="brand-title-row">
+                        <span class="brand-title">EdgeRelay</span>
+                        <span class="version-pill mono">{{APP_VERSION}}</span>
+                    </div>
+                    <div class="brand-sub">Cloudflare Edge Proxy &amp; Subscription Engine</div>
+                </div>
+            </div>
+            <div class="header-actions">
+                <div id="unsaved-pill" class="unsaved-pill hidden"><span>Unsaved Changes</span><button id="discard-btn" class="unsaved-discard" type="button" onclick="discardChanges()" title="Discard unsaved changes">Discard</button></div>
+                <button id="update-badge-btn" class="btn btn-sm update-badge hidden" type="button" onclick="openUpdateModal()" title="New update available">
+                    <span class="update-dot"></span>
+                    <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16V8m0 0l-3.5 3.5M12 8l3.5 3.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                    <span id="update-badge-tag" class="mono"></span>
+                </button>
+                <a id="github-link-btn" class="btn btn-sm btn-icon" target="_blank" rel="noopener noreferrer" title="GitHub Repository (EdgeRelay)" aria-label="GitHub Repository">
+                    <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+                </a>
+                <button id="theme-btn" class="btn btn-sm" type="button">Dark</button>
+                <button id="save-all-btn" class="btn btn-primary btn-sm" type="button">Save Changes</button>
+                <button id="logout-btn" class="btn btn-danger btn-sm" type="button">Logout</button>
+            </div>
+        </div>
+        <nav class="tabs-bar">
+            <button class="tab-btn active" data-tab="subscriptions">Subscriptions <span id="cnt-subs" class="tab-count">0</span></button>
+            <button class="tab-btn" data-tab="convert">Quick Convert</button>
+            <button class="tab-btn" data-tab="sources">Sources <span id="cnt-sources" class="tab-count">0</span></button>
+            <button class="tab-btn" data-tab="network">Network &amp; Pools</button>
+            <button class="tab-btn" data-tab="fnf">F&amp;F Presets <span id="cnt-fnf" class="tab-count">0</span></button>
+            <button class="tab-btn" data-tab="settings">General &amp; Security</button>
+        </nav>
+    </header>
+
+    <main class="main-container">
+        <!-- Tab 1: Subscriptions -->
+        <section id="tab-subscriptions">
+            <div class="section-head">
+                <div>
+                    <h2>Output Subscription Links</h2>
+                    <p class="section-desc">Create unlimited subscription endpoints with independent core, format, ECH/DNS, generation modes, and F&amp;F settings.</p>
+                </div>
+                <div class="section-tools">
+                    <input type="search" id="sub-search-input" class="sub-search" placeholder="Search subscriptions...">
+                    <button id="btn-new-sub" class="btn btn-primary" type="button">+ Create Subscription</button>
+                </div>
+            </div>
+            <div id="subs-grid" class="grid-2"></div>
+        </section>
+
+        <!-- Tab: Quick Convert -->
+        <section id="tab-convert" class="hidden">
+            <div class="section-head">
+                <div>
+                    <h2>Quick Server Converter</h2>
+                    <p class="section-desc">Paste single or multiple links to automatically filter tunnelable WebSocket servers and convert them using default or custom settings.</p>
+                </div>
+            </div>
+            <div class="card" style="margin-bottom: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Input Server(s)</h3>
+                        <div class="card-subtitle">Supports VLESS/VMess/Trojan URIs, subscription URLs (http/https), Base64, Sing-box &amp; Xray JSON (non-WS skipped)</div>
+                    </div>
+                    <div class="backup-tools">
+                        <select id="qc-preset-select" style="width: 210px; height: 30px; padding: 4px 10px; font-size: 12px;">
+                            <option value="">Default Settings</option>
+                        </select>
+                        <button class="btn btn-sm" type="button" onclick="clearQuickConvert()">Clear</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <textarea id="qc-input" class="mono" style="min-height: 130px;" placeholder="vless://...&#10;vmess://...&#10;trojan://...&#10;https://example.com/sub"></textarea>
+                </div>
+                <div class="divider-row">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <button id="qc-opts-btn" class="btn btn-sm" type="button" onclick="toggleQcOptions()">Settings &#9662;</button>
+                        <span id="qc-opts-summary" class="badge badge-neutral">Sing-box · IPv4 TLS · None</span>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                        <label class="switch"><input type="checkbox" id="qc-autoFlag" checked> <span>Auto Country Flag</span></label>
+                        <button id="qc-run-btn" class="btn btn-primary" type="button" onclick="runQuickConvert()">Filter &amp; Convert</button>
+                    </div>
+                </div>
+
+                <div id="qc-opts-panel" class="qc-opts-box hidden">
+                    <div class="grid-2" style="gap: 10px 14px;">
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">Target Core</label>
+                            <select id="qc-coreType">
+                                <option value="singbox">Sing-box (JSON)</option>
+                                <option value="xray">Xray (URIs / PattNG / Throne)</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">Fragment / Method</label>
+                            <select id="qc-fragmentMode">
+                                <option value="none">None</option>
+                                <option value="tls_fragment">TLS Fragment</option>
+                                <option value="tls_record_fragment">TLS Record Fragment</option>
+                                <option value="fnf">F&amp;F (Patterniha)</option>
+                            </select>
+                        </div>
+                        <div id="qc-fnf-cs-wrap" class="field hidden" style="margin:0;">
+                            <label class="field-label">Cipher Suite (cs)</label>
+                            <select id="qc-fnfCsId"></select>
+                        </div>
+                        <div id="qc-fnf-fm-wrap" class="field hidden" style="margin:0;">
+                            <label class="field-label">Final Mask (fm)</label>
+                            <select id="qc-fnfFmId"></select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">TLS Fingerprint (fp)</label>
+                            <select id="qc-fpMode">
+                                <option value="random_list">Random from FP List</option>
+                                <option value="unsafe">unsafe (for F&amp;F)</option>
+                                <option value="none">none (fp=none)</option>
+                                <option value="omit">Omit fp</option>
+                                <option value="chrome">chrome</option>
+                                <option value="firefox">firefox</option>
+                                <option value="random">random</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">ALPN</label>
+                            <select id="qc-alpnMode">
+                                <option value="random_list">Random from ALPN List</option>
+                                <option value="h3">h3</option>
+                                <option value="h2">h2</option>
+                                <option value="http/1.1">http/1.1</option>
+                                <option value="none">Omit ALPN</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">ECH Domain (optional)</label>
+                            <input type="text" id="qc-echConfig" class="mono" placeholder="crypto.cloudflare.com">
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">ECH DNS (optional)</label>
+                            <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
+                        </div>
+                    </div>
+                    <div class="field" style="margin: 10px 0 8px;">
+                        <label class="field-label">Generation Modes</label>
+                        <div class="check-grid" id="qc-genModes">
+                            <label class="check-pill"><input type="checkbox" value="ip_tls" checked> IPv4 TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                        </div>
+                    </div>
+                    <div class="field" style="margin: 0 0 10px;">
+                        <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
+                        <textarea id="qc-extraServers" class="mono" style="min-height: 60px;" rows="2" placeholder="127.0.0.1:40443"></textarea>
+                    </div>
+                    <div style="display:flex; gap:16px; flex-wrap:wrap;">
+                        <label class="switch"><input type="checkbox" id="qc-allowInsecure" checked> <span>Allow Insecure</span></label>
+                        <label class="switch"><input type="checkbox" id="qc-randomizeSniPrefix" checked> <span>Random SNI</span></label>
+                        <label class="switch"><input type="checkbox" id="qc-randomizeHeaders" checked> <span>Random DPI Headers</span></label>
+                        <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicates</span></label>
+                    </div>
+                    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="modal-section-title" style="margin-bottom: 8px;">Network &amp; Pools Override</div>
+                        <div class="grid-2" style="gap: 10px 14px;">
+                            <div class="field" style="margin:0;">
+                                <div class="divider-row" style="margin-bottom:4px;">
+                                    <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <button id="dedupe-qc-customIpList" class="btn btn-sm btn-dups hidden" type="button" onclick="openDedupeModal('qc-customIpList')">Dups</button>
+                                        <button id="qc-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('qc-customIpList', this)">Expand</button>
+                                        <button id="qc-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip', 'qc')">Copy Global</button>
+                                    </div>
+                                </div>
+                                <select id="qc-ipPoolMode">
+                                    <option value="global">Use Global IP Pool (Random)</option>
+                                    <option value="custom">Custom List for Quick Convert</option>
+                                </select>
+                                <div id="qc-custom-ip-wrap" class="hidden" style="margin-top:6px;">
+                                    <textarea id="qc-customIpList" class="mono sub-pool-box" rows="3" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
+                                </div>
+                            </div>
+
+                            <div class="field" style="margin:0;">
+                                <div class="divider-row" style="margin-bottom:4px;">
+                                    <label class="field-label" style="margin:0;">Your Cloudflare Domains</label>
+                                    <button id="qc-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains', 'qc')">Copy Global</button>
+                                </div>
+                                <select id="qc-domainsMode">
+                                    <option value="global">Use Global CF Domains (Random)</option>
+                                    <option value="custom">Custom Domains for Quick Convert</option>
+                                </select>
+                                <div id="qc-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px; gap:8px;">
+                                    <div class="field" style="margin:0;">
+                                        <div class="divider-row" style="margin-bottom:4px;">
+                                            <label class="field-label" style="margin:0;">Worker Domains</label>
+                                            <div style="display:flex; gap:6px;">
+                                                <button id="dedupe-qc-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsWorker')">Dups</button>
+                                                <button id="qc-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsWorker', this)">Expand</button>
+                                            </div>
+                                        </div>
+                                        <textarea id="qc-customDomainsWorker" class="mono sub-pool-box" rows="3" placeholder="my-worker.workers.dev"></textarea>
+                                    </div>
+                                    <div class="field" style="margin:0;">
+                                        <div class="divider-row" style="margin-bottom:4px;">
+                                            <label class="field-label" style="margin:0;">Pages Domains</label>
+                                            <div style="display:flex; gap:6px;">
+                                                <button id="dedupe-qc-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsPages')">Dups</button>
+                                                <button id="qc-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsPages', this)">Expand</button>
+                                            </div>
+                                        </div>
+                                        <textarea id="qc-customDomainsPages" class="mono sub-pool-box" rows="3" placeholder="my-pages.pages.dev"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="field" style="margin: 10px 0 0;">
+                            <label class="field-label">Ports</label>
+                            <select id="qc-portsMode">
+                                <option value="global">Use Global Ports (Random)</option>
+                                <option value="custom">Custom Ports for Quick Convert</option>
+                            </select>
+                            <div id="qc-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px; gap:10px 14px;">
+                                <div class="field" style="margin:0;">
+                                    <label class="field-label">TLS Ports (1 or multiple)</label>
+                                    <div id="qc-customPortsTLS" class="check-grid port-grid"></div>
+                                </div>
+                                <div class="field" style="margin:0;">
+                                    <label class="field-label">No-TLS Ports (1 or multiple)</label>
+                                    <div id="qc-customPortsNoTLS" class="check-grid port-grid"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="qc-results-card" class="card hidden">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Converted Output</h3>
+                        <div id="qc-stats" class="card-subtitle"></div>
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        <button class="btn btn-sm btn-soft" type="button" onclick="copyText(qcResult?.plainAll || '')">Copy All (Plain)</button>
+                        <button class="btn btn-sm btn-soft" type="button" onclick="copyText(qcResult?.base64All || '')">Copy All (Base64)</button>
+                        <button class="btn btn-sm" type="button" onclick="openQrModal('All Converted Servers', qcResult?.plainAll || '', 'All Converted Output')">QR (All)</button>
+                    </div>
+                </div>
+                <div class="field">
+                    <textarea id="qc-all-output" class="mono" style="min-height: 115px;" readonly></textarea>
+                </div>
+                <div id="qc-items-list" class="list-stack"></div>
+            </div>
+        </section>
+
+        <!-- Tab 2: Sources -->
+        <section id="tab-sources" class="hidden">
+            <div class="section-head">
+                <div>
+                    <h2>Input Sources</h2>
+                    <p class="section-desc">Manage WebSocket custom servers and upstream external subscription links.</p>
+                </div>
+            </div>
+            <div class="grid-2 grid-start">
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Custom Servers (WS)</h3>
+                            <div class="card-subtitle">Supports VMess, VLESS, and Trojan WebSocket links</div>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button id="btn-expand-custom" class="btn btn-sm hidden" type="button" onclick="toggleSourceExpand('custom')">Show All</button>
+                            <button id="btn-flag-all-custom" class="btn btn-sm btn-soft" type="button" onclick="autoFlagAllCustomServers()" title="Detect country &amp; prepend flag to servers without one">Auto Flag</button>
+                            <button class="btn btn-sm" type="button" onclick="openBulkModal('custom')">Bulk</button>
+                            <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('custom')">+ Add</button>
+                        </div>
+                    </div>
+                    <div id="custom-servers-list" class="list-stack"></div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">External Subscription Links</h3>
+                            <div class="card-subtitle">Plain URIs, Base64 subscriptions, or Sing-box JSON URLs</div>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button id="btn-expand-sublink" class="btn btn-sm hidden" type="button" onclick="toggleSourceExpand('sublink')">Show All</button>
+                            <button class="btn btn-sm" type="button" onclick="openBulkModal('sublink')">Bulk</button>
+                            <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
+                        </div>
+                    </div>
+                    <div id="sub-links-list" class="list-stack"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Tab 3: Network & Pools -->
+        <section id="tab-network" class="hidden">
+            <div class="section-head">
+                <div>
+                    <h2>Network, IP Pools &amp; Ports</h2>
+                    <p class="section-desc">Shared Cloudflare IPs, CIDR ranges, Worker/Pages domains, ports, ALPN, and Fingerprint pools.</p>
+                </div>
+            </div>
+            <div class="grid-2" style="margin-bottom: 18px;">
+                <div class="card card-flex">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">IP / CIDR / Domain Pool</h3>
+                            <div class="card-subtitle" id="ip-stats">0 IPv4, 0 IPv6, 0 Domains</div>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button id="dedupe-cfg-ipList" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('cfg-ipList')">Dups</button>
+                            <button class="btn btn-sm" type="button" onclick="togglePoolFormat('cfg-ipList', this)" title="Toggle comma vs one-per-line">Sep: ,</button>
+                            <button class="btn btn-sm" type="button" onclick="togglePoolExpand('cfg-ipList', this)">Expand</button>
+                            <button class="btn btn-primary btn-sm" type="button" onclick="openPoolAddModal('cfg-ipList', 'Add IPs / CIDRs / Domains')">+ Add</button>
+                        </div>
+                    </div>
+                    <div class="filter-bar" id="ip-filter-bar">
+                        <button type="button" class="filter-pill active" data-filter="all" onclick="setIpFilter('all')">All</button>
+                        <button type="button" class="filter-pill" data-filter="ipv4" onclick="setIpFilter('ipv4')">IPv4</button>
+                        <button type="button" class="filter-pill" data-filter="ipv6" onclick="setIpFilter('ipv6')">IPv6</button>
+                        <button type="button" class="filter-pill" data-filter="domain" onclick="setIpFilter('domain')">Domains</button>
+                    </div>
+                    <div class="field field-grow">
+                        <textarea id="cfg-ipList" class="mono pool-box" placeholder="104.21.32.1, 172.66.210.0/24, 2606:4700::/48, www.speedtest.net"></textarea>
+                        <div class="hint">Supports IPv4, IPv4 CIDR, IPv6, IPv6 CIDR, and clean domains. Filter safely without losing hidden entries.</div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Your Cloudflare Domains</h3>
+                            <div class="card-subtitle">Pages domains are automatically excluded from No-TLS modes</div>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <div class="divider-row" style="margin-bottom:6px;">
+                            <label class="field-label" for="cfg-domainsWorker" style="margin:0;">Worker Domains (TLS &amp; No-TLS)</label>
+                            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                                <button id="dedupe-cfg-domainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('cfg-domainsWorker')">Dups</button>
+                                <button class="btn btn-sm" type="button" onclick="togglePoolFormat('cfg-domainsWorker', this)" title="Toggle comma vs one-per-line">Sep: ,</button>
+                                <button class="btn btn-sm" type="button" onclick="togglePoolExpand('cfg-domainsWorker', this)">Expand</button>
+                                <button class="btn btn-primary btn-sm" type="button" onclick="openPoolAddModal('cfg-domainsWorker', 'Add Worker Domains')">+ Add</button>
+                            </div>
+                        </div>
+                        <textarea id="cfg-domainsWorker" class="mono pool-box" placeholder="my-worker.workers.dev, sub.mydomain.com"></textarea>
+                    </div>
+                    <div class="field">
+                        <div class="divider-row" style="margin-bottom:6px;">
+                            <label class="field-label" for="cfg-domainsPages" style="margin:0;">Pages Domains (TLS Only)</label>
+                            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                                <button id="dedupe-cfg-domainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('cfg-domainsPages')">Dups</button>
+                                <button class="btn btn-sm" type="button" onclick="togglePoolFormat('cfg-domainsPages', this)" title="Toggle comma vs one-per-line">Sep: ,</button>
+                                <button class="btn btn-sm" type="button" onclick="togglePoolExpand('cfg-domainsPages', this)">Expand</button>
+                                <button class="btn btn-primary btn-sm" type="button" onclick="openPoolAddModal('cfg-domainsPages', 'Add Pages Domains')">+ Add</button>
+                            </div>
+                        </div>
+                        <textarea id="cfg-domainsPages" class="mono pool-box" placeholder="my-pages.pages.dev"></textarea>
+                    </div>
+                </div>
+            </div>
+
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-header"><h3 class="card-title">Global Ports</h3></div>
+                    <div class="field">
+                        <label class="field-label">TLS Ports</label>
+                        <div id="tls-ports-grid" class="check-grid port-grid"></div>
+                    </div>
+                    <div class="field">
+                        <label class="field-label">No-TLS Ports</label>
+                        <div id="notls-ports-grid" class="check-grid port-grid"></div>
+                    </div>
+                </div>
+
+                <div class="card card-flex">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Global ALPN &amp; Fingerprint Pools</h3>
+                            <div class="card-subtitle">Click pills to toggle or type custom values</div>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="cfg-alpnList">ALPN Pool (semicolon ; separated)</label>
+                        <input type="text" id="cfg-alpnList" class="mono" placeholder="http/1.1; h2; h3">
+                        <div id="alpn-chips" class="chip-row"></div>
+                    </div>
+                    <div class="field" style="margin-top: auto;">
+                        <label class="field-label" for="cfg-fpList">Fingerprint Pool (comma , separated)</label>
+                        <input type="text" id="cfg-fpList" class="mono" placeholder="chrome, firefox, safari, edge, ios, android, random">
+                        <div id="fp-chips" class="chip-row"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Tab 4: F&F Presets -->
+        <section id="tab-fnf" class="hidden">
+            <div class="section-head">
+                <div>
+                    <h2>F&amp;F Presets (Patterniha / PattNG / Throne)</h2>
+                    <p class="section-desc">Create and store reusable Cipher Suite (cs) and Final Mask (fm) configurations for Xray F&amp;F subscriptions.</p>
+                </div>
+            </div>
+            <div class="grid-2 grid-start">
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Cipher Suites (cs)</h3>
+                            <div class="card-subtitle">Colon-separated TLS cipher suites</div>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button id="btn-expand-cs" class="btn btn-sm hidden" type="button" onclick="togglePresetExpand('cs')">Show All</button>
+                            <button class="btn btn-primary btn-sm" type="button" onclick="openPresetModal('cs')">+ New CS</button>
+                        </div>
+                    </div>
+                    <div id="cs-presets-list" class="list-stack"></div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h3 class="card-title">Final Masks (fm)</h3>
+                            <div class="card-subtitle">JSON configuration for fragment / mask rules</div>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button id="btn-expand-fm" class="btn btn-sm hidden" type="button" onclick="togglePresetExpand('fm')">Show All</button>
+                            <button class="btn btn-primary btn-sm" type="button" onclick="openPresetModal('fm')">+ New FM</button>
+                        </div>
+                    </div>
+                    <div id="fm-presets-list" class="list-stack"></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Tab 5: Settings -->
+        <section id="tab-settings" class="hidden">
+            <div class="section-head">
+                <div>
+                    <h2>General &amp; Security Settings</h2>
+                    <p class="section-desc">Configure fallback masquerade website, admin panel path, password, and subscription cache.</p>
+                </div>
+            </div>
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-header"><h3 class="card-title">Worker &amp; Security</h3></div>
+                    <div class="field">
+                        <label class="field-label" for="cfg-defaultWebsite">Fallback Website URL (Masquerade)</label>
+                        <input type="text" id="cfg-defaultWebsite" placeholder="https://www.w3schools.com">
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="cfg-adminPath">Admin Panel Path</label>
+                        <div class="input-group">
+                            <input type="text" id="cfg-adminPath" class="mono" placeholder="/panel">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('admin')" title="Generate random admin path">
+                                <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                                <span>Random</span>
+                            </button>
+                            <button class="btn btn-sm" type="button" onclick="copyText('https://' + location.host + document.getElementById('cfg-adminPath').value)">Copy URL</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="field-label" for="cfg-newPassword">New Admin Password (leave blank to keep current)</label>
+                        <input type="password" id="cfg-newPassword" placeholder="Enter new password...">
+                    </div>
+                    <div class="field" style="padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div style="margin-bottom: 10px;">
+                            <label class="switch"><input type="checkbox" id="cfg-enableProxyAuth"> <span>Require Proxy Access Token (Revocable WS Links)</span></label>
+                        </div>
+                        <label class="field-label" for="cfg-proxyAuthToken">Global Proxy Secret Token</label>
+                        <div class="input-group">
+                            <input type="text" id="cfg-proxyAuthToken" class="mono" placeholder="Click Rotate to generate...">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('global')">Rotate</button>
+                            <button class="btn btn-sm" type="button" onclick="copyText(document.getElementById('cfg-proxyAuthToken').value)">Copy</button>
+                        </div>
+                        <div class="hint">Rotating this token invalidates old servers using the Global Token (~30s cache TTL). Normal HTTP visits still load the Fallback Website.</div>
+                    </div>
+                </div>
+
+                <div class="card card-flex">
+                    <div class="card-header"><h3 class="card-title">Cache &amp; Maintenance</h3></div>
+                    <p class="card-subtitle" style="margin: 0;">Upstream subscription links are cached in Cloudflare KV for 15 minutes (900s) to maximize speed. Clear cache if you updated your upstream links.</p>
+                    <div class="mini-stats" style="margin: auto 0; padding: 14px 0; gap: 10px;">
+                        <div class="mini-stat"><div class="mini-stat-label">Version</div><div class="mini-stat-val mono">{{APP_VERSION}}</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">Active Subscriptions</div><div class="mini-stat-val" id="stat-subs">0 / 0</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">Input Sources</div><div class="mini-stat-val" id="stat-sources">0</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">IP / Domain Pool</div><div class="mini-stat-val" id="stat-pool">0</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">Proxy Access Auth</div><div class="mini-stat-val" id="stat-proxy-auth">Open</div></div>
+                        <div class="mini-stat"><div class="mini-stat-label">F&amp;F Presets</div><div class="mini-stat-val" id="stat-presets">0 CS · 0 FM</div></div>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:auto; padding-top:12px; border-top:1px dashed var(--border);">
+                        <button id="clear-cache-btn" class="btn btn-soft" type="button">Clear Subscription Cache Now</button>
+                        <button id="check-update-btn" class="btn" type="button" onclick="checkForUpdates(true)">Check for Updates</button>
+                    </div>
+                </div>
+            </div>
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">GeoIP API Providers (Priority Fallback Order)</h3>
+                        <div class="card-subtitle">Providers are queried top-to-bottom. If #1 fails, times out, or hits rate limits, EdgeRelay automatically falls back to the next enabled provider.</div>
+                    </div>
+                    <div class="backup-tools">
+                        <button class="btn btn-sm" type="button" onclick="clearGeoCache()">Clear Geo Cache</button>
+                        <button class="btn btn-sm" type="button" onclick="resetGeoProviders()">Reset Defaults</button>
+                        <button class="btn btn-primary btn-sm" type="button" onclick="openGeoProviderModal(-1)">+ Add Provider</button>
+                    </div>
+                </div>
+                <div id="geo-providers-list" class="list-stack"></div>
+            </div>
+
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Backup &amp; Restore</h3>
+                        <div class="card-subtitle">Export/import JSON backups locally or manage up to 10 snapshots in Cloudflare KV (passwords are excluded for safety)</div>
+                    </div>
+                    <div class="backup-tools">
+                        <button class="btn btn-sm" type="button" onclick="exportBackupFile()">Export JSON</button>
+                        <button class="btn btn-sm" type="button" onclick="triggerImportBackup()">Import JSON</button>
+                        <input type="file" id="backup-file-input" class="hidden" accept=".json,application/json">
+                        <input type="text" id="backup-name-input" class="backup-name-input" placeholder="Snapshot name (optional)...">
+                        <button id="create-snapshot-btn" class="btn btn-primary btn-sm" type="button" onclick="createKvSnapshot()">+ Save Snapshot</button>
+                    </div>
+                </div>
+                <div id="kv-backups-list" class="list-stack"></div>
+            </div>
+        </section>
+    </main>
+</div>
+
+<!-- Subscription Editor Modal -->
+<div id="sub-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog wide">
+        <div class="modal-header">
+            <h3 id="sub-modal-title">Edit Subscription</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('sub-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="modal-section">
+                <div class="modal-section-title">1. Identity, Path &amp; Core</div>
+                <div class="grid-2">
+                    <div class="field">
+                        <label class="field-label">Profile Name</label>
+                        <input type="text" id="sm-name" placeholder="e.g. Xray F&amp;F Main">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Endpoint Path</label>
+                        <div class="input-group">
+                            <input type="text" id="sm-path" class="mono" placeholder="/fnf">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('sub')" title="Generate random endpoint path">
+                                <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                                <span>Random</span>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Target Core</label>
+                        <select id="sm-coreType">
+                            <option value="singbox">Sing-box (JSON Outbounds)</option>
+                            <option value="xray">Xray / v2rayNG / PattNG / Throne (URIs)</option>
+                        </select>
+                        <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Locked to Xray because F&amp;F mode is selected.</div>
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Output Format</label>
+                        <select id="sm-outputFormat">
+                            <option value="plain">Plain (JSON / Raw URI lines)</option>
+                            <option value="base64">Base64 Encoded</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="grid-2" style="margin-top: 8px; align-items: end;">
+                    <div class="field">
+                        <label class="field-label">Proxy Access Token</label>
+                        <select id="sm-proxyAuthMode">
+                            <option value="inherit">Inherit Global Setting</option>
+                            <option value="disabled">Disabled (Open — when Global Auth is off)</option>
+                            <option value="global">Use Global Proxy Token</option>
+                            <option value="custom">Custom Token for this Subscription</option>
+                        </select>
+                    </div>
+                    <div id="sm-proxy-token-wrap" class="field hidden">
+                        <label class="field-label">Custom Subscription Token</label>
+                        <div class="input-group">
+                            <input type="text" id="sm-proxyAuthToken" class="mono" placeholder="Click Rotate...">
+                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('sub')">Rotate</button>
+                        </div>
+                    </div>
+                </div>
+                <div style="margin-top: 6px;">
+                    <label class="switch"><input type="checkbox" id="sm-enabled"> <span>Subscription Enabled</span></label>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <div class="modal-section-title">2. Input Sources &amp; Generation Modes</div>
+                <div class="grid-2" style="margin-bottom:10px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
+                        <label class="switch"><input type="checkbox" id="sm-includeCustom"> <span>Custom Servers</span></label>
+                        <div id="sm-custom-pick-wrap" style="display:flex; align-items:center; gap:6px;">
+                            <span id="sm-custom-pick-label" class="badge badge-neutral">All</span>
+                            <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('custom')">Select...</button>
+                        </div>
+                    </div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
+                        <label class="switch"><input type="checkbox" id="sm-includeSubLinks"> <span>External Sub Links</span></label>
+                        <div id="sm-sublink-pick-wrap" style="display:flex; align-items:center; gap:6px;">
+                            <span id="sm-sublink-pick-label" class="badge badge-neutral">All</span>
+                            <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('sublink')">Select...</button>
+                        </div>
+                    </div>
+                </div>
+                <label class="field-label">Generation Modes</label>
+                <div class="check-grid" id="sm-genModes" style="margin-bottom: 10px;">
+                    <label class="check-pill"><input type="checkbox" value="ip_tls"> IPv4 TLS</label>
+                    <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
+                    <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
+                    <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
+                    <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
+                    <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                </div>
+                <div class="field">
+                    <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
+                    <textarea id="sm-extraServers" class="mono" style="min-height: 64px;" rows="2" placeholder="127.0.0.1:40443"></textarea>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <div class="modal-section-title">3. Fragment &amp; F&amp;F Method</div>
+                <div class="method-grid" id="sm-method-grid">
+                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="none"><div><div class="method-title">None</div><div class="method-desc">Standard TLS without fragmentation</div></div></label>
+                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="tls_fragment"><div><div class="method-title">TLS Fragment</div><div class="method-desc">Standard TLS ClientHello fragment</div></div></label>
+                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="tls_record_fragment"><div><div class="method-title">TLS Record Fragment</div><div class="method-desc">Split TLS record layer packets</div></div></label>
+                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="fnf"><div><div class="method-title">F&amp;F (Patterniha)</div><div class="method-desc">Xray-only Cipher Suite (cs) &amp; Final Mask (fm)</div></div></label>
+                </div>
+
+                <div id="sm-frag-delay-wrap" class="field hidden" style="margin-top: 10px;">
+                    <label class="field-label">Fragment Fallback Delay</label>
+                    <input type="text" id="sm-fragmentFallbackDelay" class="mono" placeholder="450ms">
+                </div>
+
+                <div id="sm-fnf-wrap" class="grid-2 hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                    <div class="field">
+                        <label class="field-label">Cipher Suite Preset (cs)</label>
+                        <select id="sm-fnfCsId"></select>
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Final Mask Preset (fm)</label>
+                        <select id="sm-fnfFmId"></select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <div class="modal-section-title">4. ECH (Encrypted Client Hello) &amp; DNS</div>
+                <div class="grid-2">
+                    <div class="field">
+                        <label class="field-label">Quick ECH Preset</label>
+                        <select id="sm-echPreset">
+                            <option value="">-- Select a preset or customize below --</option>
+                            <option value="cf_udp">crypto.cloudflare.com + udp://1.1.1.1</option>
+                            <option value="cf_doh">cloudflare-ech.com + https://1.1.1.1/dns-query</option>
+                            <option value="cf_dot">crypto.cloudflare.com + tls://1.1.1.1</option>
+                            <option value="cf_google_udp">cloudflare-ech.com + udp://8.8.8.8</option>
+                            <option value="cf_h3">cloudflare-ech.com + h3://1.1.1.1/dns-query</option>
+                            <option value="clear">Clear ECH (Disabled)</option>
+                        </select>
+                    </div>
+                    <div id="sm-ech-sb-wrap" class="field">
+                        <label class="field-label">Sing-box ECH / DNS Schema</label>
+                        <select id="sm-echSingboxMode">
+                            <option value="modern">Sing-box 1.12+ / 1.13+ / 1.14+ (Typed DNS + domain_resolver)</option>
+                            <option value="legacy">Sing-box 1.10–1.11 Legacy (DNS address + detour)</option>
+                            <option value="outbound_only">Outbound Only (No root dns block)</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label class="field-label">ECH Query Domain (or Static Base64/PEM)</label>
+                        <input type="text" id="sm-echConfig" class="mono" placeholder="crypto.cloudflare.com">
+                        <div class="hint">Also accepts shorthand like <span class="mono">crypto.cloudflare.com+udp://1.1.1.1</span></div>
+                    </div>
+                    <div class="field">
+                        <label class="field-label">ECH DNS Server (udp://, tcp://, tls://, https://, h3://, quic://, local)</label>
+                        <input type="text" id="sm-echDns" class="mono" placeholder="udp://1.1.1.1 or https://1.1.1.1/dns-query">
+                        <div class="hint">Xray: <span class="mono">ech=domain+dns</span> · Sing-box: <span class="mono">dns.servers</span> + <span class="mono">tls.ech</span></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <div class="modal-section-title">5. TLS, Fingerprint, Headers &amp; Transport</div>
+                <div class="grid-2">
+                    <div class="field">
+                        <label class="field-label">TLS Fingerprint (fp)</label>
+                        <select id="sm-fpMode">
+                            <option value="random_list">Random from Global FP List</option>
+                            <option value="unsafe">unsafe (Recommended for F&amp;F)</option>
+                            <option value="none">none (fp=none)</option>
+                            <option value="omit">Omit fp parameter</option>
+                            <option value="chrome">chrome</option>
+                            <option value="firefox">firefox</option>
+                            <option value="safari">safari</option>
+                            <option value="edge">edge</option>
+                            <option value="ios">ios</option>
+                            <option value="android">android</option>
+                            <option value="random">random</option>
+                            <option value="custom">Custom value...</option>
+                        </select>
+                        <input type="text" id="sm-fpCustom" class="mono hidden" style="margin-top:5px;" placeholder="Enter custom fp">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">ALPN</label>
+                        <select id="sm-alpnMode">
+                            <option value="random_list">Random from Global ALPN List</option>
+                            <option value="h3">h3</option>
+                            <option value="h2">h2</option>
+                            <option value="http/1.1">http/1.1</option>
+                            <option value="none">Omit ALPN</option>
+                            <option value="custom">Custom value...</option>
+                        </select>
+                        <input type="text" id="sm-alpnCustom" class="mono hidden" style="margin-top:5px;" placeholder="Enter custom alpn">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Packet Encoding</label>
+                        <input type="text" id="sm-packetEncoding" class="mono" placeholder="xudp, packet, or none">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">EarlyData Length</label>
+                        <input type="text" id="sm-earlyDataLength" class="mono" placeholder="2560">
+                    </div>
+                    <div class="field" style="grid-column: 1 / -1;">
+                        <label class="field-label">EarlyData Header Name</label>
+                        <input type="text" id="sm-earlyDataName" class="mono" placeholder="Sec-WebSocket-Protocol">
+                    </div>
+                </div>
+
+                <div style="display:flex; gap:16px; flex-wrap:wrap; margin: 10px 0 6px;">
+                    <label class="switch"><input type="checkbox" id="sm-allowInsecure"> <span>Allow Insecure</span></label>
+                    <label class="switch"><input type="checkbox" id="sm-randomizeSniPrefix"> <span>Randomize SNI Subdomain</span></label>
+                    <label class="switch"><input type="checkbox" id="sm-randomizeHeaders"> <span>Randomize DPI Headers</span></label>
+                </div>
+
+                <div id="sm-custom-header-wrap" class="grid-2 hidden" style="margin-top: 8px;">
+                    <div class="field">
+                        <label class="field-label">Custom Header Key</label>
+                        <input type="text" id="sm-headerKey" class="mono" placeholder="X-Real-IP">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Custom Header Value</label>
+                        <input type="text" id="sm-headerValue" class="mono" placeholder="1.1.1.1">
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-section">
+                <div class="modal-section-title">6. Network &amp; Pools Override</div>
+                <div class="field">
+                    <div class="divider-row" style="margin-bottom:4px;">
+                        <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
+                        <div style="display:flex; gap:6px;">
+                            <button id="dedupe-sm-customIpList" class="btn btn-sm btn-dups hidden" type="button" onclick="openDedupeModal('sm-customIpList')">Dups</button>
+                            <button id="sm-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('sm-customIpList', this)">Expand</button>
+                            <button id="sm-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip')">Copy Global</button>
+                        </div>
+                    </div>
+                    <select id="sm-ipPoolMode">
+                        <option value="global">Use Global IP / CIDR / Domain Pool (Random)</option>
+                        <option value="custom">Custom List for this Subscription</option>
+                    </select>
+                    <div id="sm-custom-ip-wrap" class="hidden" style="margin-top:6px;">
+                        <textarea id="sm-customIpList" class="mono sub-pool-box" rows="4" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
+                        <div class="hint">Single or multiple IPv4, IPv6, CIDR, or domains (comma or newline separated).</div>
+                    </div>
+                </div>
+
+                <div class="field">
+                    <div class="divider-row" style="margin-bottom:4px;">
+                        <label class="field-label" style="margin:0;">Your Cloudflare Domains</label>
+                        <button id="sm-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains')">Copy Global</button>
+                    </div>
+                    <select id="sm-domainsMode">
+                        <option value="global">Use Global Cloudflare Domains (Random)</option>
+                        <option value="custom">Custom Domains for this Subscription</option>
+                    </select>
+                    <div id="sm-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px;">
+                        <div class="field">
+                            <div class="divider-row" style="margin-bottom:4px;">
+                                <label class="field-label" style="margin:0;">Worker Domains (TLS &amp; No-TLS)</label>
+                                <div style="display:flex; gap:6px;">
+                                    <button id="dedupe-sm-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsWorker')">Dups</button>
+                                    <button id="sm-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsWorker', this)">Expand</button>
+                                </div>
+                            </div>
+                            <textarea id="sm-customDomainsWorker" class="mono sub-pool-box" rows="4" placeholder="my-worker.workers.dev"></textarea>
+                        </div>
+                        <div class="field">
+                            <div class="divider-row" style="margin-bottom:4px;">
+                                <label class="field-label" style="margin:0;">Pages Domains (TLS Only)</label>
+                                <div style="display:flex; gap:6px;">
+                                    <button id="dedupe-sm-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsPages')">Dups</button>
+                                    <button id="sm-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsPages', this)">Expand</button>
+                                </div>
+                            </div>
+                            <textarea id="sm-customDomainsPages" class="mono sub-pool-box" rows="4" placeholder="my-pages.pages.dev"></textarea>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="field">
+                    <label class="field-label">Ports</label>
+                    <select id="sm-portsMode">
+                        <option value="global">Use Global Ports (Random)</option>
+                        <option value="custom">Custom Ports for this Subscription</option>
+                    </select>
+                    <div id="sm-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px;">
+                        <div class="field">
+                            <label class="field-label">TLS Ports (1 or multiple)</label>
+                            <div id="sm-customPortsTLS" class="check-grid"></div>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">No-TLS Ports (1 or multiple)</label>
+                            <div id="sm-customPortsNoTLS" class="check-grid"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="previewFromEditor()">Live Preview</button>
+            <button class="btn" type="button" onclick="closeModal('sub-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveSubModal()">Apply Subscription</button>
+        </div>
+    </div>
+</div>
+
+<!-- Pool Add Modal (IP / Worker / Pages) -->
+<div id="pool-add-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <h3 id="pool-add-title">Add Entries</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('pool-add-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label class="field-label">Enter one item per line or comma-separated:</label>
+                <textarea id="pool-add-textarea" class="mono" style="min-height: 150px;" placeholder="104.21.32.1&#10;172.66.210.0/24&#10;www.speedtest.net"></textarea>
+                <div style="margin-top: 8px;">
+                    <label class="switch"><input type="checkbox" id="pool-add-dedupe" checked> <span>Skip entries already in list</span></label>
+                </div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('pool-add-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="confirmPoolAdd()">Add Entries</button>
+        </div>
+    </div>
+</div>
+
+<!-- Custom Server Edit Modal -->
+<div id="server-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <h3>Edit WS Server</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('server-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="grid-2">
+                <div class="field" style="grid-column: 1 / -1;">
+                    <label class="field-label">Protocol</label>
+                    <select id="srv-protocol"><option value="vless">VLESS</option><option value="vmess">VMess</option><option value="trojan">Trojan</option></select>
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                    <label class="field-label">Remarks / Name</label>
+                    <input type="text" id="srv-name" placeholder="My Server">
+                </div>
+                <div class="field"><label class="field-label">Address</label><input type="text" id="srv-address" class="mono"></div>
+                <div class="field"><label class="field-label">Port</label><input type="text" id="srv-port" class="mono"></div>
+                <div class="field" style="grid-column: 1 / -1;"><label class="field-label">UUID / Password</label><input type="text" id="srv-id" class="mono"></div>
+                <div class="field"><label class="field-label">WS Path</label><input type="text" id="srv-path" class="mono"></div>
+                <div class="field"><label class="field-label">WS Host</label><input type="text" id="srv-host" class="mono"></div>
+                <div class="field" style="display:flex; align-items:center; padding-top:18px;">
+                    <label class="switch"><input type="checkbox" id="srv-tls"> <span>TLS Enabled</span></label>
+                </div>
+                <div class="field"><label class="field-label">SNI</label><input type="text" id="srv-sni" class="mono"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('server-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveServerModal()">Save Server</button>
+        </div>
+    </div>
+</div>
+
+<!-- Bulk Modal -->
+<div id="bulk-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h3 id="bulk-modal-title">Bulk Edit</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('bulk-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <label class="field-label" id="bulk-modal-hint">One entry per line.</label>
+            <textarea id="bulk-textarea" class="mono" style="min-height: 320px;"></textarea>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('bulk-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveBulkModal()">Apply Lines</button>
+        </div>
+    </div>
+</div>
+
+<!-- F&F Preset Modal -->
+<div id="preset-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h3 id="preset-modal-title">Edit Preset</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('preset-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label class="field-label">Preset Name</label>
+                <input type="text" id="pm-name" placeholder="e.g. Fragment v1">
+            </div>
+            <div class="field">
+                <div class="divider-row" style="margin-bottom:6px;">
+                    <label class="field-label" style="margin:0;">Value</label>
+                    <div id="pm-json-tools" class="hidden" style="display:flex; gap:6px; align-items:center;">
+                        <span id="pm-json-status" class="badge badge-neutral">JSON</span>
+                        <button class="btn btn-sm" type="button" onclick="formatFmJson(true)">Format</button>
+                        <button class="btn btn-sm" type="button" onclick="formatFmJson(false)">Minify</button>
+                    </div>
+                </div>
+                <textarea id="pm-value" class="mono" style="min-height: 200px;"></textarea>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('preset-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="savePresetModal()">Save Preset</button>
+        </div>
+    </div>
+</div>
+
+<!-- Live Preview Modal -->
+<div id="preview-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog wide">
+        <div class="modal-header">
+            <div>
+                <h3 id="pv-title">Subscription Output Preview</h3>
+                <div id="pv-meta" class="card-subtitle">Loading...</div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('preview-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <div class="divider-row" style="margin-bottom:6px;">
+                    <label class="field-label" style="margin:0;">Raw Output (exact response served by endpoint)</label>
+                    <button class="btn btn-sm btn-soft" type="button" onclick="copyText(document.getElementById('pv-output').value)">Copy Output</button>
+                </div>
+                <textarea id="pv-output" class="mono" style="min-height: 280px;" readonly></textarea>
+            </div>
+            <div id="pv-decoded-wrap" class="field hidden">
+                <label class="field-label">Decoded Content (Base64 preview)</label>
+                <textarea id="pv-decoded" class="mono" style="min-height: 180px;" readonly></textarea>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-primary" type="button" onclick="closeModal('preview-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Update Details Modal -->
+<div id="update-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <div>
+                <h3 id="upd-title">Update Available</h3>
+                <div id="upd-meta" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('update-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
+                <span class="badge badge-neutral mono" id="upd-cur-ver"></span>
+                <span style="color: var(--text-muted); font-size:12px;">&#8594;</span>
+                <span class="badge badge-success mono" id="upd-new-ver"></span>
+                <span id="upd-date" class="hint" style="margin:0;"></span>
+            </div>
+            <div class="field">
+                <label class="field-label">Release Notes</label>
+                <div id="upd-notes" class="release-notes-box"></div>
+            </div>
+            <div id="upd-assets-wrap" class="field hidden">
+                <label class="field-label">Release Files</label>
+                <div id="upd-assets" style="display:flex; gap:8px; flex-wrap:wrap;"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="checkForUpdates(true)">Re-check</button>
+            <button class="btn" type="button" onclick="closeModal('update-modal')">Close</button>
+            <a id="upd-github-link" class="btn btn-primary" target="_blank" rel="noopener noreferrer">Open Release on GitHub</a>
+        </div>
+    </div>
+</div>
+
+<!-- QR Code Modal -->
+<div id="qr-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <div>
+                <h3 id="qr-title">QR Code</h3>
+                <div id="qr-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('qr-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="qr-stage">
+                <div id="qr-svg-wrap" class="qr-box"></div>
+                <div id="qr-error" class="badge badge-danger hidden"></div>
+                <div id="qr-payload" class="qr-payload mono"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="copyText(currentQrText)">Copy</button>
+            <button id="qr-dl-svg" class="btn" type="button" onclick="downloadQr('svg')">SVG</button>
+            <button id="qr-dl-png" class="btn btn-soft" type="button" onclick="downloadQr('png')">Download PNG</button>
+            <button class="btn btn-primary" type="button" onclick="closeModal('qr-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- GeoIP Provider Editor Modal -->
+<div id="geo-provider-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <h3 id="gp-modal-title">Add GeoIP Provider</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('geo-provider-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="grid-2" style="gap: 10px 14px;">
+                <div class="field">
+                    <label class="field-label">Provider Name</label>
+                    <input type="text" id="gp-name" placeholder="e.g. My GeoIP Worker">
+                </div>
+                <div class="field">
+                    <label class="field-label">Request Type</label>
+                    <select id="gp-type">
+                        <option value="single_get">Single GET (URL Template)</option>
+                        <option value="single_post">Single POST (JSON)</option>
+                        <option value="batch_countryis">Country.is Batch POST</option>
+                        <option value="batch_ipapi">ip-api.com Batch POST</option>
+                    </select>
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                    <label class="field-label">API URL Template</label>
+                    <input type="text" id="gp-url" class="mono" placeholder="https://my-geoip.workers.dev/{ip}">
+                    <div class="hint">Use <span class="mono">{ip}</span> (auto-resolved via DoH — avoids domain limits) or <span class="mono">{query}</span> (raw domain/IP).</div>
+                </div>
+                <div class="field">
+                    <label class="field-label">Timeout (ms)</label>
+                    <input type="text" id="gp-timeoutMs" class="mono" placeholder="3500">
+                </div>
+                <div class="field" style="display:flex; align-items:center; padding-top:18px;">
+                    <label class="switch"><input type="checkbox" id="gp-enabled" checked> <span>Provider Enabled</span></label>
+                </div>
+                <div id="gp-post-body-wrap" class="field hidden" style="grid-column: 1 / -1;">
+                    <label class="field-label">POST JSON Body Template (optional)</label>
+                    <input type="text" id="gp-postBody" class="mono" placeholder='{"ip":"{ip}"}'>
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                    <label class="field-label">Custom Headers (optional, JSON or Key: Value per line)</label>
+                    <textarea id="gp-headers" class="mono" style="min-height: 60px;" rows="2" placeholder="Authorization: Bearer ..."></textarea>
+                </div>
+            </div>
+
+            <div class="modal-section" style="margin-top: 12px;">
+                <div class="modal-section-title">Custom JSON Field Mapping (Optional — Auto-Detected if Blank)</div>
+                <div class="grid-2" style="gap: 8px 12px;">
+                    <div class="field" style="margin:0;"><label class="field-label">Country Code Field</label><input type="text" id="gp-codeField" class="mono" placeholder="country_code"></div>
+                    <div class="field" style="margin:0;"><label class="field-label">Country Name Field</label><input type="text" id="gp-countryField" class="mono" placeholder="country"></div>
+                    <div class="field" style="margin:0;"><label class="field-label">IP Field</label><input type="text" id="gp-ipField" class="mono" placeholder="ip"></div>
+                    <div class="field" style="margin:0;"><label class="field-label">Flag Emoji Field</label><input type="text" id="gp-flagField" class="mono" placeholder="flag"></div>
+                </div>
+            </div>
+
+            <div class="modal-section" style="margin-top: 10px;">
+                <div class="modal-section-title">Test Provider Live</div>
+                <div class="input-group">
+                    <input type="text" id="gp-test-target" class="mono" value="8.8.8.8" placeholder="8.8.8.8 or domain.com">
+                    <button id="gp-test-btn" class="btn btn-sm btn-soft" type="button" onclick="testGeoProviderInModal()">Test</button>
+                </div>
+                <div id="gp-test-result" class="hint" style="margin-top:6px;"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('geo-provider-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveGeoProviderModal()">Apply Provider</button>
+        </div>
+    </div>
+</div>
+
+<!-- Sublink Name Modal -->
+<div id="sublink-name-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <h3>Subscription Link Name</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('sublink-name-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label class="field-label" for="sln-name">Optional Label / Name</label>
+                <input type="text" id="sln-name" placeholder="e.g. Patterniha Free Configs">
+                <div class="hint">Leave blank to remove custom name.</div>
+            </div>
+            <div class="field">
+                <label class="field-label">Subscription URL</label>
+                <div id="sln-url" class="confirm-target mono"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('sublink-name-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveSublinkNameModal()">Save Name</button>
+        </div>
+    </div>
+</div>
+
+<!-- Server Geo Info Modal -->
+<div id="geo-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <div>
+                <h3 id="geo-title">Server Location</h3>
+                <div id="geo-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('geo-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="mini-stats" style="margin:0;">
+                <div class="mini-stat" style="grid-column: 1 / -1;">
+                    <div class="mini-stat-label">Origin Host / Address</div>
+                    <div class="mini-stat-val mono" id="geo-host" style="overflow-wrap:anywhere;">-</div>
+                </div>
+                <div class="mini-stat">
+                    <div class="mini-stat-label">Resolved IP</div>
+                    <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:2px;">
+                        <span class="mini-stat-val mono" id="geo-ip" style="margin:0; overflow-wrap:anywhere;">-</span>
+                        <button id="geo-copy-ip" class="btn btn-sm" type="button" onclick="copyText(document.getElementById('geo-ip').textContent)">Copy</button>
+                    </div>
+                </div>
+                <div class="mini-stat">
+                    <div class="mini-stat-label">Country</div>
+                    <div class="mini-stat-val" id="geo-country">-</div>
+                </div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button id="geo-prepend-btn" class="btn btn-soft hidden" type="button"></button>
+            <button class="btn btn-primary" type="button" onclick="closeModal('geo-modal')">Close</button>
+        </div>
+    </div>
+</div>
+
+<!-- Source Picker Modal -->
+<div id="source-picker-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <div>
+                <h3 id="sp-title">Select Sources</h3>
+                <div id="sp-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('source-picker-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="divider-row" style="margin-bottom: 10px;">
+                <input type="search" id="sp-search" style="flex:1; min-width:160px;" placeholder="Filter items...">
+                <div style="display:flex; gap:6px; align-items:center;">
+                    <span id="sp-count" class="badge badge-primary">0</span>
+                    <button class="btn btn-sm" type="button" onclick="toggleAllSourcePicker(true)">All</button>
+                    <button class="btn btn-sm" type="button" onclick="toggleAllSourcePicker(false)">None</button>
+                </div>
+            </div>
+            <div id="sp-list" class="dedupe-occ-list" style="max-height: 50vh; overflow-y: auto;"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('source-picker-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="applySourcePicker()">Apply Selection</button>
+        </div>
+    </div>
+</div>
+
+<!-- Duplicate Checker Modal -->
+<div id="dedupe-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+        <div class="modal-header">
+            <div>
+                <h3>Duplicate Entries</h3>
+                <div id="dedupe-subtitle" class="card-subtitle"></div>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('dedupe-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="divider-row" style="margin-bottom: 10px;">
+                <span id="dedupe-count" class="badge badge-warning">0 selected</span>
+                <div style="display:flex; gap:6px;">
+                    <button class="btn btn-sm" type="button" onclick="toggleAllDedupeChecks(true)">Select Extras</button>
+                    <button class="btn btn-sm" type="button" onclick="toggleAllDedupeChecks(false)">Unselect All</button>
+                </div>
+            </div>
+            <div id="dedupe-list" class="list-stack"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('dedupe-modal')">Cancel</button>
+            <button id="dedupe-apply-btn" class="btn btn-danger" style="background: var(--danger); color: #fff;" type="button" onclick="applyDedupeSelection()">Delete Selected (0)</button>
+        </div>
+    </div>
+</div>
+
+<!-- Confirm Delete Modal -->
+<div id="confirm-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog confirm-dialog">
+        <div class="modal-header">
+            <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+                <div class="confirm-icon">
+                    <svg width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
+                </div>
+                <h3 id="cfm-title">Confirm Delete</h3>
+            </div>
+            <button class="btn btn-sm btn-icon" type="button" onclick="resolveConfirm(false)">&#10005;</button>
+        </div>
+        <div class="modal-body" style="padding: 16px 18px;">
+            <p id="cfm-message" style="margin:0 0 10px; font-size:13.5px; color:var(--text);"></p>
+            <div id="cfm-target" class="confirm-target mono hidden"></div>
+        </div>
+        <div class="modal-footer">
+            <button id="cfm-cancel-btn" class="btn" type="button" onclick="resolveConfirm(false)">Cancel</button>
+            <button id="cfm-ok-btn" class="btn btn-danger" style="background: var(--danger); color: #fff;" type="button" onclick="resolveConfirm(true)">Delete</button>
+        </div>
+    </div>
+</div>
+
+<script src="./qr.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>
