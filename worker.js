@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.8.5';
+const APP_VERSION = 'v1.9.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -113,6 +113,7 @@ const DEFAULT_CONFIG = {
     domainsWorker: [],
     domainsPages: [],
     defaultSublink: [],
+    sublinkNames: {},
     customServers: [],
     alpnList: ['http/1.1', 'h2', 'h3'],
     fpList: ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'],
@@ -159,8 +160,10 @@ const Base64 = {
     }
 };
 
-let cachedConfig = null, lastCacheFetch = 0;
+let cachedConfig = null, lastCacheFetch = 0, lastForceRefresh = 0;
 const CACHE_TTL = 30000;
+const PROXY_CACHE_TTL = 300000;
+const FORCE_REFRESH_COOLDOWN = 30000;
 const PLATFORMS = ['Windows', 'macOS', 'Android', 'iOS', 'Linux'];
 const ALL_TLS_PORTS = [443, 8443, 2053, 2083, 2087, 2096];
 const ALL_NOTLS_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
@@ -536,6 +539,10 @@ function migrateLegacyConfig(config) {
     } else {
         config.geoProviders = config.geoProviders.map(normalizeGeoProvider);
     }
+    if (!config.sublinkNames || typeof config.sublinkNames !== 'object' || Array.isArray(config.sublinkNames)) {
+        config.sublinkNames = {};
+        changed = true;
+    }
     if (!Array.isArray(config.fmPresets)) {
         config.fmPresets = structuredClone(DEFAULT_CONFIG.fmPresets);
         changed = true;
@@ -606,9 +613,9 @@ function migrateLegacyConfig(config) {
     return { config, changed };
 }
 
-async function getConfig(env) {
+async function getConfig(env, forceRefresh = false, maxAge = CACHE_TTL) {
     const now = Date.now();
-    if (cachedConfig && (now - lastCacheFetch < CACHE_TTL)) return cachedConfig;
+    if (!forceRefresh && cachedConfig && (now - lastCacheFetch < maxAge)) return cachedConfig;
 
     let config, needsSave = false;
     const raw = (await env.KV.get('worker_config'))?.trim();
@@ -1170,12 +1177,15 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
                 updatedConfig.subscriptions = (updatedConfig.subscriptions || []).map(normalizeSubscription);
                 updatedConfig.geoProviders = (updatedConfig.geoProviders || []).map(normalizeGeoProvider);
+                if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
+                    updatedConfig.sublinkNames = {};
+                }
 
                 let nextCookie = null;
                 if (cleanStr(newAdminPassword)) {
@@ -2135,15 +2145,23 @@ async function handleWebSocketProxy(request, env) {
 
     if (env?.KV) {
         let config = null;
-        try { config = await getConfig(env); } catch {}
+        try { config = await getConfig(env, false, PROXY_CACHE_TTL); } catch {}
         if (config) {
-            const hasSubAuth = (config.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
-            const mustVerify = !!config.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
-            if (mustVerify) {
-                if (pathSegments.length < 2 || !(await verifyWsSegment(firstSeg, encodedTarget, config))) {
-                    return new Response('Forbidden', { status: 403 });
-                }
+            const checkAuth = async (cfg) => {
+                const hasSubAuth = (cfg.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
+                const mustVerify = !!cfg.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
+                if (!mustVerify) return true;
+                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg));
+            };
+            let allowed = await checkAuth(config);
+            if (!allowed && (Date.now() - lastForceRefresh >= FORCE_REFRESH_COOLDOWN)) {
+                lastForceRefresh = Date.now();
+                try {
+                    const fresh = await getConfig(env, true, PROXY_CACHE_TTL);
+                    if (fresh) allowed = await checkAuth(fresh);
+                } catch {}
             }
+            if (!allowed) return new Response('Forbidden', { status: 403 });
         }
     }
     let decoded;
@@ -3799,6 +3817,31 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </div>
 </div>
 
+<!-- Sublink Name Modal -->
+<div id="sublink-name-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <h3>Subscription Link Name</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('sublink-name-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label class="field-label" for="sln-name">Optional Label / Name</label>
+                <input type="text" id="sln-name" placeholder="e.g. Patterniha Free Configs">
+                <div class="hint">Leave blank to remove custom name.</div>
+            </div>
+            <div class="field">
+                <label class="field-label">Subscription URL</label>
+                <div id="sln-url" class="confirm-target mono"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('sublink-name-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveSublinkNameModal()">Save Name</button>
+        </div>
+    </div>
+</div>
+
 <!-- Server Geo Info Modal -->
 <div id="geo-modal" class="modal-backdrop hidden">
     <div class="modal-dialog narrow">
@@ -4217,7 +4260,8 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
-        geoProviders: src.geoProviders || []
+        geoProviders: src.geoProviders || [],
+        sublinkNames: src.sublinkNames || {}
     });
 }
 
@@ -5051,17 +5095,24 @@ function renderSourceList(containerId, items, kind) {
                 const countryTxt = geo?.countryCode ? (' · ' + (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')') : '';
                 meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
             }
+        } else if (kind === 'sublink' && val) {
+            const slName = (state.sublinkNames || {})[val] || '';
+            if (slName) meta = '<div class="item-meta" style="color:var(--primary); font-weight:600;">' + escapeHtml(slName) + '</div>';
         }
         const geoIcon = geo?.flag ? geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
+        const moveBtns =
+            '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', -1)">&#8593;</button>' +
+            '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === items.length - 1 ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', 1)">&#8595;</button>';
         const editBtn = kind === 'custom'
             ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)">' + geoIcon + '</button>' +
               '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
-            : '';
+            : '<button class="btn btn-sm btn-soft" type="button" title="Set Optional Name" onclick="openSublinkNameModal(' + idx + ')">Name</button>';
 
         row.innerHTML =
             '<span class="item-num">' + (idx + 1) + '</span>' +
             '<div class="item-body">' + meta + '<input type="text" class="mono" placeholder="Enter URL / Config link..."></div>' +
             '<div class="item-actions">' +
+                moveBtns +
                 editBtn +
                 '<button class="btn btn-sm btn-danger" type="button" onclick="deleteSourceItem(\\'' + kind + '\\', ' + idx + ')">&#10005;</button>' +
             '</div>';
@@ -5069,8 +5120,17 @@ function renderSourceList(containerId, items, kind) {
         const inp = row.querySelector('input');
         inp.value = val;
         inp.addEventListener('input', () => {
-            if (kind === 'custom') state.customServers[idx] = inp.value.trim();
-            else state.defaultSublink[idx] = inp.value.trim();
+            const nextVal = inp.value.trim();
+            if (kind === 'custom') {
+                state.customServers[idx] = nextVal;
+            } else {
+                const prevVal = state.defaultSublink[idx];
+                state.defaultSublink[idx] = nextVal;
+                if (prevVal && prevVal !== nextVal && state.sublinkNames?.[prevVal]) {
+                    if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
+                    delete state.sublinkNames[prevVal];
+                }
+            }
             markDirty(true);
         });
         el.appendChild(row);
@@ -5109,10 +5169,50 @@ window.deleteSourceItem = async (kind, idx) => {
         if (!ok) return;
     }
     arr.splice(idx, 1);
+    if (kind === 'sublink' && val && state.sublinkNames?.[val] && !arr.includes(val)) {
+        delete state.sublinkNames[val];
+    }
     markDirty(true);
     updateCounts();
     renderSources();
 };
+
+window.moveSourceItem = (kind, idx, dir) => {
+    const arr = kind === 'custom' ? state.customServers : state.defaultSublink;
+    const target = idx + dir;
+    if (target < 0 || target >= arr.length) return;
+    [arr[idx], arr[target]] = [arr[target], arr[idx]];
+    markDirty(true);
+    renderSources();
+};
+
+let editingSublinkNameIdx = -1;
+window.openSublinkNameModal = (idx) => {
+    const url = (state.defaultSublink[idx] || '').trim();
+    if (!url) return toast('Enter a subscription URL first before naming it', 'error');
+    editingSublinkNameIdx = idx;
+    document.getElementById('sln-url').textContent = url;
+    const inp = document.getElementById('sln-name');
+    inp.value = (state.sublinkNames || {})[url] || '';
+    openModal('sublink-name-modal');
+    setTimeout(() => inp.focus(), 40);
+};
+
+window.saveSublinkNameModal = () => {
+    const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
+    if (!url) return closeModal('sublink-name-modal');
+    const name = document.getElementById('sln-name').value.trim();
+    if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
+    if (name) state.sublinkNames[url] = name;
+    else delete state.sublinkNames[url];
+    markDirty(true);
+    renderSources();
+    closeModal('sublink-name-modal');
+};
+
+document.getElementById('sln-name').addEventListener('keypress', e => {
+    if (e.key === 'Enter') saveSublinkNameModal();
+});
 
 window.openBulkModal = (kind) => {
     bulkMode = kind;
@@ -5774,19 +5874,29 @@ window.openSourcePicker = (kind) => {
     const listEl = document.getElementById('sp-list');
     listEl.innerHTML = '';
     allItems.forEach((raw, idx) => {
-        let label = raw;
+        let labelHtml = '';
+        let searchText = raw;
         if (isCustom) {
+            let label = raw;
             const p = parseServerLink(raw);
             if (p) label = (p.protocol ? p.protocol.toUpperCase() + ' · ' : '') + (p.name || p.host || p.address || raw) + (p.host && p.name ? ' (' + p.host + ')' : '');
+            searchText = label + ' ' + raw;
+            labelHtml = '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(label) + '</span>';
+        } else {
+            const slName = (state.sublinkNames || {})[raw] || '';
+            searchText = slName + ' ' + raw;
+            labelHtml = slName
+                ? '<div style="min-width:0; overflow:hidden;"><div style="font-weight:700; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(slName) + '</div><div class="mono" style="font-size:11px; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + escapeHtml(raw) + '</div></div>'
+                : '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(raw) + '</span>';
         }
         const checked = !isSelectedMode || selSet.has(raw);
         const row = document.createElement('label');
         row.className = 'dedupe-occ';
-        row.dataset.search = (label + ' ' + raw).toLowerCase();
+        row.dataset.search = searchText.toLowerCase();
         row.innerHTML =
             '<div style="display:flex; align-items:center; gap:8px; min-width:0; flex:1;">' +
                 '<input type="checkbox" ' + (checked ? 'checked' : '') + '>' +
-                '<span class="mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">#' + (idx + 1) + ' · ' + escapeHtml(label) + '</span>' +
+                labelHtml +
             '</div>';
         const cb = row.querySelector('input');
         cb.dataset.raw = raw;
