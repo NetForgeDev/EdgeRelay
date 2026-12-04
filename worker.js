@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v1.8.1';
+const APP_VERSION = 'v1.8.5';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -997,7 +997,7 @@ async function queryGeoProvider(provider, pendingItems, ipByHost, budget = null)
     return found;
 }
 
-async function lookupGeoBatch(env, ctx, rawHosts, config = DEFAULT_CONFIG, maxBudget = 38, pendingOut = null) {
+async function lookupGeoBatch(env, ctx, rawHosts, config = DEFAULT_CONFIG, maxBudget = 38, pendingOut = null, cacheOnly = false) {
     const hosts = [...new Set((rawHosts || []).map(h => cleanStr(h).replace(/[\[\]]/g, '')).filter(Boolean))].slice(0, 150);
     const out = {};
     if (!hosts.length) return out;
@@ -1017,7 +1017,7 @@ async function lookupGeoBatch(env, ctx, rawHosts, config = DEFAULT_CONFIG, maxBu
             needResolve.push(h);
         }
     }
-    if (!needResolve.length) return out;
+    if (!needResolve.length || cacheOnly) return out;
 
     const providers = (config?.geoProviders?.length ? config.geoProviders : DEFAULT_GEO_PROVIDERS).filter(p => p.enabled !== false && p.url);
     const needsDoH = providers.some(p => p.type === 'batch_countryis' || p.type === 'batch_ipapi' || !(/\{query\}|\{host\}/i.test(p.url) && !/\{ip\}/i.test(p.url)));
@@ -1397,9 +1397,9 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     if (relativePath === '/geo-lookup' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
-            const { hosts, draftProviders } = await request.json();
+            const { hosts, draftProviders, cacheOnly } = await request.json();
             const effCfg = Array.isArray(draftProviders) ? { ...config, geoProviders: draftProviders.map(normalizeGeoProvider) } : config;
-            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : [], effCfg);
+            const results = await lookupGeoBatch(env, ctx, Array.isArray(hosts) ? hosts : [], effCfg, 38, null, !!cacheOnly);
             return new Response(JSON.stringify({ results }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
@@ -2517,9 +2517,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
 }
-.qc-item-info { min-width: 0; flex: 1; }
+.qc-item-info { min-width: 0; flex: 1 1 220px; }
+.qc-item-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
 .qc-item-tag { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; margin-bottom: 4px; }
 .qc-item-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; font-size: 11.5px; color: var(--text-muted); }
+@media (max-width: 600px) {
+    .qc-item { flex-direction: column; align-items: stretch; }
+    .qc-item-info { flex: 0 0 auto; width: 100%; }
+    .qc-item-actions { width: 100%; justify-content: flex-end; padding-top: 6px; border-top: 1px dashed var(--border); }
+}
 
 .switch { position: relative; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 13px; font-weight: 500; }
 .switch input {
@@ -4127,6 +4133,36 @@ let presetExpanded = { cs: false, fm: false };
 let poolDisplayMode = { 'cfg-ipList': 'comma', 'cfg-domainsWorker': 'comma', 'cfg-domainsPages': 'comma' };
 let ipFilter = 'all';
 let latestUpdateInfo = null;
+let hostGeoCache = {};
+
+function mergeGeoCache(results) {
+    if (!results || typeof results !== 'object') return;
+    Object.entries(results).forEach(([k, v]) => {
+        if (v && v.countryCode) {
+            hostGeoCache[k.toLowerCase()] = v;
+            if (v.ip) hostGeoCache[v.ip.toLowerCase()] = v;
+        }
+    });
+}
+
+async function hydrateCustomServerGeoFromCache() {
+    const hosts = [...new Set((state?.customServers || []).map(raw => {
+        const p = parseServerLink((raw || '').trim());
+        return p?.address ? p.address.replace(/[\\[\\]]/g, '') : '';
+    }).filter(Boolean))];
+    if (!hosts.length) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts, cacheOnly: true })
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        mergeGeoCache(data.results);
+        renderSources();
+    } catch {}
+}
 
 function buildComparableSnapshot(baseObj, readFromDom = false) {
     const src = baseObj || {};
@@ -5006,12 +5042,19 @@ function renderSourceList(containerId, items, kind) {
         const row = document.createElement('div');
         row.className = 'item-row';
         let meta = '';
+        let geo = null;
         if (kind === 'custom' && val) {
             const p = parseServerLink(val);
-            if (p) meta = '<div class="item-meta mono">' + p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + '</div>';
+            if (p) {
+                const cleanAddr = (p.address || '').replace(/[\\[\\]]/g, '').toLowerCase();
+                geo = cleanAddr ? hostGeoCache[cleanAddr] : null;
+                const countryTxt = geo?.countryCode ? (' · ' + (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')') : '';
+                meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
+            }
         }
+        const geoIcon = geo?.flag ? geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
         const editBtn = kind === 'custom'
-            ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)"><svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg></button>' +
+            ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)">' + geoIcon + '</button>' +
               '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
             : '';
 
@@ -5331,6 +5374,8 @@ window.inspectCustomServerGeo = async (idx, btn) => {
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
+        mergeGeoCache(data.results);
+        renderSources();
         const geo = data.results?.[p.address.replace(/[\\[\\]]/g, '')] || null;
         openGeoModal(p.name || p.address, p.address, geo, idx);
     } catch (e) {
@@ -5403,6 +5448,8 @@ window.autoFlagAllCustomServers = async () => {
             markDirty(true);
             renderSources();
         }
+        mergeGeoCache(geoAll);
+        if (updated === 0 && Object.keys(geoAll).length) renderSources();
         const parts = ['Added flags to ' + updated + ' server(s)'];
         if (skippedFlagged) parts.push(skippedFlagged + ' already flagged');
         if (failed) parts.push(failed + ' unresolved');
@@ -6117,6 +6164,7 @@ async function loadConfig() {
     applyStateToUi();
     checkForUpdates(false);
     loadBackups();
+    hydrateCustomServerGeoFromCache();
 }
 
 function applyStateToUi() {
@@ -6363,7 +6411,7 @@ function renderQcResults(data) {
                     '<span class="mono">' + escapeHtml(item.server + ':' + item.port) + '</span>' +
                 '</div>' +
             '</div>' +
-            '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
+            '<div class="qc-item-actions">' +
                 '<button class="btn btn-sm btn-icon qc-geo-btn" type="button" title="Server IP &amp; Country">' + geoBtnLabel + '</button>' +
                 '<button class="btn btn-sm btn-soft qc-copy-btn" type="button">Copy</button>' +
                 '<button class="btn btn-sm qc-b64-btn" type="button">Base64</button>' +

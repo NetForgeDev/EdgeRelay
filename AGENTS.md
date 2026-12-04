@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v1.8.1)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v1.8.5)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -35,7 +35,7 @@ Requests are routed strictly in this order:
    - Strips `pathSegments[0]`, decodes target, and forwards WS stream to origin (`0%` throughput impact; `<0.2ms` warm handshake overhead via isolate-cached `CryptoKey` in `hmacKeyCache`).
 2. **Admin Panel (`config.adminPath`, default `/panel`) → `handleAdminPanel(...)`:**
    - Authenticated via stateless **HMAC-SHA256 `HttpOnly` cookie (`cf_sub_auth`)** signed with `config.adminPassword` (password rotation invalidates all old sessions).
-   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup`, `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`.
+   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`.
 3. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
    - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath` (no `/64` or `/raw` URL suffixes; each profile defines its own `coreType` and `outputFormat`). Optional `?sublink=` query param supported.
    - Response headers ALWAYS include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url: GITHUB_REPO_URL`, and `Support-Url: GITHUB_REPO_URL` (mandatory attribution — do NOT make GitHub URL headers removable).
@@ -65,7 +65,7 @@ Requests are routed strictly in this order:
 Six top-level tabs:
 1. **Subscriptions:** Search bar, profile cards (Copy URL with `#Name`, offline QR Code modal, Live Preview, Duplicate, Delete), rich modal editor with selective source picker (`#source-picker-modal`, matched by entry string not index), Fragment/F&F method, ECH+DNS, Proxy Access Token, Random Path generator, and Network & Pools Override.
 2. **Quick Convert:** Universal input (URIs, Base64, Sing-box/Xray JSON, up to 15 `http/https` subLinks), visible `Auto Country Flag` toggle (default ON), collapsible Settings (`Remove Duplicates`, `Extra Servers`, Network & Pools Override, load preset from any Subscription), automatic 15-host GeoIP chunk hydration, bulk & per-item Copy/Base64/QR/Geo Inspect.
-3. **Sources:** Custom Servers (WS) & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`), visual WS server editor, Bulk import, per-row GeoIP inspect + prepend flag, and batch **Auto Flag** (with confirm modal + skips servers already starting with a flag emoji `0x1F1E6–0x1F1FF`).
+3. **Sources:** Custom Servers (WS) & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`), visual WS server editor, Bulk import, per-row GeoIP inspect + prepend flag, persistent country/flag badges hydrated on panel load via `cacheOnly` KV lookup (`hostGeoCache`), and batch **Auto Flag** (with confirm modal + skips servers already starting with a flag emoji `0x1F1E6–0x1F1FF`).
 4. **Network & Pools:** IP/CIDR/Domain Pool (live `All / IPv4 / IPv6 / Domains` filter preserving hidden items & order), `Sep: ,` / `Sep: ↵` toggle, `Expand/Collapse`, `+ Add` modal (with optional duplicate skip), interactive **Duplicate Manager (`Dups` → `#dedupe-modal`)** across all 9 global & override pools, Worker/Pages domains, compact port grids, interactive ALPN/FP toggle chips.
 5. **F&F Presets:** Cipher Suites (`cs`) & Final Masks (`fm`) library (collapsible > 4 items, `Fragment v1` & `v2` defaults, live JSON validator + Format/Minify).
 6. **General & Security:** Fallback Masquerade URL, randomizable Admin Panel Path, password change, Proxy Access Token (`Require` toggle + `Rotate`/`Copy`), 6-tile live System Overview, Clear Sub Cache + Update Checker, **GeoIP API Providers** (priority `↑`/`↓`, live `Test`, `Clear Geo Cache`, `Reset Defaults`), and **Backup & Restore** (local JSON Export/Import + up to 10 KV Snapshots).
@@ -85,9 +85,10 @@ Other built-in UI components:
    - NEVER use literal backticks `` ` `` inside client JS (use `\x60`).
    - ALWAYS double-escape backslashes in client strings/regexes (`\\n`, `\\r`, `\\\\`, `\\[`, `\\]`).
 3. **Schema Compatibility:** Any new config/subscription/provider field MUST be added to `DEFAULT_CONFIG`/`BASE_SUB_DEFAULTS`, normalized in `normalizeSubscription`/`normalizeGeoProvider`/`migrateLegacyConfig`, and included in `buildComparableSnapshot` if editable in UI.
-4. **Mobile & Cross-Browser Safety:** Preserve `overflow-x: clip`, `minmax(0, 1fr)`, `min-width: 0`, `@media (max-width: 600px)` rules (`.item-row`, `.backup-row`). NEVER use `<linearGradient id="...">` inside inline HTML `<svg>` elements inside `.hidden` containers (WebKit bug — keep gradients on CSS `.auth-logo`/`.brand-icon`). Keep `<title>EdgeRelay</title>`.
+4. **Mobile & Cross-Browser Safety:** Preserve `overflow-x: clip`, `minmax(0, 1fr)`, `min-width: 0`, and `@media (max-width: 600px)` rules (`.item-row`, `.backup-row`, `.qc-item` — always place `@media` overrides *after* base `flex: 1 1 220px` rules so column flex-basis does not create vertical gaps). NEVER use `<linearGradient id="...">` inside inline HTML `<svg>` elements inside `.hidden` containers (WebKit bug — keep gradients on CSS `.auth-logo`/`.brand-icon`). Keep `<title>EdgeRelay</title>`.
 5. **Cloudflare Free-Tier Safety:** Never add per-connection KV reads/writes in `handleWebSocketProxy`; keep batch operations safely under the **50 subrequest/invocation** limit via client-side chunking (15 items/chunk) and consolidated KV maps.
 6. **Always Preserve Attribution:** Keep `Profile-Web-Page-Url` and `Support-Url` headers pointing to `GITHUB_REPO_URL` and keep the AGPL-3.0 header.
+7. **Keep `AGENTS.md` Synchronized:** Whenever routes, KV keys, UI architecture, version milestones, or critical constraints change, update `AGENTS.md` alongside the code changes.
 
 ---
 
