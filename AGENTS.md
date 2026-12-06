@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v2.5.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v2.6.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -13,12 +13,12 @@ It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** bac
 Source code is organized modularly under `src/` and compiled into a single self-contained `worker.js` (plus `_worker.zip`) using the stdlib-only Python builder `build.py` (no Node.js / npm required):
 - `src/config.js` — License header, constants (`APP_VERSION`, `GITHUB_REPO_URL`), `DEFAULT_CONFIG`, `DEFAULT_GEO_PROVIDERS`, `BASE_SUB_DEFAULTS`, normalization, `migrateLegacyConfig`, `getConfig`.
 - `src/utils.js` — `Base64`, IPv4/IPv6/CIDR helpers, `addressSelector`, `fetchWithTimeout`, version & URL helpers.
-- `src/crypto.js` — Admin HMAC-SHA256 cookie auth (`signHmac`, `createSessionCookie`, `isAuthenticated`) & Stealth Base62 proxy token (`bytesToBase62`, `base62ToBytes`, `hmacKeyCache`, `resolveWsPathPrefix`, `verifyWsSegment`).
+- `src/crypto.js` — Admin HMAC-SHA256 cookie auth (`signHmac`, `createSessionCookie`, `isAuthenticated`), cryptographic Telegram Mini App `initData` HMAC-SHA256 verifier (`verifyTelegramInitData`, 24h replay window + allowlist), & Stealth Base62 proxy token (`bytesToBase62`, `base62ToBytes`, `hmacKeyCache`, `resolveWsPathPrefix`, `verifyWsSegment`).
 - `src/parsers.js` — `cleanParsedServer`, `decodeUriConfig`, `extractOutboundFromJson`, `parseConfigSource`.
 - `src/geoip.js` — Cloudflare DoH, GeoIP provider chain, `lookupGeoBatch` with 50-subrequest budget protection.
 - `src/generator.js` — Sing-box / Xray / F&F / ECH builders, `generateServerVariants`, `formatVariantsOutput`, `buildSubscriptionContent`, `handleSubscriptionRequest`.
 - `src/telegram.js` — Optional Telegram Bot & Mini App webhook engine (`handleTelegramWebhook`), offline 1-bit PNG QR encoder (`encodeQrPng` reusing `generateQrMatrix`), Dashboard, paginated Subscriptions manager (toggle/core/format/duplicate/delete/QR/file), direct chat Quick Convert, Proxy Auth, Tools, KV Snapshots, Fallback URL editor, and Bot API webhook + `setChatMenuButton` (`Open Panel`) helpers.
-- `src/telegram-manage.js` — Paginated Telegram Bot CRUD managers for Input Sources (Custom Servers WS with GeoIP/rename/edit/delete/Auto-Flag + External Sub Links) and Network & Pools (IP/CIDR/Domain Pool with All/IPv4/IPv6/Dom filter & Dedupe, Worker/Pages Domains, and Global TLS/No-TLS Port toggle grid).
+- `src/telegram-manage.js` — Paginated Telegram Bot CRUD managers for Input Sources (Custom Servers WS with full per-field editing [Name, UUID/Pass, Address, Port, Host, Path, SNI, TLS], raw link edit, GeoIP/Auto-Flag, delete + External Sub Links) and Network & Pools (IP/CIDR/Domain Pool with All/IPv4/IPv6/Dom filter & Dedupe, Worker/Pages Domains, and Global TLS/No-TLS Port toggle grid).
 - `src/telegram-sub-editor.js` — Full Telegram Bot Subscription Creator (`Sing-box Clean`, `Xray F&F`, `Xray Standard`) and 6-section interactive Subscription Profile Editor (Name/Path/Random Path, Sources, 6 Gen Modes, Extra Servers, Fragment/F&F + CS/FM presets, ECH+DNS presets & schema, TLS/FP/ALPN/Headers/PacketEncoding, Proxy Auth + token rotation, and Custom IP/Domain/Port overrides).
 - `src/proxy.js` — `handleWebSocketProxy` (pure `fetch()` WebSocket reverse proxy with 5-min `PROXY_CACHE_TTL` + 30s `FORCE_REFRESH_COOLDOWN`).
 - `src/admin-api.js` — `handleAdminPanel` (all Admin Panel REST API routes).
@@ -53,7 +53,7 @@ Requests are routed strictly in this order:
    - Strips `pathSegments[0]`, decodes target, and forwards WS stream to origin (`0%` throughput impact; `<0.2ms` warm handshake overhead via isolate-cached `CryptoKey` in `hmacKeyCache`).
 2. **Admin Panel (`config.adminPath`, default `/panel`) → `handleAdminPanel(...)`:**
    - Authenticated via stateless **HMAC-SHA256 `HttpOnly` cookie (`cf_sub_auth`)** signed with `config.adminPassword` (password rotation invalidates all old sessions).
-   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`, `POST /telegram/set-webhook`, `POST /telegram/remove-webhook`, `POST /telegram/status`.
+   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`, `POST /telegram/set-webhook`, `POST /telegram/remove-webhook`, `POST /telegram/status`, `POST /telegram/miniapp-auth`.
 3. **Optional Telegram Webhook (`POST config.telegramWebhookPath`, default `/tg-webhook`) → `handleTelegramWebhook(...)`:**
    - Only active when `config.telegramEnabled && config.telegramBotToken` (zero overhead when disabled).
    - Always reads fresh config (`getConfig(env, true)`) before handling webhook updates so multiple Workers/Pages sharing the same KV never suffer stale-cache overwrites.
@@ -98,7 +98,7 @@ Other built-in UI components:
 - **Smart `Unsaved Changes` + `Discard`** (`buildComparableSnapshot` compares live DOM + `state` against `savedComparable`; manual reverts clear dirty state automatically).
 - **Unified Confirm Modal** (`confirmDelete` with `danger`/`primary`/`warning` variants; never use native `confirm()`/`prompt()`).
 - **Stacked Modal Scroll Lock** (`openModal`/`closeModal` + `syncBodyScrollLock()`).
-- **Mobile-First & Telegram Mini App UI (`v2.5.0`, Zero-CDN):** Dark Mode default, translucent Glassmorphic sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, active at `<= 760px` with live badges), animated **Floating Save Bar** (`.floating-save-bar`, slides up only when dirty), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs to prevent iOS WebView auto-zoom, `safe-area-inset` padding, and native Zero-CDN Telegram WebView bridge (`tgPostEvent` via `TelegramWebviewProxy.postEvent` / `postMessage` sending `web_app_ready`, `web_app_expand`, `web_app_set_header_color`, `web_app_set_background_color`, and `web_app_set_bottom_bar_color` live on Dark/Light toggle).
+- **Mobile-First & Telegram Mini App UI (`v2.6.0`, Zero-CDN):** 3-mode Theme Switcher (**True Black AMOLED** default / **Midnight Blue** / **Light**), DRY unified interactive card/row hover highlights, Input Sources live search bars (Custom Servers & External Sub Links), confirmation modals for Webhook Set/Remove, translucent Glassmorphic sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, strictly inside `#app-view`, active at `<= 760px` with live badges), animated **Floating Save Bar** (`.floating-save-bar`), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs to prevent iOS WebView auto-zoom, `safe-area-inset` padding, native Zero-CDN Telegram WebView bridge (`tgPostEvent`), and passwordless HMAC-verified Mini App auto-login via `#tgWebAppData`.
 
 ---
 

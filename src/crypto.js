@@ -147,3 +147,38 @@ async function isAuthenticated(request, config) {
     const expected = await signHmac(expStr, config.adminPassword);
     return sig === expected;
 }
+
+async function verifyTelegramInitData(initData, botToken, allowedChatIds) {
+    if (!initData || !botToken) return { ok: false, reason: 'Missing data or token' };
+    const allowed = (allowedChatIds || []).map(x => String(x).trim()).filter(Boolean);
+    if (!allowed.length) return { ok: false, reason: 'No Allowed Admin Chat IDs configured' };
+
+    const params = new URLSearchParams(initData);
+    const hash = cleanStr(params.get('hash')).toLowerCase();
+    const authDate = parseInt(params.get('auth_date') || '0', 10);
+    if (!hash || !/^[0-9a-f]{64}$/.test(hash)) return { ok: false, reason: 'Invalid signature format' };
+    if (!authDate || Math.abs(Math.floor(Date.now() / 1000) - authDate) > 86400) {
+        return { ok: false, reason: 'Mini App session expired' };
+    }
+
+    const pairs = [];
+    params.forEach((val, key) => { if (key !== 'hash') pairs.push([key, val]); });
+    pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const checkString = pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+
+    const enc = new TextEncoder();
+    const webAppKey = await crypto.subtle.importKey('raw', enc.encode('WebAppData'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const secretBytes = await crypto.subtle.sign('HMAC', webAppKey, enc.encode(botToken));
+    const checkKey = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sigBuf = await crypto.subtle.sign('HMAC', checkKey, enc.encode(checkString));
+    const expected = Array.from(new Uint8Array(sigBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    let diff = 0;
+    for (let i = 0; i < 64; i++) diff |= expected.charCodeAt(i) ^ hash.charCodeAt(i);
+    if (diff !== 0) return { ok: false, reason: 'Signature verification failed' };
+
+    let userId = '';
+    try { userId = String(JSON.parse(params.get('user') || '{}').id || ''); } catch {}
+    if (!userId || !allowed.includes(userId)) return { ok: false, reason: 'Unauthorized Telegram user' };
+    return { ok: true, userId };
+}

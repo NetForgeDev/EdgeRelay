@@ -37,6 +37,27 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         });
     }
 
+    if (relativePath === '/telegram/miniapp-auth' && request.method === 'POST') {
+        if (!config.telegramEnabled || !config.telegramBotToken || config.telegramMiniAppAutoLogin === false) {
+            return new Response(JSON.stringify({ ok: false, reason: 'Mini App auto-login is disabled' }), {
+                status: 403, headers: { 'Content-Type': 'application/json' }
+            });
+        }
+        try {
+            const { initData } = await request.json();
+            const check = await verifyTelegramInitData(initData, config.telegramBotToken, config.telegramAllowedChatIds);
+            if (!check.ok) {
+                return new Response(JSON.stringify(check), { status: 401, headers: { 'Content-Type': 'application/json' } });
+            }
+            const cookie = await createSessionCookie(config.adminPassword, isHttps);
+            return new Response(JSON.stringify({ ok: true }), {
+                status: 200, headers: { 'Content-Type': 'application/json', 'Set-Cookie': cookie }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, reason: e.message }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
     if (relativePath === '/config') {
         if (!(await isAuthenticated(request, config))) {
             return new Response('Unauthorized', { status: 401 });
@@ -67,6 +88,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 updatedConfig.telegramAllowedChatIds = toStrArray(updatedConfig.telegramAllowedChatIds);
                 updatedConfig.telegramWebhookPath = normalizePath(updatedConfig.telegramWebhookPath, '/tg-webhook');
                 updatedConfig.telegramWebhookSecret = cleanStr(updatedConfig.telegramWebhookSecret);
+                updatedConfig.telegramMiniAppAutoLogin = updatedConfig.telegramMiniAppAutoLogin !== false;
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
                 }

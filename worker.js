@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v2.5.0';
+const APP_VERSION = 'v2.6.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -142,6 +142,7 @@ const DEFAULT_CONFIG = {
     telegramAllowedChatIds: [],
     telegramWebhookPath: '/tg-webhook',
     telegramWebhookSecret: '',
+    telegramMiniAppAutoLogin: true,
     telegramConvertPrefs: structuredClone(DEFAULT_TG_CONVERT_PREFS),
     geoProviders: structuredClone(DEFAULT_GEO_PROVIDERS),
     csPresets: [
@@ -351,6 +352,7 @@ function migrateLegacyConfig(config) {
     const normTgPath = normalizePath(config.telegramWebhookPath, '/tg-webhook');
     if (config.telegramWebhookPath !== normTgPath) { config.telegramWebhookPath = normTgPath; changed = true; }
     if (config.telegramWebhookSecret === undefined) { config.telegramWebhookSecret = ''; changed = true; }
+    if (config.telegramMiniAppAutoLogin === undefined) { config.telegramMiniAppAutoLogin = true; changed = true; }
     if (!config.telegramConvertPrefs || typeof config.telegramConvertPrefs !== 'object' || Array.isArray(config.telegramConvertPrefs)) {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
         changed = true;
@@ -864,6 +866,41 @@ async function isAuthenticated(request, config) {
     if (!exp || !sig || Date.now() > exp) return false;
     const expected = await signHmac(expStr, config.adminPassword);
     return sig === expected;
+}
+
+async function verifyTelegramInitData(initData, botToken, allowedChatIds) {
+    if (!initData || !botToken) return { ok: false, reason: 'Missing data or token' };
+    const allowed = (allowedChatIds || []).map(x => String(x).trim()).filter(Boolean);
+    if (!allowed.length) return { ok: false, reason: 'No Allowed Admin Chat IDs configured' };
+
+    const params = new URLSearchParams(initData);
+    const hash = cleanStr(params.get('hash')).toLowerCase();
+    const authDate = parseInt(params.get('auth_date') || '0', 10);
+    if (!hash || !/^[0-9a-f]{64}$/.test(hash)) return { ok: false, reason: 'Invalid signature format' };
+    if (!authDate || Math.abs(Math.floor(Date.now() / 1000) - authDate) > 86400) {
+        return { ok: false, reason: 'Mini App session expired' };
+    }
+
+    const pairs = [];
+    params.forEach((val, key) => { if (key !== 'hash') pairs.push([key, val]); });
+    pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const checkString = pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+
+    const enc = new TextEncoder();
+    const webAppKey = await crypto.subtle.importKey('raw', enc.encode('WebAppData'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const secretBytes = await crypto.subtle.sign('HMAC', webAppKey, enc.encode(botToken));
+    const checkKey = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sigBuf = await crypto.subtle.sign('HMAC', checkKey, enc.encode(checkString));
+    const expected = Array.from(new Uint8Array(sigBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+
+    let diff = 0;
+    for (let i = 0; i < 64; i++) diff |= expected.charCodeAt(i) ^ hash.charCodeAt(i);
+    if (diff !== 0) return { ok: false, reason: 'Signature verification failed' };
+
+    let userId = '';
+    try { userId = String(JSON.parse(params.get('user') || '{}').id || ''); } catch {}
+    if (!userId || !allowed.includes(userId)) return { ok: false, reason: 'Unauthorized Telegram user' };
+    return { ok: true, userId };
 }
 
 // @edgerelay-module: src/parsers.js
@@ -3245,14 +3282,40 @@ function tgParseCustomMeta(link) {
     try {
         if (s.toLowerCase().startsWith('vmess://')) {
             const o = cleanParsedServer(JSON.parse(Base64.decode(s.slice(8))));
-            return { proto: 'VMess', name: o.ps || '', addr: o.add || '', port: String(o.port || ''), host: o.host || '', path: o.path || '/', tls: ['tls', true, '1'].includes(o.tls) };
+            return { proto: 'VMess', protocol: 'vmess', name: o.ps || '', addr: o.add || '', port: String(o.port || ''), id: o.id || '', host: o.host || '', path: o.path || '/', sni: o.sni || '', tls: ['tls', true, '1'].includes(o.tls) };
         }
         if (/^(vless|trojan):\/\//i.test(s)) {
             const p = decodeUriConfig(s);
-            return { proto: p.protocol.toUpperCase(), name: p.name || '', addr: p.add || '', port: p.port || '', host: p.host || '', path: p.path || '/', tls: !!p.tls };
+            return { proto: p.protocol.toUpperCase(), protocol: p.protocol, name: p.name || '', addr: p.add || '', port: p.port || '', id: p.id || p.password || '', host: p.host || '', path: p.path || '/', sni: p.sni || '', tls: !!p.tls };
         }
     } catch {}
     return null;
+}
+
+function tgUpdateCustomField(link, field, value) {
+    const s = cleanStr(link);
+    const val = field === 'tls' ? !!value : cleanStr(value);
+    if (s.toLowerCase().startsWith('vmess://')) {
+        const o = JSON.parse(Base64.decode(s.slice(8)));
+        const map = { name: 'ps', addr: 'add', port: 'port', id: 'id', host: 'host', path: 'path', sni: 'sni' };
+        if (field === 'tls') o.tls = val ? 'tls' : '';
+        else if (field === 'port') o.port = parseInt(val, 10) || o.port;
+        else if (map[field]) o[map[field]] = val;
+        return 'vmess://' + Base64.encode(JSON.stringify(o));
+    }
+    if (!/^(vless|trojan):\/\//i.test(s)) return s;
+    const m = tgParseCustomMeta(s);
+    if (!m) return s;
+    const next = { ...m, [field]: val };
+    const raw = s.replace(/^(vless|trojan):\/\//i, '');
+    const afterQ = raw.split('?')[1] || '';
+    const params = new URLSearchParams(afterQ.split('#')[0] || '');
+    params.set('type', 'ws');
+    if (next.path) params.set('path', next.path); else params.delete('path');
+    if (next.host) params.set('host', next.host); else params.delete('host');
+    params.set('security', next.tls ? 'tls' : 'none');
+    if (next.tls && next.sni) params.set('sni', next.sni); else params.delete('sni');
+    return `${next.protocol}://${encodeURIComponent(next.id)}@${formatHostForUri(next.addr)}:${next.port}?${params.toString()}${next.name ? '#' + encodeURIComponent(next.name) : ''}`;
 }
 
 function tgRenameCustomLink(link, newName) {
@@ -3351,11 +3414,36 @@ function tgBuildCustomServerDetail(config, idx, geoInfo = null) {
     text += `\n<b>Link:</b>\n<code>${tgEscapeHtml(tgShort(raw, 400))}</code>`;
 
     const rows = [
+        [{ text: '⚙️ Edit Fields', callback_data: `cs_flds:${idx}` }, { text: '✏️ Edit Raw Link', callback_data: `cs_ed:${idx}` }],
         [{ text: '🌍 GeoIP Info', callback_data: `cs_geo:${idx}` }, { text: '🚩 Add Flag', callback_data: `cs_flag:${idx}` }],
-        [{ text: '🏷 Rename', callback_data: `cs_ren:${idx}` }, { text: '✏️ Edit Link', callback_data: `cs_ed:${idx}` }],
         [{ text: '🗑 Delete', callback_data: `cs_del:${idx}` }, { text: '« Back', callback_data: `cs:${page}` }]
     ];
     return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildCustomServerFields(config, idx) {
+    const raw = (config.customServers || [])[idx];
+    const m = tgParseCustomMeta(raw);
+    if (!m) return tgBuildCustomServerDetail(config, idx);
+    const idPreview = m.id ? (m.id.length > 14 ? `${m.id.slice(0, 8)}…${m.id.slice(-4)}` : m.id) : '(empty)';
+    return {
+        text:
+            `<b>⚙️ Edit Server #${idx + 1} (${tgEscapeHtml(m.proto)})</b>\n` +
+            `🏷 Name: <b>${tgEscapeHtml(m.name || '(none)')}</b>\n` +
+            `🔑 UUID/Pass: <code>${tgEscapeHtml(idPreview)}</code>\n` +
+            `🌐 Address: <code>${tgEscapeHtml(m.addr)}</code> · 🔌 Port: <code>${tgEscapeHtml(m.port)}</code>\n` +
+            `☁️ WS Host: <code>${tgEscapeHtml(m.host || '-')}</code> · 📁 Path: <code>${tgEscapeHtml(m.path || '/')}</code>\n` +
+            `🔒 SNI: <code>${tgEscapeHtml(m.sni || '-')}</code> · 🛡 TLS: <b>${m.tls ? 'ON' : 'OFF'}</b>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: '🏷 Name', callback_data: `cs_f:${idx}:name` }, { text: '🔑 UUID / Pass', callback_data: `cs_f:${idx}:id` }],
+                [{ text: '🌐 Address', callback_data: `cs_f:${idx}:addr` }, { text: '🔌 Port', callback_data: `cs_f:${idx}:port` }],
+                [{ text: '☁️ WS Host', callback_data: `cs_f:${idx}:host` }, { text: '📁 WS Path', callback_data: `cs_f:${idx}:path` }],
+                [{ text: '🔒 SNI', callback_data: `cs_f:${idx}:sni` }, { text: `🛡 TLS: ${m.tls ? 'ON' : 'OFF'}`, callback_data: `cs_ftls:${idx}` }],
+                [{ text: '« Server View', callback_data: `cs_v:${idx}` }]
+            ]
+        }
+    };
 }
 
 function tgBuildSubLinksView(config, page = 0) {
@@ -3560,6 +3648,43 @@ async function handleManageCallback(cb, env, ctx, config) {
     if (data.startsWith('cs_v:')) {
         const v = tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10));
         await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_flds:')) {
+        const v = tgBuildCustomServerFields(config, parseInt(data.slice(8), 10));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_ftls:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const raw = (config.customServers || [])[idx];
+        const m = tgParseCustomMeta(raw);
+        if (m) {
+            config.customServers[idx] = tgUpdateCustomField(raw, 'tls', !m.tls);
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildCustomServerFields(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'TLS toggled');
+        return true;
+    }
+    if (data.startsWith('cs_f:')) {
+        const [, idxStr, field] = data.split(':');
+        const idx = parseInt(idxStr, 10);
+        const labels = {
+            name: 'Name / Remarks (send - to clear)', id: 'UUID / Password',
+            addr: 'Server Address (IP or domain)', port: 'Server Port (1-65535)',
+            host: 'WS Host (send - to clear)', path: 'WS Path (e.g. /ws)', sni: 'TLS SNI (send - to clear)'
+        };
+        if (!labels[field]) { await tgAnswer(token, cb.id); return true; }
+        const st = await tgGetState(env, chatId);
+        st.mode = 'cs_field'; st.targetIdx = idx; st.targetField = field;
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, `✏️ Send new <b>${labels[field]}</b> for Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, {
+            inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_flds:${idx}` }]]
+        });
         await tgAnswer(token, cb.id);
         return true;
     }
@@ -3804,7 +3929,28 @@ async function handleManageTextInput(st, text, chatId, env, config) {
     const mode = st.mode;
     if (!mode) return false;
 
-    const clearMode = async () => { delete st.mode; delete st.targetIdx; await tgSetState(env, chatId, st); };
+    const clearMode = async () => { delete st.mode; delete st.targetIdx; delete st.targetField; await tgSetState(env, chatId, st); };
+
+    if (mode === 'cs_field') {
+        const idx = st.targetIdx, field = st.targetField;
+        const val = cleanStr(text);
+        if (field === 'port') {
+            const p = parseInt(val, 10);
+            if (!(p > 0 && p <= 65535)) { await tgSend(token, chatId, '⚠️ Enter a valid port (1–65535) or /cancel.'); return true; }
+        } else if ((field === 'id' || field === 'addr') && !val) {
+            await tgSend(token, chatId, '⚠️ Value cannot be empty. Try again or /cancel.');
+            return true;
+        }
+        if (config.customServers?.[idx] !== undefined) {
+            const nextVal = (val === '-' && ['name', 'host', 'sni'].includes(field)) ? '' : val;
+            config.customServers[idx] = tgUpdateCustomField(config.customServers[idx], field, nextVal);
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildCustomServerFields(config, idx);
+        await tgSend(token, chatId, '✅ Field updated!\n\n' + v.text, v.kb);
+        return true;
+    }
 
     if (mode === 'ed_srv') {
         const idx = st.targetIdx;
@@ -4389,6 +4535,27 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         });
     }
 
+    if (relativePath === '/telegram/miniapp-auth' && request.method === 'POST') {
+        if (!config.telegramEnabled || !config.telegramBotToken || config.telegramMiniAppAutoLogin === false) {
+            return new Response(JSON.stringify({ ok: false, reason: 'Mini App auto-login is disabled' }), {
+                status: 403, headers: { 'Content-Type': 'application/json' }
+            });
+        }
+        try {
+            const { initData } = await request.json();
+            const check = await verifyTelegramInitData(initData, config.telegramBotToken, config.telegramAllowedChatIds);
+            if (!check.ok) {
+                return new Response(JSON.stringify(check), { status: 401, headers: { 'Content-Type': 'application/json' } });
+            }
+            const cookie = await createSessionCookie(config.adminPassword, isHttps);
+            return new Response(JSON.stringify({ ok: true }), {
+                status: 200, headers: { 'Content-Type': 'application/json', 'Set-Cookie': cookie }
+            });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, reason: e.message }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
     if (relativePath === '/config') {
         if (!(await isAuthenticated(request, config))) {
             return new Response('Unauthorized', { status: 401 });
@@ -4419,6 +4586,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 updatedConfig.telegramAllowedChatIds = toStrArray(updatedConfig.telegramAllowedChatIds);
                 updatedConfig.telegramWebhookPath = normalizePath(updatedConfig.telegramWebhookPath, '/tg-webhook');
                 updatedConfig.telegramWebhookSecret = cleanStr(updatedConfig.telegramWebhookSecret);
+                updatedConfig.telegramMiniAppAutoLogin = updatedConfig.telegramMiniAppAutoLogin !== false;
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
                 }
@@ -4771,6 +4939,19 @@ html.dark {
     --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.5);
     --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.78);
 }
+html.dark.theme-black {
+    --bg: #000000;
+    --surface: #0c0c0e;
+    --surface-alt: #151518;
+    --header-bg: rgba(9, 9, 11, 0.88);
+    --nav-bg: rgba(9, 9, 11, 0.94);
+    --border: #252529;
+    --border-focus: #818cf8;
+    --text: #f4f4f5;
+    --text-muted: #a1a1aa;
+    --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.72);
+    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.92);
+}
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 button, a, label, input, select { touch-action: manipulation; }
 html, body {
@@ -5094,11 +5275,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
 .sub-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
-    transition: border-color 0.18s ease, transform 0.18s ease;
+}
+.sub-card, .preset-item, .backup-row, .qc-item, .item-row {
+    transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 @media (hover: hover) {
-    .sub-card:hover { border-color: var(--border-focus); }
+    .sub-card:hover, .preset-item:hover, .backup-row:hover, .qc-item:hover, .item-row:hover {
+        border-color: var(--border-focus);
+    }
 }
+.source-search-wrap { margin-bottom: 10px; }
 .sub-card.disabled { opacity: 0.62; }
 .sub-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .sub-card-top > div { min-width: 0; flex: 1; }
@@ -5601,6 +5787,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('custom')">+ Add</button>
                         </div>
                     </div>
+                    <div class="source-search-wrap"><input type="search" id="search-custom-servers" placeholder="Search servers (name, host, protocol, country)..."></div>
                     <div id="custom-servers-list" class="list-stack"></div>
                 </div>
 
@@ -5616,6 +5803,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
                     </div>
+                    <div class="source-search-wrap"><input type="search" id="search-sub-links" placeholder="Search sub links (name or URL)..."></div>
                     <div id="sub-links-list" class="list-stack"></div>
                 </div>
             </div>
@@ -5859,6 +6047,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         </div>
                     </div>
                 </div>
+                <div style="margin-top: 12px;">
+                    <label class="switch"><input type="checkbox" id="cfg-telegramMiniAppAutoLogin" checked> <span>Auto-Login in Telegram Mini App (Skip Password for Allowed Admin IDs)</span></label>
+                </div>
                 <div class="divider-row" style="margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border);">
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
                         <button id="tg-set-btn" class="btn btn-primary btn-sm" type="button" onclick="runTelegramAction('set')">Save &amp; Set Webhook</button>
@@ -5902,7 +6093,6 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             </div>
         </section>
     </main>
-</div>
 
     <div id="floating-save-bar" class="floating-save-bar hidden">
         <div class="fsb-info">
@@ -5944,6 +6134,8 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <span class="bnav-lbl">Settings</span>
         </button>
     </nav>
+</div>
+
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
     <div class="modal-dialog wide">
@@ -7161,6 +7353,7 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let telegramAllowedChatIds = src.telegramAllowedChatIds || [];
     let telegramWebhookPath = src.telegramWebhookPath || '/tg-webhook';
     let telegramWebhookSecret = src.telegramWebhookSecret || '';
+    let telegramMiniAppAutoLogin = src.telegramMiniAppAutoLogin !== false;
 
     if (readFromDom) {
         const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
@@ -7187,6 +7380,7 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
         telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
         telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
+        telegramMiniAppAutoLogin = document.getElementById('cfg-telegramMiniAppAutoLogin').checked;
     }
 
     return JSON.stringify({
@@ -7208,6 +7402,7 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         telegramAllowedChatIds: (telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean),
         telegramWebhookPath: String(telegramWebhookPath).trim() || '/tg-webhook',
         telegramWebhookSecret: String(telegramWebhookSecret).trim(),
+        telegramMiniAppAutoLogin: !!telegramMiniAppAutoLogin,
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
@@ -7254,26 +7449,38 @@ function tgPostEvent(eventType, eventData) {
     } catch {}
 }
 
-function syncTelegramWebAppTheme(dark) {
-    const bgHex = dark ? '#080d1a' : '#f1f5f9';
-    const hdrHex = dark ? '#0f172a' : '#ffffff';
-    const metaTheme = document.getElementById('meta-theme-color');
-    if (metaTheme) metaTheme.setAttribute('content', bgHex);
-    tgPostEvent('web_app_set_header_color', { color: hdrHex });
-    tgPostEvent('web_app_set_background_color', { color: bgHex });
-    tgPostEvent('web_app_set_bottom_bar_color', { color: hdrHex });
-}
+const THEME_ORDER = ['black', 'midnight', 'light'];
+const THEME_PALETTES = {
+    black: { dark: true, black: true, label: 'Black', bg: '#000000', hdr: '#09090b' },
+    midnight: { dark: true, black: false, label: 'Midnight', bg: '#080d1a', hdr: '#0f172a' },
+    light: { dark: false, black: false, label: 'Light', bg: '#f1f5f9', hdr: '#ffffff' }
+};
+let currentTheme = localStorage.getItem('themeMode') || (localStorage.getItem('darkMode') === 'false' ? 'light' : 'black');
+if (!THEME_PALETTES[currentTheme]) currentTheme = 'black';
 
-function applyTheme(dark) {
-    document.documentElement.classList.toggle('dark', dark);
-    document.getElementById('theme-btn').textContent = dark ? 'Light' : 'Dark';
-    syncTelegramWebAppTheme(dark);
-    localStorage.setItem('darkMode', dark ? 'true' : 'false');
+function applyTheme(mode) {
+    const t = THEME_PALETTES[mode] || THEME_PALETTES.black;
+    currentTheme = THEME_PALETTES[mode] ? mode : 'black';
+    document.documentElement.classList.toggle('dark', t.dark);
+    document.documentElement.classList.toggle('theme-black', t.black);
+    const btn = document.getElementById('theme-btn');
+    btn.textContent = t.label;
+    btn.title = 'Theme: ' + t.label + ' (click to cycle Black / Midnight / Light)';
+    const metaTheme = document.getElementById('meta-theme-color');
+    if (metaTheme) metaTheme.setAttribute('content', t.bg);
+    tgPostEvent('web_app_set_header_color', { color: t.hdr });
+    tgPostEvent('web_app_set_background_color', { color: t.bg });
+    tgPostEvent('web_app_set_bottom_bar_color', { color: t.hdr });
+    localStorage.setItem('themeMode', currentTheme);
+    localStorage.setItem('darkMode', t.dark ? 'true' : 'false');
 }
 tgPostEvent('web_app_ready');
 tgPostEvent('web_app_expand');
-applyTheme(localStorage.getItem('darkMode') !== 'false');
-document.getElementById('theme-btn').onclick = () => applyTheme(!document.documentElement.classList.contains('dark'));
+applyTheme(currentTheme);
+document.getElementById('theme-btn').onclick = () => {
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
+    applyTheme(next);
+};
 
 function switchTab(target) {
     document.querySelectorAll('.tab-btn, .bnav-btn').forEach(b => {
@@ -7833,17 +8040,55 @@ function appendExpandFooter(el, hiddenCount, noun, onExpand) {
     el.appendChild(footer);
 }
 
+['search-custom-servers', 'search-sub-links'].forEach(id => {
+    const inp = document.getElementById(id);
+    if (inp) inp.addEventListener('input', () => renderSources());
+});
+
+window.clearSourceSearch = (kind) => {
+    const el = document.getElementById(kind === 'custom' ? 'search-custom-servers' : 'search-sub-links');
+    if (el) el.value = '';
+    renderSources();
+};
+
 function renderSourceList(containerId, items, kind) {
     const el = document.getElementById(containerId);
-    const { showAll, visible: visibleItems } = getCollapsibleSlice(kind === 'custom' ? 'btn-expand-custom' : 'btn-expand-sublink', items, SOURCE_PREVIEW_LIMIT, sourceExpanded[kind]);
+    const searchEl = document.getElementById(kind === 'custom' ? 'search-custom-servers' : 'search-sub-links');
+    const query = (searchEl?.value || '').trim().toLowerCase();
 
     if (!items.length) {
+        getCollapsibleSlice(kind === 'custom' ? 'btn-expand-custom' : 'btn-expand-sublink', [], SOURCE_PREVIEW_LIMIT, false);
         el.innerHTML = '<div class="empty-state">No entries yet. Click <strong>+ Add</strong> or <strong>Bulk</strong>.</div>';
         return;
     }
 
+    const indexed = items.map((val, idx) => ({ val, idx })).filter(({ val }) => {
+        if (!query) return true;
+        if (kind === 'custom') {
+            const p = parseServerLink(val);
+            const cleanAddr = (p?.address || '').replace(/[\\[\\]]/g, '').toLowerCase();
+            const geo = cleanAddr ? hostGeoCache[cleanAddr] : null;
+            const hay = [val, p?.protocol, p?.name, p?.host, p?.address, geo?.countryName, geo?.countryCode].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(query);
+        }
+        const slName = (state.sublinkNames || {})[val] || '';
+        return (val + ' ' + slName).toLowerCase().includes(query);
+    });
+
+    const { showAll, visible: visibleItems } = getCollapsibleSlice(
+        kind === 'custom' ? 'btn-expand-custom' : 'btn-expand-sublink',
+        indexed,
+        SOURCE_PREVIEW_LIMIT,
+        !!query || sourceExpanded[kind]
+    );
+
+    if (!indexed.length) {
+        el.innerHTML = '<div class="empty-state">No matches for your search. <button type="button" class="btn btn-sm btn-soft" style="margin-left:8px;" onclick="clearSourceSearch(\\'' + kind + '\\')">Clear</button></div>';
+        return;
+    }
+
     el.innerHTML = '';
-    visibleItems.forEach((val, idx) => {
+    visibleItems.forEach(({ val, idx }) => {
         const row = document.createElement('div');
         row.className = 'item-row';
         let meta = '';
@@ -7862,8 +8107,8 @@ function renderSourceList(containerId, items, kind) {
         }
         const geoIcon = geo?.flag ? geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
         const moveBtns =
-            '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', -1)">&#8593;</button>' +
-            '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === items.length - 1 ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', 1)">&#8595;</button>';
+            '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + ((idx === 0 || !!query) ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', -1)">&#8593;</button>' +
+            '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + ((idx === items.length - 1 || !!query) ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', 1)">&#8595;</button>';
         const editBtn = kind === 'custom'
             ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)">' + geoIcon + '</button>' +
               '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
@@ -7897,7 +8142,7 @@ function renderSourceList(containerId, items, kind) {
         el.appendChild(row);
     });
 
-    if (!showAll) appendExpandFooter(el, items.length - SOURCE_PREVIEW_LIMIT, 'item(s)', () => toggleSourceExpand(kind));
+    if (!showAll) appendExpandFooter(el, indexed.length - SOURCE_PREVIEW_LIMIT, 'item(s)', () => toggleSourceExpand(kind));
 }
 
 window.addSourceItem = (kind) => {
@@ -8917,6 +9162,7 @@ function syncNetworkAndSettingsToState() {
     state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
     state.telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
     state.telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
+    state.telegramMiniAppAutoLogin = document.getElementById('cfg-telegramMiniAppAutoLogin').checked;
 
     renderIpPoolTextarea();
     document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\\n' : ', ');
@@ -8970,6 +9216,7 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
     document.getElementById('cfg-telegramWebhookPath').value = state.telegramWebhookPath || '/tg-webhook';
     document.getElementById('cfg-telegramWebhookSecret').value = state.telegramWebhookSecret || '';
+    document.getElementById('cfg-telegramMiniAppAutoLogin').checked = state.telegramMiniAppAutoLogin !== false;
 
     renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
@@ -9027,6 +9274,7 @@ document.getElementById('cfg-telegramEnabled').addEventListener('change', (e) =>
     }
     markDirty(true);
 });
+document.getElementById('cfg-telegramMiniAppAutoLogin').addEventListener('change', () => markDirty(true));
 
 window.toggleTgTokenVisibility = () => {
     const inp = document.getElementById('cfg-telegramBotToken');
@@ -9051,16 +9299,33 @@ window.runTelegramAction = async (action) => {
         const whPathInp = document.getElementById('cfg-telegramWebhookPath');
         let whPath = (whPathInp.value.trim() || '/tg-webhook');
         if (!whPath.startsWith('/')) whPath = '/' + whPath;
-        whPathInp.value = whPath;
         if (whPath === (document.getElementById('cfg-adminPath').value.trim() || '/panel')) {
             return toast('Webhook Path cannot match Admin Panel Path', 'error');
         }
+        const ok = await confirmDelete(
+            'Save & Set Telegram Webhook',
+            'Save all current settings and register this Worker URL as your Telegram Bot Webhook?',
+            'https://' + location.host + whPath,
+            'Save & Set Webhook',
+            'primary'
+        );
+        if (!ok) return;
+        whPathInp.value = whPath;
         if (!document.getElementById('cfg-telegramWebhookSecret').value.trim()) {
             document.getElementById('cfg-telegramWebhookSecret').value = generateSecureToken(24);
         }
         document.getElementById('cfg-telegramEnabled').checked = true;
         markDirty(true);
         await saveAll();
+    } else if (action === 'remove') {
+        const ok = await confirmDelete(
+            'Remove Telegram Webhook',
+            'Disconnect the Telegram Bot Webhook and reset the Open Panel chat menu button?',
+            'Your bot will stop receiving updates until you set the webhook again.',
+            'Remove Webhook',
+            'danger'
+        );
+        if (!ok) return;
     }
 
     const endpointMap = { set: '/telegram/set-webhook', remove: '/telegram/remove-webhook', status: '/telegram/status' };
@@ -9783,9 +10048,22 @@ window.addEventListener('beforeunload', (e) => {
         if (data.authenticated) {
             showApp();
             await loadConfig();
-        } else {
-            showLogin();
+            return;
         }
+        const tgInitData = new URLSearchParams((location.hash || '').replace(/^#/, '')).get('tgWebAppData');
+        if (tgInitData) {
+            const authRes = await fetch(ADMIN_PATH + '/telegram/miniapp-auth', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ initData: tgInitData })
+            });
+            if (authRes.ok) {
+                showApp();
+                await loadConfig();
+                return;
+            }
+        }
+        showLogin();
     } catch {
         showLogin();
     }

@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v2.5.0';
+const APP_VERSION = 'v2.6.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -141,6 +141,7 @@ const DEFAULT_CONFIG = {
     telegramAllowedChatIds: [],
     telegramWebhookPath: '/tg-webhook',
     telegramWebhookSecret: '',
+    telegramMiniAppAutoLogin: true,
     telegramConvertPrefs: structuredClone(DEFAULT_TG_CONVERT_PREFS),
     geoProviders: structuredClone(DEFAULT_GEO_PROVIDERS),
     csPresets: [
@@ -350,6 +351,7 @@ function migrateLegacyConfig(config) {
     const normTgPath = normalizePath(config.telegramWebhookPath, '/tg-webhook');
     if (config.telegramWebhookPath !== normTgPath) { config.telegramWebhookPath = normTgPath; changed = true; }
     if (config.telegramWebhookSecret === undefined) { config.telegramWebhookSecret = ''; changed = true; }
+    if (config.telegramMiniAppAutoLogin === undefined) { config.telegramMiniAppAutoLogin = true; changed = true; }
     if (!config.telegramConvertPrefs || typeof config.telegramConvertPrefs !== 'object' || Array.isArray(config.telegramConvertPrefs)) {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
         changed = true;

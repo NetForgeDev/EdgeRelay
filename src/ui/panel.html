@@ -314,6 +314,7 @@
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('custom')">+ Add</button>
                         </div>
                     </div>
+                    <div class="source-search-wrap"><input type="search" id="search-custom-servers" placeholder="Search servers (name, host, protocol, country)..."></div>
                     <div id="custom-servers-list" class="list-stack"></div>
                 </div>
 
@@ -329,6 +330,7 @@
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
                     </div>
+                    <div class="source-search-wrap"><input type="search" id="search-sub-links" placeholder="Search sub links (name or URL)..."></div>
                     <div id="sub-links-list" class="list-stack"></div>
                 </div>
             </div>
@@ -572,6 +574,9 @@
                         </div>
                     </div>
                 </div>
+                <div style="margin-top: 12px;">
+                    <label class="switch"><input type="checkbox" id="cfg-telegramMiniAppAutoLogin" checked> <span>Auto-Login in Telegram Mini App (Skip Password for Allowed Admin IDs)</span></label>
+                </div>
                 <div class="divider-row" style="margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border);">
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
                         <button id="tg-set-btn" class="btn btn-primary btn-sm" type="button" onclick="runTelegramAction('set')">Save &amp; Set Webhook</button>
@@ -615,7 +620,6 @@
             </div>
         </section>
     </main>
-</div>
 
     <div id="floating-save-bar" class="floating-save-bar hidden">
         <div class="fsb-info">
@@ -657,6 +661,8 @@
             <span class="bnav-lbl">Settings</span>
         </button>
     </nav>
+</div>
+
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
     <div class="modal-dialog wide">

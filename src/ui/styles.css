@@ -48,6 +48,19 @@ html.dark {
     --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.5);
     --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.78);
 }
+html.dark.theme-black {
+    --bg: #000000;
+    --surface: #0c0c0e;
+    --surface-alt: #151518;
+    --header-bg: rgba(9, 9, 11, 0.88);
+    --nav-bg: rgba(9, 9, 11, 0.94);
+    --border: #252529;
+    --border-focus: #818cf8;
+    --text: #f4f4f5;
+    --text-muted: #a1a1aa;
+    --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.72);
+    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.92);
+}
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 button, a, label, input, select { touch-action: manipulation; }
 html, body {
@@ -371,11 +384,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--border-focus); b
 .sub-card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
     padding: 18px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
-    transition: border-color 0.18s ease, transform 0.18s ease;
+}
+.sub-card, .preset-item, .backup-row, .qc-item, .item-row {
+    transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 @media (hover: hover) {
-    .sub-card:hover { border-color: var(--border-focus); }
+    .sub-card:hover, .preset-item:hover, .backup-row:hover, .qc-item:hover, .item-row:hover {
+        border-color: var(--border-focus);
+    }
 }
+.source-search-wrap { margin-bottom: 10px; }
 .sub-card.disabled { opacity: 0.62; }
 .sub-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .sub-card-top > div { min-width: 0; flex: 1; }

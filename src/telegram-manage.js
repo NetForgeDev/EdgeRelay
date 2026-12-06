@@ -12,14 +12,40 @@ function tgParseCustomMeta(link) {
     try {
         if (s.toLowerCase().startsWith('vmess://')) {
             const o = cleanParsedServer(JSON.parse(Base64.decode(s.slice(8))));
-            return { proto: 'VMess', name: o.ps || '', addr: o.add || '', port: String(o.port || ''), host: o.host || '', path: o.path || '/', tls: ['tls', true, '1'].includes(o.tls) };
+            return { proto: 'VMess', protocol: 'vmess', name: o.ps || '', addr: o.add || '', port: String(o.port || ''), id: o.id || '', host: o.host || '', path: o.path || '/', sni: o.sni || '', tls: ['tls', true, '1'].includes(o.tls) };
         }
         if (/^(vless|trojan):\/\//i.test(s)) {
             const p = decodeUriConfig(s);
-            return { proto: p.protocol.toUpperCase(), name: p.name || '', addr: p.add || '', port: p.port || '', host: p.host || '', path: p.path || '/', tls: !!p.tls };
+            return { proto: p.protocol.toUpperCase(), protocol: p.protocol, name: p.name || '', addr: p.add || '', port: p.port || '', id: p.id || p.password || '', host: p.host || '', path: p.path || '/', sni: p.sni || '', tls: !!p.tls };
         }
     } catch {}
     return null;
+}
+
+function tgUpdateCustomField(link, field, value) {
+    const s = cleanStr(link);
+    const val = field === 'tls' ? !!value : cleanStr(value);
+    if (s.toLowerCase().startsWith('vmess://')) {
+        const o = JSON.parse(Base64.decode(s.slice(8)));
+        const map = { name: 'ps', addr: 'add', port: 'port', id: 'id', host: 'host', path: 'path', sni: 'sni' };
+        if (field === 'tls') o.tls = val ? 'tls' : '';
+        else if (field === 'port') o.port = parseInt(val, 10) || o.port;
+        else if (map[field]) o[map[field]] = val;
+        return 'vmess://' + Base64.encode(JSON.stringify(o));
+    }
+    if (!/^(vless|trojan):\/\//i.test(s)) return s;
+    const m = tgParseCustomMeta(s);
+    if (!m) return s;
+    const next = { ...m, [field]: val };
+    const raw = s.replace(/^(vless|trojan):\/\//i, '');
+    const afterQ = raw.split('?')[1] || '';
+    const params = new URLSearchParams(afterQ.split('#')[0] || '');
+    params.set('type', 'ws');
+    if (next.path) params.set('path', next.path); else params.delete('path');
+    if (next.host) params.set('host', next.host); else params.delete('host');
+    params.set('security', next.tls ? 'tls' : 'none');
+    if (next.tls && next.sni) params.set('sni', next.sni); else params.delete('sni');
+    return `${next.protocol}://${encodeURIComponent(next.id)}@${formatHostForUri(next.addr)}:${next.port}?${params.toString()}${next.name ? '#' + encodeURIComponent(next.name) : ''}`;
 }
 
 function tgRenameCustomLink(link, newName) {
@@ -118,11 +144,36 @@ function tgBuildCustomServerDetail(config, idx, geoInfo = null) {
     text += `\n<b>Link:</b>\n<code>${tgEscapeHtml(tgShort(raw, 400))}</code>`;
 
     const rows = [
+        [{ text: '⚙️ Edit Fields', callback_data: `cs_flds:${idx}` }, { text: '✏️ Edit Raw Link', callback_data: `cs_ed:${idx}` }],
         [{ text: '🌍 GeoIP Info', callback_data: `cs_geo:${idx}` }, { text: '🚩 Add Flag', callback_data: `cs_flag:${idx}` }],
-        [{ text: '🏷 Rename', callback_data: `cs_ren:${idx}` }, { text: '✏️ Edit Link', callback_data: `cs_ed:${idx}` }],
         [{ text: '🗑 Delete', callback_data: `cs_del:${idx}` }, { text: '« Back', callback_data: `cs:${page}` }]
     ];
     return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildCustomServerFields(config, idx) {
+    const raw = (config.customServers || [])[idx];
+    const m = tgParseCustomMeta(raw);
+    if (!m) return tgBuildCustomServerDetail(config, idx);
+    const idPreview = m.id ? (m.id.length > 14 ? `${m.id.slice(0, 8)}…${m.id.slice(-4)}` : m.id) : '(empty)';
+    return {
+        text:
+            `<b>⚙️ Edit Server #${idx + 1} (${tgEscapeHtml(m.proto)})</b>\n` +
+            `🏷 Name: <b>${tgEscapeHtml(m.name || '(none)')}</b>\n` +
+            `🔑 UUID/Pass: <code>${tgEscapeHtml(idPreview)}</code>\n` +
+            `🌐 Address: <code>${tgEscapeHtml(m.addr)}</code> · 🔌 Port: <code>${tgEscapeHtml(m.port)}</code>\n` +
+            `☁️ WS Host: <code>${tgEscapeHtml(m.host || '-')}</code> · 📁 Path: <code>${tgEscapeHtml(m.path || '/')}</code>\n` +
+            `🔒 SNI: <code>${tgEscapeHtml(m.sni || '-')}</code> · 🛡 TLS: <b>${m.tls ? 'ON' : 'OFF'}</b>`,
+        kb: {
+            inline_keyboard: [
+                [{ text: '🏷 Name', callback_data: `cs_f:${idx}:name` }, { text: '🔑 UUID / Pass', callback_data: `cs_f:${idx}:id` }],
+                [{ text: '🌐 Address', callback_data: `cs_f:${idx}:addr` }, { text: '🔌 Port', callback_data: `cs_f:${idx}:port` }],
+                [{ text: '☁️ WS Host', callback_data: `cs_f:${idx}:host` }, { text: '📁 WS Path', callback_data: `cs_f:${idx}:path` }],
+                [{ text: '🔒 SNI', callback_data: `cs_f:${idx}:sni` }, { text: `🛡 TLS: ${m.tls ? 'ON' : 'OFF'}`, callback_data: `cs_ftls:${idx}` }],
+                [{ text: '« Server View', callback_data: `cs_v:${idx}` }]
+            ]
+        }
+    };
 }
 
 function tgBuildSubLinksView(config, page = 0) {
@@ -327,6 +378,43 @@ async function handleManageCallback(cb, env, ctx, config) {
     if (data.startsWith('cs_v:')) {
         const v = tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10));
         await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_flds:')) {
+        const v = tgBuildCustomServerFields(config, parseInt(data.slice(8), 10));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('cs_ftls:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const raw = (config.customServers || [])[idx];
+        const m = tgParseCustomMeta(raw);
+        if (m) {
+            config.customServers[idx] = tgUpdateCustomField(raw, 'tls', !m.tls);
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildCustomServerFields(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'TLS toggled');
+        return true;
+    }
+    if (data.startsWith('cs_f:')) {
+        const [, idxStr, field] = data.split(':');
+        const idx = parseInt(idxStr, 10);
+        const labels = {
+            name: 'Name / Remarks (send - to clear)', id: 'UUID / Password',
+            addr: 'Server Address (IP or domain)', port: 'Server Port (1-65535)',
+            host: 'WS Host (send - to clear)', path: 'WS Path (e.g. /ws)', sni: 'TLS SNI (send - to clear)'
+        };
+        if (!labels[field]) { await tgAnswer(token, cb.id); return true; }
+        const st = await tgGetState(env, chatId);
+        st.mode = 'cs_field'; st.targetIdx = idx; st.targetField = field;
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, `✏️ Send new <b>${labels[field]}</b> for Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, {
+            inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_flds:${idx}` }]]
+        });
         await tgAnswer(token, cb.id);
         return true;
     }
@@ -571,7 +659,28 @@ async function handleManageTextInput(st, text, chatId, env, config) {
     const mode = st.mode;
     if (!mode) return false;
 
-    const clearMode = async () => { delete st.mode; delete st.targetIdx; await tgSetState(env, chatId, st); };
+    const clearMode = async () => { delete st.mode; delete st.targetIdx; delete st.targetField; await tgSetState(env, chatId, st); };
+
+    if (mode === 'cs_field') {
+        const idx = st.targetIdx, field = st.targetField;
+        const val = cleanStr(text);
+        if (field === 'port') {
+            const p = parseInt(val, 10);
+            if (!(p > 0 && p <= 65535)) { await tgSend(token, chatId, '⚠️ Enter a valid port (1–65535) or /cancel.'); return true; }
+        } else if ((field === 'id' || field === 'addr') && !val) {
+            await tgSend(token, chatId, '⚠️ Value cannot be empty. Try again or /cancel.');
+            return true;
+        }
+        if (config.customServers?.[idx] !== undefined) {
+            const nextVal = (val === '-' && ['name', 'host', 'sni'].includes(field)) ? '' : val;
+            config.customServers[idx] = tgUpdateCustomField(config.customServers[idx], field, nextVal);
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildCustomServerFields(config, idx);
+        await tgSend(token, chatId, '✅ Field updated!\n\n' + v.text, v.kb);
+        return true;
+    }
 
     if (mode === 'ed_srv') {
         const idx = st.targetIdx;
