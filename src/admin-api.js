@@ -77,18 +77,23 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
                 updatedConfig.subscriptions = (updatedConfig.subscriptions || []).map(normalizeSubscription);
                 updatedConfig.geoProviders = (updatedConfig.geoProviders || []).map(normalizeGeoProvider);
+                updatedConfig.proxyTokens = (updatedConfig.proxyTokens || []).map(normalizeProxyToken);
+                updatedConfig.defaultProxyTokenId = cleanStr(updatedConfig.defaultProxyTokenId);
+                delete updatedConfig.proxyAuthToken;
                 updatedConfig.telegramEnabled = !!updatedConfig.telegramEnabled;
                 updatedConfig.telegramBotToken = cleanStr(updatedConfig.telegramBotToken);
                 updatedConfig.telegramAllowedChatIds = toStrArray(updatedConfig.telegramAllowedChatIds);
                 updatedConfig.telegramWebhookPath = normalizePath(updatedConfig.telegramWebhookPath, '/tg-webhook');
                 updatedConfig.telegramWebhookSecret = cleanStr(updatedConfig.telegramWebhookSecret);
                 updatedConfig.telegramMiniAppAutoLogin = updatedConfig.telegramMiniAppAutoLogin !== false;
+                updatedConfig.profileWebPageUrl = cleanStr(updatedConfig.profileWebPageUrl) || GITHUB_REPO_URL;
+                updatedConfig.supportUrl = cleanStr(updatedConfig.supportUrl) || GITHUB_REPO_URL;
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
                 }

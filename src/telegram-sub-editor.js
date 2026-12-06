@@ -148,9 +148,10 @@ function tgBuildSubTlsView(config, idx) {
 function tgBuildSubAdvView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
+    const tokObj = sub.proxyAuthMode === 'token' ? (config.proxyTokens || []).find(t => t.id === sub.proxyTokenId) : null;
     const rows = [[{ text: `🔐 Auth Mode: ${sub.proxyAuthMode || 'inherit'}`, callback_data: `se_t:${idx}:proxyAuthMode` }]];
-    if (sub.proxyAuthMode === 'custom') {
-        rows.push([{ text: '🔄 Rotate Sub Proxy Token', callback_data: `se_rot:${idx}` }]);
+    if (sub.proxyAuthMode === 'token') {
+        rows.push([{ text: `🔑 Token: ${tokObj ? tgShort(tokObj.name, 22) : 'Select Token...'}`, callback_data: `se_toks:${idx}` }]);
     }
     rows.push([
         { text: `🌐 IP Pool: ${sub.ipPoolMode}`, callback_data: `se_t:${idx}:ipPoolMode` },
@@ -164,16 +165,30 @@ function tgBuildSubAdvView(config, idx) {
         { text: `🔌 Ports: ${sub.portsMode}`, callback_data: `se_t:${idx}:portsMode` },
         ...(sub.portsMode === 'custom' ? [{ text: '🔌 Select Ports', callback_data: `se_pt:${idx}` }] : [])
     ]);
+    rows.push([{ text: '🌐 Website URL', callback_data: `se_web:${idx}` }, { text: '💬 Support URL', callback_data: `se_sup:${idx}` }]);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return {
         text:
-            `<b>🌐 Auth &amp; Pool Overrides — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `<b>🌐 Auth, URLs &amp; Pool Overrides — ${tgEscapeHtml(sub.name)}</b>\n` +
             `Proxy Auth: <b>${tgEscapeHtml(sub.proxyAuthMode || 'inherit')}</b>` +
-            (sub.proxyAuthMode === 'custom' && sub.proxyAuthToken ? ` (<code>${tgEscapeHtml(sub.proxyAuthToken.slice(0, 6))}…</code>)` : '') + '\n' +
-            `Custom IPs: <b>${(sub.customIpList || []).length}</b> · Worker Dom: <b>${(sub.customDomainsWorker || []).length}</b> · Pages Dom: <b>${(sub.customDomainsPages || []).length}</b>`,
+            (tokObj ? ` (<b>${tgEscapeHtml(tokObj.name)}</b> · ${tgFormatExpiryShort(tokObj.expiresAt)})` : '') + '\n' +
+            `IP=<code>${sub.ipPoolMode}</code> · Domains=<code>${sub.domainsMode}</code> · Ports=<code>${sub.portsMode}</code>\n` +
+            `<i>Tip: Set any pool to <code>direct</code> to keep the original server's IP, Host/Path, or Port.</i>`,
         kb: { inline_keyboard: rows }
     };
 }
+
+function tgBuildSubTokenPicker(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    const tokens = config.proxyTokens || [];
+    const rows = tokens.slice(0, 10).map((t, ti) => [{
+        text: `${sub?.proxyTokenId === t.id ? '✓ ' : ''}🔑 ${tgShort(t.name, 22)} (${t.enabled === false ? 'Off' : tgFormatExpiryShort(t.expiresAt)})`,
+        callback_data: `se_tok:${idx}:${ti}`
+    }]);
+    rows.push([{ text: '➕ New Timed Token', callback_data: 'tok_new' }, { text: '« Back', callback_data: `se_adv:${idx}` }]);
+    return { text: `<b>🔑 Assign Managed Token — ${tgEscapeHtml(sub?.name || '')}</b>\nSelect a token from Token Manager:`, kb: { inline_keyboard: rows } };
+}
+
 
 function tgBuildSubPortsView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
@@ -241,21 +256,31 @@ async function handleSubEditorCallback(cb, env, config) {
     if (cmd === 'se_tls') { const v = tgBuildSubTlsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_adv') { const v = tgBuildSubAdvView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_pt') { const v = tgBuildSubPortsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_toks') { const v = tgBuildSubTokenPicker(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_tok') {
+        const t = (config.proxyTokens || [])[parseInt(parts[2], 10)];
+        if (t) { sub.proxyAuthMode = 'token'; sub.proxyTokenId = t.id; config = await saveConfig(env, config); }
+        const v = tgBuildSubAdvView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Token assigned!');
+        return true;
+    }
 
     if (cmd === 'se_rpath') {
-        sub.path = '/' + tgRandomSecret(16);
+        const v = tgConfirmView(`⚠️ Generate a new random path for <b>${tgEscapeHtml(sub.name)}</b>?\nCurrent clients subscribed to <code>${tgEscapeHtml(sub.path)}</code> will need the new URL.`, '🎲 Yes, Change Path', `se_rpath_ok:${idx}`, `se:${idx}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (cmd === 'se_rpath_ok') {
+        const taken = new Set([normalizePath(config.adminPath, '/panel').toLowerCase(), ...(config.subscriptions || []).map(s => normalizePath(s.path).toLowerCase())]);
+        let nextP = '';
+        do { nextP = '/' + tgRandomSecret(16); } while (taken.has(nextP.toLowerCase()));
+        sub.path = nextP;
         config = await saveConfig(env, config);
         const v = tgBuildSubEditHub(config, idx);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         await tgAnswer(token, cb.id, 'Random path generated!');
-        return true;
-    }
-    if (cmd === 'se_rot') {
-        sub.proxyAuthToken = tgRandomSecret(20);
-        config = await saveConfig(env, config);
-        const v = tgBuildSubAdvView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Sub token rotated!', true);
         return true;
     }
     if (cmd === 'se_m') {
@@ -337,10 +362,9 @@ async function handleSubEditorCallback(cb, env, config) {
         } else if (field === 'packetEncoding') {
             sub.packetEncoding = cycle(['xudp', 'packet', 'none'], sub.packetEncoding || 'xudp');
         } else if (field === 'proxyAuthMode') {
-            sub.proxyAuthMode = cycle(['inherit', 'disabled', 'global', 'custom'], sub.proxyAuthMode || 'inherit');
-            if (sub.proxyAuthMode === 'custom' && !cleanStr(sub.proxyAuthToken)) sub.proxyAuthToken = tgRandomSecret(20);
+            sub.proxyAuthMode = cycle(['inherit', 'disabled', 'token'], sub.proxyAuthMode || 'inherit');
         } else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
-            sub[field] = sub[field] === 'custom' ? 'global' : 'custom';
+            sub[field] = cycle(['global', 'custom', 'direct'], sub[field] || 'global');
             if (field === 'portsMode' && sub.portsMode === 'custom' && !sub.customPortsTLS?.length && !sub.customPortsNoTLS?.length) {
                 sub.customPortsTLS = [...(config.portListTLS || [443])];
                 sub.customPortsNoTLS = [...(config.portListNoTLS || [80])];
@@ -364,6 +388,8 @@ async function handleSubEditorCallback(cb, env, config) {
         se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Send custom IP/CIDR/Domain list for this subscription (comma/newline separated, or <code>-</code> to clear):` },
         se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Send custom Worker domains for this subscription (comma/newline separated, or <code>-</code> to clear):` },
         se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Send custom Pages domains for this subscription (comma/newline separated, or <code>-</code> to clear):` }
+        , se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Send Profile Website URL override (<code>https://...</code>, or <code>-</code> to use global default):` },
+        se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Send Support URL override (<code>https://...</code>, or <code>-</code> to use global default):` }
     };
     if (promptMap[cmd]) {
         const p = promptMap[cmd];
@@ -407,6 +433,8 @@ async function handleSubEditorTextInput(st, text, chatId, env, config) {
     } else if (mode === 'se_ips') { sub.customIpList = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
     else if (mode === 'se_dw') { sub.customDomainsWorker = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
     else if (mode === 'se_dp') { sub.customDomainsPages = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
+    else if (mode === 'se_web') { sub.profileWebPageUrl = isClear ? '' : val; viewFn = () => tgBuildSubAdvView(config, idx); }
+    else if (mode === 'se_sup') { sub.supportUrl = isClear ? '' : val; viewFn = () => tgBuildSubAdvView(config, idx); }
 
     await clear();
     config = await saveConfig(env, config);

@@ -13,6 +13,31 @@ async function signHmac(message, secret) {
 
 const B62_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const hmacKeyCache = new Map();
+const tokenActiveIps = new Map();
+const SOFT_IP_WINDOW_MS = 90000;
+
+function checkSoftIpLimit(tokenId, maxIps, clientIp) {
+    if (!maxIps || maxIps <= 0 || !clientIp) return true;
+    const now = Date.now();
+    let ipMap = tokenActiveIps.get(tokenId);
+    if (!ipMap) {
+        if (tokenActiveIps.size > 512) tokenActiveIps.clear();
+        ipMap = new Map();
+        tokenActiveIps.set(tokenId, ipMap);
+    }
+    for (const [ip, ts] of ipMap) {
+        if (now - ts > SOFT_IP_WINDOW_MS) ipMap.delete(ip);
+    }
+    if (ipMap.has(clientIp)) {
+        ipMap.set(clientIp, now);
+        return true;
+    }
+    if (ipMap.size < maxIps) {
+        ipMap.set(clientIp, now);
+        return true;
+    }
+    return false;
+}
 
 function bytesToBase62(bytes) {
     let n = 0n;
@@ -70,19 +95,24 @@ async function computeWsHmac8(nonce, scopeTag, encodedTarget, secret) {
     return new Uint8Array(mac, 0, 8);
 }
 
-async function resolveWsPathPrefix(sub, config, encodedTarget) {
-    const mode = sub.proxyAuthMode || 'inherit';
-    let secret = '', scopeTag = [0, 0];
-    if (mode === 'custom' && cleanStr(sub.proxyAuthToken)) {
-        secret = cleanStr(sub.proxyAuthToken);
-        scopeTag = await subScopeTagBytes(sub.id);
-    } else if (mode === 'global' || (mode === 'inherit' && config.enableProxyAuth)) {
-        if (cleanStr(config.proxyAuthToken)) {
-            secret = cleanStr(config.proxyAuthToken);
-            scopeTag = [0, 0];
-        }
+function resolveActiveToken(sub, config) {
+    const tokens = config.proxyTokens || [];
+    const mode = sub?.proxyAuthMode || 'inherit';
+    if (mode === 'disabled') return null;
+    if (mode === 'token' && cleanStr(sub?.proxyTokenId)) {
+        return tokens.find(t => t.id === sub.proxyTokenId) || null;
     }
+    if (mode === 'inherit' && config.enableProxyAuth) {
+        return tokens.find(t => t.id === config.defaultProxyTokenId) || tokens[0] || null;
+    }
+    return null;
+}
+
+async function resolveWsPathPrefix(sub, config, encodedTarget) {
+    const tok = resolveActiveToken(sub, config);
+    const secret = cleanStr(tok?.token);
     if (!secret) return generateRandomToken();
+    const scopeTag = tok.id === '__global__' ? [0, 0] : await subScopeTagBytes(tok.id);
 
     const nonce = new Uint8Array(6);
     crypto.getRandomValues(nonce);
@@ -102,30 +132,34 @@ async function resolveWsPathPrefix(sub, config, encodedTarget) {
     return bytesToBase62(pkt);
 }
 
-async function verifyWsSegment(firstSeg, encodedTarget, config) {
+async function verifyWsSegment(firstSeg, encodedTarget, config, clientIp = '') {
     const pkt = base62ToBytes(String(firstSeg || ''));
     if (!pkt || pkt.length < 16 || pkt.length > 21) return false;
     const nonce = pkt.slice(0, 6);
     const mask = new Uint8Array(await crypto.subtle.digest('SHA-256', nonce));
     const scopeTag = [pkt[6] ^ mask[0], pkt[7] ^ mask[1]];
     const sig = pkt.slice(8, 16);
+    const now = Date.now();
 
-    const secrets = [];
-    if (scopeTag[0] === 0 && scopeTag[1] === 0) {
-        if (cleanStr(config.proxyAuthToken)) secrets.push(cleanStr(config.proxyAuthToken));
-    } else {
-        for (const s of (config.subscriptions || [])) {
-            if (s.enabled !== false && s.proxyAuthMode === 'custom' && cleanStr(s.proxyAuthToken)) {
-                const t = await subScopeTagBytes(s.id);
-                if (t[0] === scopeTag[0] && t[1] === scopeTag[1]) secrets.push(cleanStr(s.proxyAuthToken));
-            }
+    const candidates = [];
+    for (const tok of (config.proxyTokens || [])) {
+        if (tok.enabled === false || !cleanStr(tok.token)) continue;
+        if (tok.expiresAt > 0 && now > tok.expiresAt) continue;
+        const t = tok.id === '__global__' ? [0, 0] : await subScopeTagBytes(tok.id);
+        if (t[0] === scopeTag[0] && t[1] === scopeTag[1]) {
+            candidates.push({ id: tok.id, secret: cleanStr(tok.token), maxIps: tok.maxIps || 0 });
         }
     }
-    for (const secret of secrets) {
-        const expected = await computeWsHmac8(nonce, scopeTag, encodedTarget, secret);
+    if (!candidates.length && scopeTag[0] === 0 && scopeTag[1] === 0 && cleanStr(config.proxyAuthToken)) {
+        candidates.push({ id: '__global__', secret: cleanStr(config.proxyAuthToken), maxIps: 0 });
+    }
+    for (const c of candidates) {
+        const expected = await computeWsHmac8(nonce, scopeTag, encodedTarget, c.secret);
         let diff = 0;
         for (let i = 0; i < 8; i++) diff |= sig[i] ^ expected[i];
-        if (diff === 0) return true;
+        if (diff === 0) {
+            return checkSoftIpLimit(c.id, c.maxIps, clientIp);
+        }
     }
     return false;
 }

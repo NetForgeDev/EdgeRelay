@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v2.6.0';
+const APP_VERSION = 'v3.0.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -16,6 +16,8 @@ const DEFAULT_FM_V2 = '{"tcp": [{"type": "fragment", "settings": {"packets": "tl
 const BASE_SUB_DEFAULTS = {
     coreType: 'singbox',
     outputFormat: 'plain',
+    profileWebPageUrl: '',
+    supportUrl: '',
     includeCustomServers: true,
     includeSubLinks: true,
     genModes: ['ip_tls'],
@@ -52,7 +54,7 @@ const BASE_SUB_DEFAULTS = {
     subLinksMode: 'all',
     selectedSubLinks: [],
     proxyAuthMode: 'inherit',
-    proxyAuthToken: ''
+    proxyTokenId: ''
 };
 
 const toStrArray = (v) => Array.isArray(v)
@@ -113,6 +115,11 @@ const DEFAULT_TG_CONVERT_PREFS = {
     outputFormat: 'plain',
     fragmentMode: 'none',
     genModes: ['ip_tls'],
+    ipPoolMode: 'global',
+    domainsMode: 'global',
+    portsMode: 'global',
+    proxyAuthMode: 'inherit',
+    proxyTokenId: '',
     autoFlag: true,
     dedupe: true,
     allowInsecure: true,
@@ -133,9 +140,12 @@ const DEFAULT_CONFIG = {
     portListTLS: [443, 8443, 2053, 2083, 2087, 2096],
     portListNoTLS: [80, 8080, 8880, 2052, 2082, 2086, 2095],
     defaultWebsite: 'https://www.w3schools.com',
+    profileWebPageUrl: GITHUB_REPO_URL,
+    supportUrl: GITHUB_REPO_URL,
     adminPath: '/panel',
     enableProxyAuth: false,
-    proxyAuthToken: '',
+    defaultProxyTokenId: '',
+    proxyTokens: [],
     telegramEnabled: false,
     telegramBotToken: '',
     telegramAllowedChatIds: [],
@@ -188,10 +198,31 @@ function migrateOldMode(mode) {
     return map[mode] || ['ip_tls'];
 }
 
+function normalizeProxyToken(t) {
+    const exp = parseInt(t?.expiresAt, 10);
+    const maxIps = parseInt(t?.maxIps, 10);
+    return {
+        id: cleanStr(t?.id) || ('tok_' + generateRandomToken(8)),
+        name: cleanStr(t?.name) || 'Untitled Token',
+        token: cleanStr(t?.token) || generateRandomToken(20),
+        enabled: t?.enabled !== false,
+        expiresAt: (exp > 0) ? exp : 0,
+        maxIps: (maxIps > 0 && maxIps <= 1000) ? maxIps : 0,
+        note: cleanStr(t?.note),
+        createdAt: cleanStr(t?.createdAt) || new Date().toISOString()
+    };
+}
+
+function normalizePoolMode(val, legacyDirect = false) {
+    if (legacyDirect) return 'direct';
+    return ['global', 'custom', 'direct'].includes(val) ? val : 'global';
+}
+
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
     const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
     const ech = splitEchInput(sub.echConfig, sub.echDns);
+    const legacyDirect = sub.relayEnabled === false;
     return {
         ...BASE_SUB_DEFAULTS,
         id: sub.id || 'sub_' + generateRandomToken(6),
@@ -200,6 +231,8 @@ function normalizeSubscription(sub) {
         path: normalizePath(sub.path, '/sub'),
         coreType,
         outputFormat: sub.outputFormat === 'base64' ? 'base64' : 'plain',
+        profileWebPageUrl: cleanStr(sub.profileWebPageUrl),
+        supportUrl: cleanStr(sub.supportUrl),
         includeCustomServers: sub.includeCustomServers !== false,
         includeSubLinks: sub.includeSubLinks !== false,
         genModes: Array.isArray(sub.genModes) && sub.genModes.length ? sub.genModes : ['ip_tls'],
@@ -223,20 +256,20 @@ function normalizeSubscription(sub) {
         echConfig: ech.domain,
         echDns: ech.dns,
         echSingboxMode: ['modern', 'legacy', 'outbound_only'].includes(sub.echSingboxMode) ? sub.echSingboxMode : 'modern',
-        ipPoolMode: sub.ipPoolMode === 'custom' ? 'custom' : 'global',
+        ipPoolMode: normalizePoolMode(sub.ipPoolMode, legacyDirect),
         customIpList: toStrArray(sub.customIpList),
-        domainsMode: sub.domainsMode === 'custom' ? 'custom' : 'global',
+        domainsMode: normalizePoolMode(sub.domainsMode, legacyDirect),
         customDomainsWorker: toStrArray(sub.customDomainsWorker),
         customDomainsPages: toStrArray(sub.customDomainsPages),
-        portsMode: sub.portsMode === 'custom' ? 'custom' : 'global',
+        portsMode: normalizePoolMode(sub.portsMode, legacyDirect),
         customPortsTLS: toPortArray(sub.customPortsTLS),
         customPortsNoTLS: toPortArray(sub.customPortsNoTLS),
         customServerMode: sub.customServerMode === 'selected' ? 'selected' : 'all',
         selectedCustomServers: toStrArray(sub.selectedCustomServers),
         subLinksMode: sub.subLinksMode === 'selected' ? 'selected' : 'all',
         selectedSubLinks: toStrArray(sub.selectedSubLinks),
-        proxyAuthMode: ['inherit', 'disabled', 'global', 'custom'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit',
-        proxyAuthToken: cleanStr(sub.proxyAuthToken)
+        proxyAuthMode: ['inherit', 'disabled', 'token', 'global', 'custom'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit',
+        proxyTokenId: cleanStr(sub.proxyTokenId)
     };
 }
 
@@ -334,12 +367,69 @@ function migrateLegacyConfig(config) {
         changed = true;
     }
 
+    if (!Array.isArray(config.proxyTokens)) {
+        config.proxyTokens = [];
+        changed = true;
+    } else {
+        config.proxyTokens = config.proxyTokens.map(normalizeProxyToken);
+    }
+
+    if (cleanStr(config.proxyAuthToken)) {
+        if (!config.proxyTokens.some(t => t.id === '__global__')) {
+            config.proxyTokens.unshift(normalizeProxyToken({
+                id: '__global__',
+                name: 'Default Global Token',
+                token: cleanStr(config.proxyAuthToken),
+                enabled: true,
+                expiresAt: 0,
+                note: 'Migrated from Global Proxy Token'
+            }));
+        }
+        if (!cleanStr(config.defaultProxyTokenId)) config.defaultProxyTokenId = '__global__';
+        delete config.proxyAuthToken;
+        changed = true;
+    }
+    if (config.defaultProxyTokenId === undefined) { config.defaultProxyTokenId = ''; changed = true; }
+    if (config.defaultProxyTokenId && !config.proxyTokens.some(t => t.id === config.defaultProxyTokenId)) {
+        config.defaultProxyTokenId = config.proxyTokens[0]?.id || '';
+        changed = true;
+    }
+    if (config.enableProxyAuth && !config.defaultProxyTokenId && config.proxyTokens.length) {
+        config.defaultProxyTokenId = config.proxyTokens[0].id;
+        changed = true;
+    }
+
     config.subscriptions = config.subscriptions.map(s => {
         if (s.fnfFmId === 'fm_default_1') {
             s.fnfFmId = 'fm_default_v2';
             changed = true;
         }
-        return normalizeSubscription(s);
+        const legacyTok = cleanStr(s.proxyAuthToken);
+        const legacyExp = parseInt(s.expiresAt, 10) || 0;
+        const norm = normalizeSubscription(s);
+        if (norm.proxyAuthMode === 'custom' && legacyTok) {
+            if (!config.proxyTokens.some(t => t.id === norm.id)) {
+                config.proxyTokens.push(normalizeProxyToken({
+                    id: norm.id,
+                    name: `${norm.name} Token`,
+                    token: legacyTok,
+                    enabled: norm.enabled !== false,
+                    expiresAt: legacyExp,
+                    note: `Migrated from ${norm.path}`
+                }));
+            }
+            norm.proxyAuthMode = 'token';
+            norm.proxyTokenId = norm.id;
+            changed = true;
+        } else if (norm.proxyAuthMode === 'global') {
+            norm.proxyAuthMode = config.defaultProxyTokenId ? 'token' : 'inherit';
+            if (config.defaultProxyTokenId) norm.proxyTokenId = config.defaultProxyTokenId;
+            changed = true;
+        } else if (norm.proxyAuthMode === 'custom') {
+            norm.proxyAuthMode = 'inherit';
+            changed = true;
+        }
+        return norm;
     });
 
     if (config.telegramEnabled === undefined) { config.telegramEnabled = false; changed = true; }
@@ -352,6 +442,8 @@ function migrateLegacyConfig(config) {
     if (config.telegramWebhookPath !== normTgPath) { config.telegramWebhookPath = normTgPath; changed = true; }
     if (config.telegramWebhookSecret === undefined) { config.telegramWebhookSecret = ''; changed = true; }
     if (config.telegramMiniAppAutoLogin === undefined) { config.telegramMiniAppAutoLogin = true; changed = true; }
+    if (config.profileWebPageUrl === undefined) { config.profileWebPageUrl = GITHUB_REPO_URL; changed = true; }
+    if (config.supportUrl === undefined) { config.supportUrl = GITHUB_REPO_URL; changed = true; }
     if (!config.telegramConvertPrefs || typeof config.telegramConvertPrefs !== 'object' || Array.isArray(config.telegramConvertPrefs)) {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
         changed = true;
@@ -365,6 +457,11 @@ function migrateLegacyConfig(config) {
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
+            ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),
+            domainsMode: normalizePoolMode(p.domainsMode, p.relayEnabled === false),
+            portsMode: normalizePoolMode(p.portsMode, p.relayEnabled === false),
+            proxyAuthMode: ['inherit', 'disabled', 'token'].includes(p.proxyAuthMode) ? p.proxyAuthMode : 'inherit',
+            proxyTokenId: cleanStr(p.proxyTokenId),
             autoFlag: p.autoFlag !== false,
             dedupe: p.dedupe !== false,
             allowInsecure: p.allowInsecure !== false,

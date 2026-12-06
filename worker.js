@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v2.6.0';
+const APP_VERSION = 'v3.0.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -17,6 +17,8 @@ const DEFAULT_FM_V2 = '{"tcp": [{"type": "fragment", "settings": {"packets": "tl
 const BASE_SUB_DEFAULTS = {
     coreType: 'singbox',
     outputFormat: 'plain',
+    profileWebPageUrl: '',
+    supportUrl: '',
     includeCustomServers: true,
     includeSubLinks: true,
     genModes: ['ip_tls'],
@@ -53,7 +55,7 @@ const BASE_SUB_DEFAULTS = {
     subLinksMode: 'all',
     selectedSubLinks: [],
     proxyAuthMode: 'inherit',
-    proxyAuthToken: ''
+    proxyTokenId: ''
 };
 
 const toStrArray = (v) => Array.isArray(v)
@@ -114,6 +116,11 @@ const DEFAULT_TG_CONVERT_PREFS = {
     outputFormat: 'plain',
     fragmentMode: 'none',
     genModes: ['ip_tls'],
+    ipPoolMode: 'global',
+    domainsMode: 'global',
+    portsMode: 'global',
+    proxyAuthMode: 'inherit',
+    proxyTokenId: '',
     autoFlag: true,
     dedupe: true,
     allowInsecure: true,
@@ -134,9 +141,12 @@ const DEFAULT_CONFIG = {
     portListTLS: [443, 8443, 2053, 2083, 2087, 2096],
     portListNoTLS: [80, 8080, 8880, 2052, 2082, 2086, 2095],
     defaultWebsite: 'https://www.w3schools.com',
+    profileWebPageUrl: GITHUB_REPO_URL,
+    supportUrl: GITHUB_REPO_URL,
     adminPath: '/panel',
     enableProxyAuth: false,
-    proxyAuthToken: '',
+    defaultProxyTokenId: '',
+    proxyTokens: [],
     telegramEnabled: false,
     telegramBotToken: '',
     telegramAllowedChatIds: [],
@@ -189,10 +199,31 @@ function migrateOldMode(mode) {
     return map[mode] || ['ip_tls'];
 }
 
+function normalizeProxyToken(t) {
+    const exp = parseInt(t?.expiresAt, 10);
+    const maxIps = parseInt(t?.maxIps, 10);
+    return {
+        id: cleanStr(t?.id) || ('tok_' + generateRandomToken(8)),
+        name: cleanStr(t?.name) || 'Untitled Token',
+        token: cleanStr(t?.token) || generateRandomToken(20),
+        enabled: t?.enabled !== false,
+        expiresAt: (exp > 0) ? exp : 0,
+        maxIps: (maxIps > 0 && maxIps <= 1000) ? maxIps : 0,
+        note: cleanStr(t?.note),
+        createdAt: cleanStr(t?.createdAt) || new Date().toISOString()
+    };
+}
+
+function normalizePoolMode(val, legacyDirect = false) {
+    if (legacyDirect) return 'direct';
+    return ['global', 'custom', 'direct'].includes(val) ? val : 'global';
+}
+
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
     const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
     const ech = splitEchInput(sub.echConfig, sub.echDns);
+    const legacyDirect = sub.relayEnabled === false;
     return {
         ...BASE_SUB_DEFAULTS,
         id: sub.id || 'sub_' + generateRandomToken(6),
@@ -201,6 +232,8 @@ function normalizeSubscription(sub) {
         path: normalizePath(sub.path, '/sub'),
         coreType,
         outputFormat: sub.outputFormat === 'base64' ? 'base64' : 'plain',
+        profileWebPageUrl: cleanStr(sub.profileWebPageUrl),
+        supportUrl: cleanStr(sub.supportUrl),
         includeCustomServers: sub.includeCustomServers !== false,
         includeSubLinks: sub.includeSubLinks !== false,
         genModes: Array.isArray(sub.genModes) && sub.genModes.length ? sub.genModes : ['ip_tls'],
@@ -224,20 +257,20 @@ function normalizeSubscription(sub) {
         echConfig: ech.domain,
         echDns: ech.dns,
         echSingboxMode: ['modern', 'legacy', 'outbound_only'].includes(sub.echSingboxMode) ? sub.echSingboxMode : 'modern',
-        ipPoolMode: sub.ipPoolMode === 'custom' ? 'custom' : 'global',
+        ipPoolMode: normalizePoolMode(sub.ipPoolMode, legacyDirect),
         customIpList: toStrArray(sub.customIpList),
-        domainsMode: sub.domainsMode === 'custom' ? 'custom' : 'global',
+        domainsMode: normalizePoolMode(sub.domainsMode, legacyDirect),
         customDomainsWorker: toStrArray(sub.customDomainsWorker),
         customDomainsPages: toStrArray(sub.customDomainsPages),
-        portsMode: sub.portsMode === 'custom' ? 'custom' : 'global',
+        portsMode: normalizePoolMode(sub.portsMode, legacyDirect),
         customPortsTLS: toPortArray(sub.customPortsTLS),
         customPortsNoTLS: toPortArray(sub.customPortsNoTLS),
         customServerMode: sub.customServerMode === 'selected' ? 'selected' : 'all',
         selectedCustomServers: toStrArray(sub.selectedCustomServers),
         subLinksMode: sub.subLinksMode === 'selected' ? 'selected' : 'all',
         selectedSubLinks: toStrArray(sub.selectedSubLinks),
-        proxyAuthMode: ['inherit', 'disabled', 'global', 'custom'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit',
-        proxyAuthToken: cleanStr(sub.proxyAuthToken)
+        proxyAuthMode: ['inherit', 'disabled', 'token', 'global', 'custom'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit',
+        proxyTokenId: cleanStr(sub.proxyTokenId)
     };
 }
 
@@ -335,12 +368,69 @@ function migrateLegacyConfig(config) {
         changed = true;
     }
 
+    if (!Array.isArray(config.proxyTokens)) {
+        config.proxyTokens = [];
+        changed = true;
+    } else {
+        config.proxyTokens = config.proxyTokens.map(normalizeProxyToken);
+    }
+
+    if (cleanStr(config.proxyAuthToken)) {
+        if (!config.proxyTokens.some(t => t.id === '__global__')) {
+            config.proxyTokens.unshift(normalizeProxyToken({
+                id: '__global__',
+                name: 'Default Global Token',
+                token: cleanStr(config.proxyAuthToken),
+                enabled: true,
+                expiresAt: 0,
+                note: 'Migrated from Global Proxy Token'
+            }));
+        }
+        if (!cleanStr(config.defaultProxyTokenId)) config.defaultProxyTokenId = '__global__';
+        delete config.proxyAuthToken;
+        changed = true;
+    }
+    if (config.defaultProxyTokenId === undefined) { config.defaultProxyTokenId = ''; changed = true; }
+    if (config.defaultProxyTokenId && !config.proxyTokens.some(t => t.id === config.defaultProxyTokenId)) {
+        config.defaultProxyTokenId = config.proxyTokens[0]?.id || '';
+        changed = true;
+    }
+    if (config.enableProxyAuth && !config.defaultProxyTokenId && config.proxyTokens.length) {
+        config.defaultProxyTokenId = config.proxyTokens[0].id;
+        changed = true;
+    }
+
     config.subscriptions = config.subscriptions.map(s => {
         if (s.fnfFmId === 'fm_default_1') {
             s.fnfFmId = 'fm_default_v2';
             changed = true;
         }
-        return normalizeSubscription(s);
+        const legacyTok = cleanStr(s.proxyAuthToken);
+        const legacyExp = parseInt(s.expiresAt, 10) || 0;
+        const norm = normalizeSubscription(s);
+        if (norm.proxyAuthMode === 'custom' && legacyTok) {
+            if (!config.proxyTokens.some(t => t.id === norm.id)) {
+                config.proxyTokens.push(normalizeProxyToken({
+                    id: norm.id,
+                    name: `${norm.name} Token`,
+                    token: legacyTok,
+                    enabled: norm.enabled !== false,
+                    expiresAt: legacyExp,
+                    note: `Migrated from ${norm.path}`
+                }));
+            }
+            norm.proxyAuthMode = 'token';
+            norm.proxyTokenId = norm.id;
+            changed = true;
+        } else if (norm.proxyAuthMode === 'global') {
+            norm.proxyAuthMode = config.defaultProxyTokenId ? 'token' : 'inherit';
+            if (config.defaultProxyTokenId) norm.proxyTokenId = config.defaultProxyTokenId;
+            changed = true;
+        } else if (norm.proxyAuthMode === 'custom') {
+            norm.proxyAuthMode = 'inherit';
+            changed = true;
+        }
+        return norm;
     });
 
     if (config.telegramEnabled === undefined) { config.telegramEnabled = false; changed = true; }
@@ -353,6 +443,8 @@ function migrateLegacyConfig(config) {
     if (config.telegramWebhookPath !== normTgPath) { config.telegramWebhookPath = normTgPath; changed = true; }
     if (config.telegramWebhookSecret === undefined) { config.telegramWebhookSecret = ''; changed = true; }
     if (config.telegramMiniAppAutoLogin === undefined) { config.telegramMiniAppAutoLogin = true; changed = true; }
+    if (config.profileWebPageUrl === undefined) { config.profileWebPageUrl = GITHUB_REPO_URL; changed = true; }
+    if (config.supportUrl === undefined) { config.supportUrl = GITHUB_REPO_URL; changed = true; }
     if (!config.telegramConvertPrefs || typeof config.telegramConvertPrefs !== 'object' || Array.isArray(config.telegramConvertPrefs)) {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
         changed = true;
@@ -366,6 +458,11 @@ function migrateLegacyConfig(config) {
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
+            ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),
+            domainsMode: normalizePoolMode(p.domainsMode, p.relayEnabled === false),
+            portsMode: normalizePoolMode(p.portsMode, p.relayEnabled === false),
+            proxyAuthMode: ['inherit', 'disabled', 'token'].includes(p.proxyAuthMode) ? p.proxyAuthMode : 'inherit',
+            proxyTokenId: cleanStr(p.proxyTokenId),
             autoFlag: p.autoFlag !== false,
             dedupe: p.dedupe !== false,
             allowInsecure: p.allowInsecure !== false,
@@ -733,6 +830,31 @@ async function signHmac(message, secret) {
 
 const B62_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 const hmacKeyCache = new Map();
+const tokenActiveIps = new Map();
+const SOFT_IP_WINDOW_MS = 90000;
+
+function checkSoftIpLimit(tokenId, maxIps, clientIp) {
+    if (!maxIps || maxIps <= 0 || !clientIp) return true;
+    const now = Date.now();
+    let ipMap = tokenActiveIps.get(tokenId);
+    if (!ipMap) {
+        if (tokenActiveIps.size > 512) tokenActiveIps.clear();
+        ipMap = new Map();
+        tokenActiveIps.set(tokenId, ipMap);
+    }
+    for (const [ip, ts] of ipMap) {
+        if (now - ts > SOFT_IP_WINDOW_MS) ipMap.delete(ip);
+    }
+    if (ipMap.has(clientIp)) {
+        ipMap.set(clientIp, now);
+        return true;
+    }
+    if (ipMap.size < maxIps) {
+        ipMap.set(clientIp, now);
+        return true;
+    }
+    return false;
+}
 
 function bytesToBase62(bytes) {
     let n = 0n;
@@ -790,19 +912,24 @@ async function computeWsHmac8(nonce, scopeTag, encodedTarget, secret) {
     return new Uint8Array(mac, 0, 8);
 }
 
-async function resolveWsPathPrefix(sub, config, encodedTarget) {
-    const mode = sub.proxyAuthMode || 'inherit';
-    let secret = '', scopeTag = [0, 0];
-    if (mode === 'custom' && cleanStr(sub.proxyAuthToken)) {
-        secret = cleanStr(sub.proxyAuthToken);
-        scopeTag = await subScopeTagBytes(sub.id);
-    } else if (mode === 'global' || (mode === 'inherit' && config.enableProxyAuth)) {
-        if (cleanStr(config.proxyAuthToken)) {
-            secret = cleanStr(config.proxyAuthToken);
-            scopeTag = [0, 0];
-        }
+function resolveActiveToken(sub, config) {
+    const tokens = config.proxyTokens || [];
+    const mode = sub?.proxyAuthMode || 'inherit';
+    if (mode === 'disabled') return null;
+    if (mode === 'token' && cleanStr(sub?.proxyTokenId)) {
+        return tokens.find(t => t.id === sub.proxyTokenId) || null;
     }
+    if (mode === 'inherit' && config.enableProxyAuth) {
+        return tokens.find(t => t.id === config.defaultProxyTokenId) || tokens[0] || null;
+    }
+    return null;
+}
+
+async function resolveWsPathPrefix(sub, config, encodedTarget) {
+    const tok = resolveActiveToken(sub, config);
+    const secret = cleanStr(tok?.token);
     if (!secret) return generateRandomToken();
+    const scopeTag = tok.id === '__global__' ? [0, 0] : await subScopeTagBytes(tok.id);
 
     const nonce = new Uint8Array(6);
     crypto.getRandomValues(nonce);
@@ -822,30 +949,34 @@ async function resolveWsPathPrefix(sub, config, encodedTarget) {
     return bytesToBase62(pkt);
 }
 
-async function verifyWsSegment(firstSeg, encodedTarget, config) {
+async function verifyWsSegment(firstSeg, encodedTarget, config, clientIp = '') {
     const pkt = base62ToBytes(String(firstSeg || ''));
     if (!pkt || pkt.length < 16 || pkt.length > 21) return false;
     const nonce = pkt.slice(0, 6);
     const mask = new Uint8Array(await crypto.subtle.digest('SHA-256', nonce));
     const scopeTag = [pkt[6] ^ mask[0], pkt[7] ^ mask[1]];
     const sig = pkt.slice(8, 16);
+    const now = Date.now();
 
-    const secrets = [];
-    if (scopeTag[0] === 0 && scopeTag[1] === 0) {
-        if (cleanStr(config.proxyAuthToken)) secrets.push(cleanStr(config.proxyAuthToken));
-    } else {
-        for (const s of (config.subscriptions || [])) {
-            if (s.enabled !== false && s.proxyAuthMode === 'custom' && cleanStr(s.proxyAuthToken)) {
-                const t = await subScopeTagBytes(s.id);
-                if (t[0] === scopeTag[0] && t[1] === scopeTag[1]) secrets.push(cleanStr(s.proxyAuthToken));
-            }
+    const candidates = [];
+    for (const tok of (config.proxyTokens || [])) {
+        if (tok.enabled === false || !cleanStr(tok.token)) continue;
+        if (tok.expiresAt > 0 && now > tok.expiresAt) continue;
+        const t = tok.id === '__global__' ? [0, 0] : await subScopeTagBytes(tok.id);
+        if (t[0] === scopeTag[0] && t[1] === scopeTag[1]) {
+            candidates.push({ id: tok.id, secret: cleanStr(tok.token), maxIps: tok.maxIps || 0 });
         }
     }
-    for (const secret of secrets) {
-        const expected = await computeWsHmac8(nonce, scopeTag, encodedTarget, secret);
+    if (!candidates.length && scopeTag[0] === 0 && scopeTag[1] === 0 && cleanStr(config.proxyAuthToken)) {
+        candidates.push({ id: '__global__', secret: cleanStr(config.proxyAuthToken), maxIps: 0 });
+    }
+    for (const c of candidates) {
+        const expected = await computeWsHmac8(nonce, scopeTag, encodedTarget, c.secret);
         let diff = 0;
         for (let i = 0; i < 8; i++) diff |= sig[i] ^ expected[i];
-        if (diff === 0) return true;
+        if (diff === 0) {
+            return checkSoftIpLimit(c.id, c.maxIps, clientIp);
+        }
     }
     return false;
 }
@@ -963,8 +1094,11 @@ function extractOutboundFromJson(out) {
         if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
             const ws = stream.wsSettings || {};
             const tlsSet = stream.tlsSettings || {};
-            const target = out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0];
-            const cred = out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id;
+            const flat = out.settings?.address ? out.settings : null;
+            const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
+            const cred = flat
+                ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
+                : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
             if (!target?.address || !target?.port || !cred) return { status: 'skip' };
             const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
             const parsed = {
@@ -1603,12 +1737,30 @@ function toStandardUri(v) {
 async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
     const variants = [];
     const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
-    const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
-    let rawPath = `${addr}:${parsedServer.port}`;
-    if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
-    const encodedRawPath = Base64.encode(rawPath);
-    const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
-    const finalPath = `/${pathPrefix}/${encodedRawPath}`;
+    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
+    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
+
+    const isDirectIp = sub.ipPoolMode === 'direct';
+    const isDirectDomain = sub.domainsMode === 'direct';
+    const isDirectPort = sub.portsMode === 'direct';
+
+    const origServer = cleanStr(parsedServer.add) || cleanStr(parsedServer.host);
+    const origTls = ['tls', true, '1', 1].includes(parsedServer.tls) || cleanStr(parsedServer.security).toLowerCase() === 'tls';
+    const origPort = parseInt(parsedServer.port, 10) || (origTls ? 443 : 80);
+    const origHost = cleanStr(parsedServer.host);
+    const origSni = cleanStr(parsedServer.sni) || origHost || origServer;
+    const origPathRaw = cleanStr(parsedServer.path);
+    const origPath = origPathRaw ? (origPathRaw.startsWith('/') ? origPathRaw : '/' + origPathRaw) : '/';
+
+    let finalPath = origPath;
+    if (!isDirectDomain) {
+        const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
+        let rawPath = `${addr}:${parsedServer.port}`;
+        if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
+        const encodedRawPath = Base64.encode(rawPath);
+        const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
+        finalPath = `/${pathPrefix}/${encodedRawPath}`;
+    }
 
     const useCustomDomains = sub.domainsMode === 'custom';
     const rawWorkerDomains = useCustomDomains ? (sub.customDomainsWorker || []) : (config.domainsWorker || []);
@@ -1625,12 +1777,22 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const tlsDomains = [...workerDomains, ...rawPagesDomains];
     const randomSni = () => tlsDomains.length ? tlsDomains[Math.floor(Math.random() * tlsDomains.length)] : urlHostname;
     const randomDomain = () => domainList.length ? domainList[Math.floor(Math.random() * domainList.length)] : null;
-    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
 
     const activeTlsPorts = sub.portsMode === 'custom' && sub.customPortsTLS?.length ? sub.customPortsTLS : config.portListTLS;
     const activeNoTlsPorts = sub.portsMode === 'custom' && sub.customPortsNoTLS?.length ? sub.customPortsNoTLS : config.portListNoTLS;
     const tlsPorts = activeTlsPorts?.length ? activeTlsPorts : [443];
     const noTlsPorts = activeNoTlsPorts?.length ? activeNoTlsPorts : [80];
+    const pickPort = (tls) => isDirectPort ? origPort : (tls ? tlsPorts[Math.floor(Math.random() * tlsPorts.length)] : noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)]);
+
+    const pickRouting = (tls) => {
+        if (isDirectDomain) return { host: origHost, sni: tls ? origSni : '', rawSni: true };
+        if (tls) {
+            const d = randomSni();
+            return { host: d, sni: sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, rawSni: false };
+        }
+        const h = randomHostNoTls();
+        return h ? { host: h, sni: '', rawSni: false } : null;
+    };
 
     const activeModes = Array.isArray(sub.genModes) ? sub.genModes : [];
     const gen = {
@@ -1638,18 +1800,20 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
         ipv6Tls: activeModes.includes('ipv6_tls'), ipv6NoTls: activeModes.includes('ipv6_notls'),
         domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
     };
-    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
 
-    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled, customSni, customHost) => {
+    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled) => {
+        const route = pickRouting(tlsEnabled);
+        if (!route || !serverAddr) return;
+        const dirPrefix = isDirectDomain ? 'Direct-' : '';
         variants.push(buildServerDescriptor({
             serverType,
-            tag: getFullName(tagSuffix),
+            tag: getFullName(`[${dirPrefix}${tagSuffix}]`),
             server: serverAddr,
             port: portNum,
             uuidOrPassword: uuid,
             tlsEnabled,
-            sni: tlsEnabled ? randomizeCase(customSni) : '',
-            host: customHost,
+            sni: tlsEnabled ? (route.rawSni ? route.sni : randomizeCase(route.sni)) : '',
+            host: route.host,
             path: finalPath,
             fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
             alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
@@ -1670,40 +1834,32 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
         }));
     };
 
-    if (gen.ipTls && ipv4List.length) {
-        const d = randomSni();
-        addVariant('[TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    if (gen.ipNoTls && ipv4List.length) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-    if (gen.ipv6Tls && ipv6List.length) {
-        const d = randomSni();
-        addVariant('[TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    if (gen.ipv6NoTls && ipv6List.length) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-    const domTls = randomDomain();
-    if (gen.domainTls && domTls) {
-        const d = randomSni();
-        addVariant('[TLS-Domain]', domTls, tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    const domNoTls = randomDomain();
-    if (gen.domainNoTls && domNoTls) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-Domain]', domNoTls, noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    if (isDirectIp) {
+        if (origServer) {
+            if (isDirectDomain) {
+                addVariant(origTls ? 'TLS' : 'No-TLS', origServer, pickPort(origTls), origTls);
+            } else {
+                const wantTls = gen.ipTls || gen.ipv6Tls || gen.domainTls;
+                const wantNoTls = gen.ipNoTls || gen.ipv6NoTls || gen.domainNoTls;
+                if (wantTls || !wantNoTls) addVariant('TLS-OrigIP', origServer, pickPort(true), true);
+                if (wantNoTls) addVariant('No-TLS-OrigIP', origServer, pickPort(false), false);
+            }
+        }
+    } else {
+        if (gen.ipTls && ipv4List.length) addVariant('TLS-IPv4', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), pickPort(true), true);
+        if (gen.ipNoTls && ipv4List.length) addVariant('No-TLS-IPv4', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), pickPort(false), false);
+        if (gen.ipv6Tls && ipv6List.length) addVariant('TLS-IPv6', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), pickPort(true), true);
+        if (gen.ipv6NoTls && ipv6List.length) addVariant('No-TLS-IPv6', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), pickPort(false), false);
+        const domTls = randomDomain();
+        if (gen.domainTls && domTls) addVariant('TLS-Domain', domTls, pickPort(true), true);
+        const domNoTls = randomDomain();
+        if (gen.domainNoTls && domNoTls) addVariant('No-TLS-Domain', domNoTls, pickPort(false), false);
     }
 
     if (sub.extraServers) {
         for (const line of sub.extraServers.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
             const parsed = parseServerAddressAndPort(line);
-            if (parsed) {
-                const d = randomSni();
-                addVariant(`[Extra-${formatShortAddress(parsed.addr)}]`, parsed.addr, parsed.port, true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-            }
+            if (parsed) addVariant(`Extra-${formatShortAddress(parsed.addr)}`, parsed.addr, parsed.port, true);
         }
     }
     return variants;
@@ -1828,7 +1984,27 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
     };
 }
 
+function resolveSubscriptionExpiry(sub, config) {
+    const linkedTok = resolveActiveToken(sub, config);
+    const effectiveExpiresAt = linkedTok?.expiresAt > 0 ? linkedTok.expiresAt : 0;
+    const tokenDisabled = !!(linkedTok && linkedTok.enabled === false);
+    const expired = effectiveExpiresAt > 0 && Date.now() > effectiveExpiresAt;
+    return { linkedTok, effectiveExpiresAt, tokenDisabled, expired };
+}
+
 async function handleSubscriptionRequest(request, env, ctx, config, sub) {
+    const { effectiveExpiresAt, tokenDisabled, expired } = resolveSubscriptionExpiry(sub, config);
+    const headers = {
+        'Profile-Web-Page-Url': cleanStr(sub.profileWebPageUrl) || cleanStr(config.profileWebPageUrl) || GITHUB_REPO_URL,
+        'Support-Url': cleanStr(sub.supportUrl) || cleanStr(config.supportUrl) || GITHUB_REPO_URL
+    };
+    if (effectiveExpiresAt > 0) {
+        headers['Subscription-Userinfo'] = `upload=0; download=0; total=0; expire=${Math.floor(effectiveExpiresAt / 1000)}`;
+    }
+    if (tokenDisabled || expired) {
+        return new Response(expired ? 'Subscription expired' : 'Subscription access token disabled', { status: 403, headers });
+    }
+
     const { output, contentType } = await buildSubscriptionContent(request, env, ctx, config, sub);
     const profileName = cleanStr(sub.name) || 'EdgeRelay';
     const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
@@ -1836,11 +2012,10 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
         || 'subscription';
     return new Response(output, {
         headers: {
+            ...headers,
             'Content-Type': contentType,
             'Profile-Title': 'base64:' + Base64.encode(profileName),
-            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`,
-            'Profile-Web-Page-Url': GITHUB_REPO_URL,
-            'Support-Url': GITHUB_REPO_URL
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`
         }
     });
 }
@@ -1892,8 +2067,14 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     }
 
     const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, optSub);
+    const pickOriginHost = (p) => {
+        const add = cleanStr(p.add), host = cleanStr(p.host) || cleanStr(p.sni);
+        const isCfIp = /^(104\.(1[6-9]|2[0-9]|3[01])\.|172\.(6[4-9]|7[01])\.|162\.15[89]\.|188\.114\.|198\.41\.)/.test(add);
+        if (add && (!host || (isIpOrCidr(add) && !isCfIp))) return add;
+        return host || add;
+    };
     const autoFlag = options?.autoFlag !== false;
-    const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
+    const originHosts = tunnelable.map(item => pickOriginHost(item.parsed));
     const pendingGeoSet = new Set();
     const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
     const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, config, geoBudget, pendingGeoSet) : {};
@@ -1903,7 +2084,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     let counter = 1;
     for (const item of tunnelable) {
         const { parsed, type } = item;
-        const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
+        const originHost = pickOriginHost(parsed);
         const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
         const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
         const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
@@ -1913,7 +2094,8 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
 
         const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, config, '', urlHostname, fnfCsValue, fnfFmValue);
         if (variants.length) {
-            variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
+            const srvIdx = counter;
+            variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost, serverIndex: srvIdx, baseName: rawName }); });
             counter++;
         }
     }
@@ -1923,7 +2105,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     const items = allVariants.map((v, i) => {
         const uri = toStandardUri(v);
         const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
-        return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
+        return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, serverIndex: variantMeta[i].serverIndex, baseName: variantMeta[i].baseName, geo: variantMeta[i].geo };
     });
 
     return {
@@ -2312,14 +2494,42 @@ const tgSend = (token, chatId, text, replyMarkup = null) => tgApi(token, 'sendMe
     ...(replyMarkup ? { reply_markup: replyMarkup } : {})
 });
 
-const tgEdit = (token, chatId, messageId, text, replyMarkup = null) => tgApi(token, 'editMessageText', {
-    chat_id: chatId,
-    message_id: messageId,
-    text,
-    parse_mode: 'HTML',
-    disable_web_page_preview: true,
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
-});
+async function tgEdit(token, chatId, messageId, text, replyMarkup = null) {
+    const res = await tgApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+    });
+    if (!res?.ok && /no text in the message|message to edit not found|can't be edited/i.test(res?.description || '')) {
+        return tgSend(token, chatId, text, replyMarkup);
+    }
+    return res;
+}
+
+function tgConfirmView(text, confirmLabel, okCallback, cancelCallback) {
+    return {
+        text,
+        kb: {
+            inline_keyboard: [[
+                { text: confirmLabel, callback_data: okCallback },
+                { text: '✖ Cancel', callback_data: cancelCallback }
+            ]]
+        }
+    };
+}
+
+async function tgClearPromptMode(env, chatId) {
+    const st = await tgGetState(env, chatId);
+    if (st.mode) {
+        delete st.mode;
+        delete st.targetIdx;
+        delete st.targetField;
+        await tgSetState(env, chatId, st);
+    }
+}
 
 const tgAnswer = (token, cbId, text = '', showAlert = false) => tgApi(token, 'answerCallbackQuery', {
     callback_query_id: cbId,
@@ -2467,11 +2677,16 @@ function tgBuildSubDetailView(config, idx, host) {
     const fullUrl = `https://${host}${sub.path}${sub.name ? '#' + encodeURIComponent(sub.name) : ''}`;
     const status = sub.enabled !== false ? '✅ Enabled' : '⛔ Disabled';
     const isFnf = sub.fragmentMode === 'fnf';
+    const { linkedTok, effectiveExpiresAt, expired } = resolveSubscriptionExpiry(sub, config);
+    const expStr = effectiveExpiresAt ? (expired ? '⛔ Expired' : `⏳ ${tgFormatExpiryShort(effectiveExpiresAt)}`) : '∞ Unlimited';
+    const routeStr = `IP=${sub.ipPoolMode} · Dom=${sub.domainsMode === 'direct' ? 'Direct' : sub.domainsMode} · Port=${sub.portsMode}`;
+    const tokStr = sub.proxyAuthMode === 'token' ? (linkedTok ? linkedTok.name : 'Missing') : (sub.proxyAuthMode || 'inherit');
     const text =
         `<b>📋 ${tgEscapeHtml(sub.name)}</b>\n` +
-        `Status: <b>${status}</b>\n` +
+        `Status: <b>${status}</b> · Expiry: <b>${expStr}</b>\n` +
         `Core: <b>${sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
-        `Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b> · Modes: <b>${(sub.genModes || []).join(', ') || 'extra'}</b>\n\n` +
+        `Pools: <code>${routeStr}</code>\n` +
+        `Auth: <b>${tgEscapeHtml(tokStr)}</b> · Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b>\n\n` +
         `🔗 <b>Subscription URL:</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`;
 
     const kb = {
@@ -2505,15 +2720,26 @@ function tgGetConvertPrefs(config) {
     return { ...DEFAULT_TG_CONVERT_PREFS, ...(config.telegramConvertPrefs || {}) };
 }
 
+function tgFormatExpiryShort(expiresAt) {
+    if (!expiresAt || expiresAt <= 0) return 'Unlimited';
+    const diff = expiresAt - Date.now();
+    if (diff <= 0) return 'Expired';
+    if (diff < 86400000) return `${Math.ceil(diff / 3600000)}h left`;
+    return `${Math.ceil(diff / 86400000)}d left`;
+}
+
 function tgResolveConvertOptions(config, forceAutoFlag = null) {
     const prefs = tgGetConvertPrefs(config);
     const presetSub = prefs.presetSubId ? (config.subscriptions || []).find(s => s.id === prefs.presetSubId) : null;
     const autoFlag = forceAutoFlag !== null ? forceAutoFlag : (prefs.autoFlag !== false);
+    const tokOverride = prefs.proxyAuthMode === 'token' && prefs.proxyTokenId
+        ? { proxyAuthMode: 'token', proxyTokenId: prefs.proxyTokenId }
+        : (prefs.proxyAuthMode && prefs.proxyAuthMode !== 'inherit' ? { proxyAuthMode: prefs.proxyAuthMode, proxyTokenId: '' } : {});
     if (presetSub) {
         return {
             presetSub,
             prefs,
-            options: { ...presetSub, autoFlag, dedupe: prefs.dedupe !== false, outputFormat: prefs.outputFormat || presetSub.outputFormat || 'plain' }
+            options: { ...presetSub, ...tokOverride, autoFlag, dedupe: prefs.dedupe !== false, outputFormat: prefs.outputFormat || presetSub.outputFormat || 'plain' }
         };
     }
     const isFnf = prefs.fragmentMode === 'fnf';
@@ -2528,6 +2754,11 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
             fpMode: isFnf ? 'unsafe' : 'random_list',
             genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
+            ipPoolMode: prefs.ipPoolMode || 'global',
+            domainsMode: prefs.domainsMode || 'global',
+            portsMode: prefs.portsMode || 'global',
+            proxyAuthMode: prefs.proxyAuthMode || 'inherit',
+            proxyTokenId: prefs.proxyTokenId || '',
             autoFlag,
             dedupe: prefs.dedupe !== false,
             allowInsecure: prefs.allowInsecure !== false,
@@ -2542,28 +2773,45 @@ function tgBuildConvertView(config) {
     const modeName = presetSub
         ? `Sub Preset: ${presetSub.name} (${presetSub.coreType === 'xray' ? 'Xray' : 'Sing-box'})`
         : `Custom (${options.coreType === 'xray' ? 'Xray' : 'Sing-box'} · ${options.fragmentMode})`;
+    const tokObj = options.proxyAuthMode === 'token' ? (config.proxyTokens || []).find(t => t.id === options.proxyTokenId) : null;
+    const tokName = options.domainsMode === 'direct' ? 'N/A (Direct)' : (tokObj ? `${tokObj.name} (${tgFormatExpiryShort(tokObj.expiresAt)})` : (options.proxyAuthMode || 'inherit'));
+    const poolSummary = `IP=${options.ipPoolMode || 'global'} · Dom=${options.domainsMode === 'direct' ? 'Direct' : (options.domainsMode || 'global')} · Port=${options.portsMode || 'global'}`;
     const text =
         `<b>⚡ Quick Convert (Saved)</b>\n` +
         `───────────────────\n` +
         `📌 Mode: <b>${tgEscapeHtml(modeName)}</b>\n` +
+        `🌐 Pools: <code>${poolSummary}</code>\n` +
+        `🔑 Token: <b>${tgEscapeHtml(tokName)}</b>\n` +
         `📦 Output: <b>${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}</b> · ` +
-        `🚩 Auto Flag: <b>${prefs.autoFlag ? 'ON' : 'OFF'}</b> · ` +
-        `🧹 Dedupe: <b>${prefs.dedupe ? 'ON' : 'OFF'}</b>\n` +
-        `🎛 Modes: <code>${tgEscapeHtml((options.genModes || []).join(', '))}</code>\n\n` +
+        `🚩 Flag: <b>${prefs.autoFlag ? 'ON' : 'OFF'}</b> · ` +
+        `🧹 Dedupe: <b>${prefs.dedupe ? 'ON' : 'OFF'}</b>\n\n` +
         `<i>Saved permanently — paste any WS server link, subscription URL, Base64, or JSON anywhere in chat to convert instantly!</i>`;
 
     const rows = [
         [{ text: '📌 Select Preset', callback_data: 'conv_presets' }, { text: '⚙️ Custom Settings', callback_data: 'conv_cfg' }],
+        [{ text: '🔑 Proxy Token', callback_data: 'conv_tok' }, { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }],
         [
             { text: `🚩 Auto Flag: ${prefs.autoFlag ? 'ON' : 'OFF'}`, callback_data: 'conv_t:autoFlag' },
             { text: `🧹 Dedupe: ${prefs.dedupe ? 'ON' : 'OFF'}`, callback_data: 'conv_t:dedupe' }
         ],
-        [
-            { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' },
-            { text: '🏠 Menu', callback_data: 'menu' }
-        ]
+        [{ text: '🏠 Menu', callback_data: 'menu' }]
     ];
     return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildConvertTokenView(config) {
+    const prefs = tgGetConvertPrefs(config);
+    const tokens = config.proxyTokens || [];
+    const rows = [[
+        { text: `${prefs.proxyAuthMode === 'inherit' ? '✓ ' : ''}Default (Global)`, callback_data: 'conv_tokset:inherit' },
+        { text: `${prefs.proxyAuthMode === 'disabled' ? '✓ ' : ''}Open (No Token)`, callback_data: 'conv_tokset:disabled' }
+    ]];
+    tokens.slice(0, 10).forEach((t, i) => {
+        const active = prefs.proxyAuthMode === 'token' && prefs.proxyTokenId === t.id;
+        rows.push([{ text: `${active ? '✓ ' : ''}🔑 ${tgShort(t.name, 22)} (${t.enabled === false ? 'Off' : tgFormatExpiryShort(t.expiresAt)})`, callback_data: `conv_tokset:t:${i}` }]);
+    });
+    rows.push([{ text: '➕ New Timed Token', callback_data: 'tok_new' }, { text: '« Quick Convert', callback_data: 'conv' }]);
+    return { text: '<b>🔑 Quick Convert — Proxy Token</b>\nSign converted WS servers with a time-limited or revocable token:', kb: { inline_keyboard: rows } };
 }
 
 function tgBuildConvertPresetsView(config) {
@@ -2587,6 +2835,11 @@ function tgBuildConvertSettingsView(config) {
         `Method: <b>${fragLabel}</b> · Modes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
 
     const rows = [
+        [
+            { text: `IP: ${p.ipPoolMode === 'direct' ? 'Orig' : 'Pool'}`, callback_data: 'conv_t:ipPoolMode' },
+            { text: `Dom: ${p.domainsMode === 'direct' ? 'Direct' : 'Relay'}`, callback_data: 'conv_t:domainsMode' },
+            { text: `Port: ${p.portsMode === 'direct' ? 'Orig' : 'Pool'}`, callback_data: 'conv_t:portsMode' }
+        ],
         [
             { text: `Core: ${p.coreType === 'xray' ? 'Xray' : 'Sing-box'}`, callback_data: 'conv_t:coreType' },
             { text: `Method: ${fragLabel}`, callback_data: 'conv_t:fragmentMode' }
@@ -2632,25 +2885,92 @@ function tgBuildConvertModesView(config) {
 }
 
 function tgBuildAuthView(config) {
-    const subs = config.subscriptions || [];
-    const customSubs = subs.map((s, idx) => ({ s, idx })).filter(({ s }) => s.proxyAuthMode === 'custom');
-    const tokenPreview = config.proxyAuthToken ? `${config.proxyAuthToken.slice(0, 6)}...${config.proxyAuthToken.slice(-4)}` : '(not set)';
+    const tokens = config.proxyTokens || [];
+    const now = Date.now();
+    const active = tokens.filter(t => t.enabled !== false && !(t.expiresAt > 0 && now > t.expiresAt)).length;
+    const expired = tokens.filter(t => t.expiresAt > 0 && now > t.expiresAt).length;
+    const defTok = tokens.find(t => t.id === config.defaultProxyTokenId) || tokens[0] || null;
     const text =
-        `<b>🔐 Proxy Access Tokens</b>\n` +
-        `Global Auth: <b>${config.enableProxyAuth ? 'ON (Required)' : 'OFF (Open)'}</b>\n` +
-        `Global Token: <code>${tgEscapeHtml(tokenPreview)}</code>\n` +
-        `Custom Sub Tokens: <b>${customSubs.length}</b>\n\n` +
-        `<i>Rotating a token revokes old WS relay links (~30s cache TTL).</i>`;
+        `<b>🔐 Proxy Tokens &amp; Auth</b>\n` +
+        `───────────────────\n` +
+        `Require Token (Global): <b>${config.enableProxyAuth ? 'ON (Required)' : 'OFF (Open)'}</b>\n` +
+        `★ Default Token: <b>${defTok ? tgEscapeHtml(defTok.name) : '(none)'}</b>\n` +
+        `🔑 Managed Tokens: <b>${tokens.length}</b> (${active} active · ${expired} expired)\n\n` +
+        `<i>All tokens (including the Default Global token) are managed centrally below.</i>`;
+
+    const rows = [
+        [{ text: config.enableProxyAuth ? '🔓 Disable Global Requirement' : '🔒 Require Proxy Token Globally', callback_data: 'auth_tog' }],
+        [
+            { text: `🔑 Token Manager (${tokens.length})`, callback_data: 'toks:all:0' },
+            { text: '➕ New Timed Token', callback_data: 'tok_new' }
+        ],
+        [{ text: '🏠 Menu', callback_data: 'menu' }]
+    ];
+    return { text, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildTokensListView(config, filter = 'all', page = 0) {
+    const tokens = config.proxyTokens || [];
+    const now = Date.now();
+    const indexed = tokens.map((t, idx) => {
+        const isDis = t.enabled === false;
+        const isExp = t.expiresAt > 0 && now > t.expiresAt;
+        return { t, idx, kind: isDis ? 'dis' : (isExp ? 'exp' : 'act') };
+    });
+    const filtered = filter === 'all' ? indexed : indexed.filter(x => x.kind === filter);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / TG_PAGE_SIZE));
+    const p = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = filtered.slice(p * TG_PAGE_SIZE, (p + 1) * TG_PAGE_SIZE);
 
     const rows = [[
-        { text: config.enableProxyAuth ? '🔓 Disable Global' : '🔒 Enable Global', callback_data: 'auth_tog' },
-        { text: '🔄 Rotate Global', callback_data: 'auth_rot_global' }
+        { text: `${filter === 'all' ? '• ' : ''}All`, callback_data: 'toks:all:0' },
+        { text: `${filter === 'act' ? '• ' : ''}Active`, callback_data: 'toks:act:0' },
+        { text: `${filter === 'exp' ? '• ' : ''}Expired`, callback_data: 'toks:exp:0' },
+        { text: `${filter === 'dis' ? '• ' : ''}Off`, callback_data: 'toks:dis:0' }
     ]];
-    customSubs.slice(0, 8).forEach(({ s, idx }) => {
-        rows.push([{ text: `🔄 Rotate: ${s.name}`, callback_data: `auth_rot_sub:${idx}` }]);
+    slice.forEach(({ t, idx, kind }) => {
+        const ico = kind === 'dis' ? '⛔' : (kind === 'exp' ? '⌛' : '✅');
+        rows.push([{ text: `${ico} ${tgShort(t.name, 22)} · ${tgFormatExpiryShort(t.expiresAt)}`, callback_data: `tok_v:${idx}` }]);
     });
-    rows.push([{ text: '🏠 Menu', callback_data: 'menu' }]);
-    return { text, kb: { inline_keyboard: rows } };
+    rows.push(...tgPagerRow(p, totalPages, `toks:${filter}`));
+    rows.push([{ text: '➕ New Token', callback_data: 'tok_new' }, { text: '« Auth', callback_data: 'auth' }]);
+    return {
+        text: `<b>🔑 Proxy Token Manager (${filtered.length} / ${tokens.length})</b>\n${filtered.length ? 'Tap a token to extend, toggle, set IP limit, rotate, or delete:' : 'No tokens in this filter.'}`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
+function tgBuildTokenDetailView(config, idx) {
+    const t = (config.proxyTokens || [])[idx];
+    if (!t) return tgBuildTokensListView(config, 'all', 0);
+    const isDef = config.defaultProxyTokenId === t.id;
+    const usedSubs = (config.subscriptions || []).filter(s => s.proxyAuthMode === 'token' && s.proxyTokenId === t.id).map(s => s.name);
+    const expDate = t.expiresAt ? new Date(t.expiresAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'Never (Unlimited)';
+    const text =
+        `<b>🔑 ${tgEscapeHtml(t.name)}${isDef ? ' ★ Default' : ''}</b>\n` +
+        `Status: <b>${t.enabled === false ? '⛔ Disabled' : '✅ Enabled'}</b> · <b>${tgFormatExpiryShort(t.expiresAt)}</b>\n` +
+        `Expires: <code>${expDate}</code>\n` +
+        `Soft Max IPs: <b>${t.maxIps > 0 ? t.maxIps + ' (RAM per-edge)' : 'Unlimited'}</b>\n` +
+        `Secret: <code>${tgEscapeHtml(t.token.slice(0, 6) + '…' + t.token.slice(-4))}</code>\n` +
+        `Used by Subs: <b>${usedSubs.length ? tgEscapeHtml(usedSubs.join(', ')) : 'Quick Convert / Unassigned'}</b>`;
+
+    return {
+        text,
+        kb: {
+            inline_keyboard: [
+                [{ text: '+7d', callback_data: `tok_ext:${idx}:7` }, { text: '+30d', callback_data: `tok_ext:${idx}:30` }, { text: '+90d', callback_data: `tok_ext:${idx}:90` }, { text: '∞', callback_data: `tok_ext:${idx}:0` }],
+                [
+                    { text: t.enabled === false ? '✅ Enable' : '⛔ Disable', callback_data: `tok_tog:${idx}` },
+                    { text: `👥 Max IPs: ${t.maxIps || '∞'}`, callback_data: `tok_ip:${idx}` }
+                ],
+                [
+                    { text: isDef ? '★ Default Token' : '☆ Set as Default', callback_data: `tok_def:${idx}` },
+                    { text: '🔄 Rotate Secret', callback_data: `tok_rot:${idx}` }
+                ],
+                [{ text: '🗑 Delete', callback_data: `tok_del:${idx}` }, { text: '« Tokens', callback_data: 'toks:all:0' }]
+            ]
+        }
+    };
 }
 
 function tgBuildToolsView(config) {
@@ -2710,6 +3030,22 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
         });
     }
 
+    const uniqueServers = [];
+    const seenSrvIdx = new Set();
+    for (const it of res.items) {
+        if (seenSrvIdx.has(it.serverIndex)) continue;
+        seenSrvIdx.add(it.serverIndex);
+        uniqueServers.push({
+            host: it.originHost || '',
+            name: it.baseName || '',
+            ip: it.geo?.ip || '',
+            flag: it.geo?.flag || '',
+            cc: it.geo?.countryCode || '',
+            country: it.geo?.countryName || ''
+        });
+        if (uniqueServers.length >= 40) break;
+    }
+
     const lastPayload = {
         rawInput: String(rawInput).slice(0, 12000),
         plainAll: res.plainAll.slice(0, 60000),
@@ -2717,18 +3053,13 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
         coreType: res.coreType,
         firstUri: res.items[0]?.uri || '',
         firstTag: res.items[0]?.tag || '',
-        geoItems: res.items.slice(0, 20).map(it => ({
-            host: it.originHost || '',
-            ip: it.geo?.ip || '',
-            flag: it.geo?.flag || '',
-            cc: it.geo?.countryCode || '',
-            country: it.geo?.countryName || ''
-        }))
+        geoItems: uniqueServers
     };
     ctx.waitUntil(env.KV.put(`tg_last_conv:${chatId}`, JSON.stringify(lastPayload), { expirationTtl: 600 }));
 
     const isBase64 = prefs.outputFormat === 'base64';
     const outText = isBase64 ? res.base64All : res.plainAll;
+    const sendInline = (res.coreType === 'xray' || isBase64) && outText.length <= 3200;
     const parts = [`<b>⚡ Converted ${res.convertedCount}</b> from ${res.tunnelableCount} WS server(s)`];
     if (res.fetchedSubsCount) parts.push(`${res.fetchedSubsCount} sub(s) fetched`);
     if (res.dedupedCount) parts.push(`${res.dedupedCount} dup(s) removed`);
@@ -2736,21 +3067,23 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
     const summary = parts.join(' · ') +
         `\nCore: <b>${res.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b>` +
         (presetSub ? ` (${tgEscapeHtml(presetSub.name)})` : ' (Custom)') +
-        ` · <b>${isBase64 ? 'Base64' : 'Plain'}</b> · Flag: <b>${options.autoFlag ? 'ON' : 'OFF'}</b>`;
+        ` · <b>${options.domainsMode === 'direct' ? 'Direct' : 'Relay'}</b> · <b>${isBase64 ? 'Base64' : 'Plain'}</b>`;
 
-    const row2 = [{ text: '🌍 Server GeoIP', callback_data: 'conv_geo' }];
+    const row1 = [];
+    if (sendInline) row1.push({ text: '📄 Send File', callback_data: 'conv_file' });
+    if (!isBase64) row1.push({ text: '📦 Base64', callback_data: 'conv_b64' });
+    else row1.push({ text: '📄 Plain File', callback_data: 'conv_file' });
+    const row2 = [{ text: `🌍 Server GeoIP (${uniqueServers.length})`, callback_data: 'conv_geo' }];
     if (!options.autoFlag) row2.push({ text: '🚩 Re-run + Flag', callback_data: 'conv_reflag' });
     else if (res.items.length === 1 && res.items[0]?.uri) row2.push({ text: '📱 Send QR', callback_data: 'conv_qr' });
 
-    const kb = {
-        inline_keyboard: [
-            [{ text: '📄 Send File', callback_data: 'conv_file' }, { text: '📦 Base64', callback_data: 'conv_b64' }],
-            row2,
-            [{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]
-        ]
-    };
+    const rows = [];
+    if (row1.length) rows.push(row1);
+    rows.push(row2);
+    rows.push([{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    const kb = { inline_keyboard: rows };
 
-    if ((res.coreType === 'xray' || isBase64) && outText.length <= 3200) {
+    if (sendInline) {
         return tgSend(token, chatId, `${summary}\n\n<pre>${tgEscapeHtml(outText)}</pre>`, kb);
     }
     const ext = (!isBase64 && res.coreType === 'singbox') ? 'json' : 'txt';
@@ -2765,6 +3098,9 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     const data = String(cb.data || '');
     const host = url.host;
 
+    if (['menu', 'subs', 'src', 'net', 'conv', 'auth', 'tools', 'snaps'].includes(data) || data.startsWith('subs:')) {
+        await tgClearPromptMode(env, chatId).catch(() => {});
+    }
     if (await handleManageCallback(cb, env, ctx, config)) return;
     if (await handleSubEditorCallback(cb, env, config)) return;
 
@@ -2823,7 +3159,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const copy = structuredClone(orig);
         copy.id = 'sub_' + generateRandomToken(6);
         copy.name = orig.name + ' (Copy)';
-        copy.path = orig.path + '-copy';
+        const taken = new Set((config.subscriptions || []).map(s => normalizePath(s.path).toLowerCase()));
+        let nextPath = orig.path + '-copy';
+        let n = 2;
+        while (taken.has(nextPath.toLowerCase())) nextPath = `${orig.path}-copy-${n++}`;
+        copy.path = nextPath;
         config.subscriptions.push(copy);
         const saved = await saveConfig(env, config);
         const v = tgBuildSubDetailView(saved, saved.subscriptions.length - 1, host);
@@ -2856,9 +3196,12 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         await tgAnswer(token, cb.id, 'Generating config file...');
         const fakeReq = new Request(`https://${host}${sub.path}`);
         const built = await buildSubscriptionContent(fakeReq, env, ctx, config, sub);
+        if (!built.output || !built.count) {
+            return tgSend(token, chatId, `⚠️ <b>${tgEscapeHtml(sub.name)}</b> generated 0 nodes. Check Sources &amp; Generation Modes.`);
+        }
         const ext = (sub.coreType === 'singbox' && sub.outputFormat === 'plain') ? 'json' : 'txt';
         const safeName = (sub.name || 'sub').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'sub';
-        return tgSendDocument(token, chatId, `${safeName}.${ext}`, built.output || '', built.contentType, `📄 <b>${tgEscapeHtml(sub.name)}</b> (${built.count} nodes)`);
+        return tgSendDocument(token, chatId, `${safeName}.${ext}`, built.output, built.contentType, `📄 <b>${tgEscapeHtml(sub.name)}</b> (${built.count} nodes)`);
     }
     if (data.startsWith('subqr:')) {
         const idx = parseInt(data.slice(6), 10);
@@ -2889,6 +3232,27 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
     }
+    if (data === 'conv_tok') {
+        const v = tgBuildConvertTokenView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('conv_tokset:')) {
+        const val = data.slice(12);
+        const prefs = tgGetConvertPrefs(config);
+        if (val.startsWith('t:')) {
+            const tok = (config.proxyTokens || [])[parseInt(val.slice(2), 10)];
+            if (tok) { prefs.proxyAuthMode = 'token'; prefs.proxyTokenId = tok.id; }
+        } else {
+            prefs.proxyAuthMode = val;
+            prefs.proxyTokenId = '';
+        }
+        config.telegramConvertPrefs = prefs;
+        config = await saveConfig(env, config);
+        const v = tgBuildConvertView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Convert token updated!');
+    }
     if (data.startsWith('conv_set:')) {
         const id = data.slice(9);
         const prefs = tgGetConvertPrefs(config);
@@ -2902,9 +3266,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     if (data.startsWith('conv_t:')) {
         const key = data.slice(7);
         const prefs = tgGetConvertPrefs(config);
-        const isCustomOnly = ['coreType', 'fragmentMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key);
+        const isCustomOnly = ['ipPoolMode', 'domainsMode', 'portsMode', 'coreType', 'fragmentMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key);
         if (isCustomOnly) prefs.presetSubId = '';
-        if (key === 'coreType') {
+        if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(key)) {
+            prefs[key] = prefs[key] === 'direct' ? 'global' : 'direct';
+        } else if (key === 'coreType') {
             if (prefs.fragmentMode === 'fnf') return tgAnswer(token, cb.id, 'Core is locked to Xray in F&F mode', true);
             prefs.coreType = prefs.coreType === 'xray' ? 'singbox' : 'xray';
         } else if (key === 'outputFormat') {
@@ -2939,6 +3305,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         return tgAnswer(token, cb.id, 'Modes updated!');
     }
     if (data === 'conv_reset') {
+        const v = tgConfirmView('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_reset_ok') {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
         config = await saveConfig(env, config);
         const v = tgBuildConvertSettingsView(config);
@@ -2970,17 +3341,26 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
             return tgSendPhoto(token, chatId, 'server-qr.png', png, `<b>${tgEscapeHtml(last.firstTag || 'Converted Server')}</b>`);
         }
         if (data === 'conv_geo') {
-            await tgAnswer(token, cb.id);
-            const seen = new Set();
+            await tgAnswer(token, cb.id, 'Resolving GeoIP...');
+            const items = last.geoItems || [];
+            const missing = [...new Set(items.filter(g => g.host && !g.cc).map(g => g.host.replace(/[\[\]]/g, '')))];
+            const liveMap = missing.length ? await lookupGeoBatch(env, ctx, missing, config, 24) : {};
             const lines = [];
-            for (const g of (last.geoItems || [])) {
-                const k = (g.host || '').toLowerCase();
-                if (!k || seen.has(k)) continue;
-                seen.add(k);
-                const loc = g.cc ? `${g.flag ? g.flag + ' ' : ''}${g.country || g.cc} (${g.cc})` : 'Unknown';
-                lines.push(`• <code>${tgEscapeHtml(g.host)}</code> → <code>${tgEscapeHtml(g.ip || '?')}</code> · <b>${tgEscapeHtml(loc)}</b>`);
-            }
-            return tgSend(token, chatId, `<b>🌍 Origin Server GeoIP (${lines.length})</b>\n\n${lines.join('\n') || 'No GeoIP data available (enable Auto Flag first).'}`);
+            items.forEach((g, idx) => {
+                const cleanHost = (g.host || '').replace(/[\[\]]/g, '');
+                if (!cleanHost) return;
+                const live = liveMap[cleanHost];
+                const cc = g.cc || live?.countryCode || '';
+                const flag = g.flag || live?.flag || '';
+                const country = g.country || live?.countryName || '';
+                const ip = g.ip || live?.ip || '?';
+                const loc = cc ? `${flag ? flag + ' ' : ''}${country || cc} (${cc})` : 'Unknown';
+                const ipPart = ip && ip !== cleanHost ? ` → <code>${tgEscapeHtml(ip)}</code>` : '';
+                lines.push(`${idx + 1}. <code>${tgEscapeHtml(tgShort(cleanHost, 28))}</code>${ipPart} · <b>${tgEscapeHtml(loc)}</b>`);
+            });
+            let out = `<b>🌍 Origin Server GeoIP (${lines.length})</b>\n\n` + (lines.join('\n') || 'No origin hosts found.');
+            if (out.length > 4000) out = out.slice(0, 3960) + '\n… <i>(truncated)</i>';
+            return tgSend(token, chatId, out);
         }
     }
     if (data === 'auth') {
@@ -2989,29 +3369,126 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         return tgAnswer(token, cb.id);
     }
     if (data === 'auth_tog') {
+        const nextState = !config.enableProxyAuth;
+        const v = tgConfirmView(
+            `⚠️ <b>${nextState ? 'Enable' : 'Disable'} Global Proxy Auth?</b>\n${nextState ? 'All relay WS connections will require a valid token.' : 'Relay WS connections will no longer require the global token.'}`,
+            nextState ? '🔒 Yes, Enable' : '🔓 Yes, Disable',
+            'auth_tog_ok',
+            'auth'
+        );
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'auth_tog_ok') {
         config.enableProxyAuth = !config.enableProxyAuth;
-        if (config.enableProxyAuth && !cleanStr(config.proxyAuthToken)) config.proxyAuthToken = tgRandomSecret(24);
+        if (config.enableProxyAuth && !(config.proxyTokens || []).length) {
+            const def = normalizeProxyToken({ id: '__global__', name: 'Default Global Token', token: tgRandomSecret(22) });
+            config.proxyTokens = [def];
+            config.defaultProxyTokenId = def.id;
+        } else if (config.enableProxyAuth && !config.defaultProxyTokenId && config.proxyTokens.length) {
+            config.defaultProxyTokenId = config.proxyTokens[0].id;
+        }
         const saved = await saveConfig(env, config);
         const v = tgBuildAuthView(saved);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, saved.enableProxyAuth ? 'Global Proxy Auth ON' : 'Global Proxy Auth OFF');
     }
-    if (data === 'auth_rot_global') {
-        config.proxyAuthToken = tgRandomSecret(24);
-        const saved = await saveConfig(env, config);
-        const v = tgBuildAuthView(saved);
+    if (data.startsWith('tok_def:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
+        config.defaultProxyTokenId = t.id;
+        config = await saveConfig(env, config);
+        const v = tgBuildTokenDetailView(config, idx);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Global token rotated!', true);
+        return tgAnswer(token, cb.id, `"${t.name}" set as Default!`);
     }
-    if (data.startsWith('auth_rot_sub:')) {
-        const idx = parseInt(data.slice(13), 10);
-        const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
-        sub.proxyAuthToken = tgRandomSecret(20);
-        const saved = await saveConfig(env, config);
-        const v = tgBuildAuthView(saved);
+    if (data.startsWith('toks:')) {
+        const [, flt, pStr] = data.split(':');
+        const v = tgBuildTokensListView(config, flt || 'all', parseInt(pStr, 10) || 0);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, `Rotated token for ${sub.name}!`, true);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('tok_v:')) {
+        const v = tgBuildTokenDetailView(config, parseInt(data.slice(6), 10));
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'tok_new') {
+        const st = await tgGetState(env, chatId);
+        st.mode = 'tok_new';
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, '🔑 Send a name/label for the new Proxy Token (e.g. <code>Ali VIP</code>).\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'toks:all:0' }]] });
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('tok_ext:')) {
+        const [, idxStr, daysStr] = data.split(':');
+        const idx = parseInt(idxStr, 10), days = parseInt(daysStr, 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (!t) return tgAnswer(token, cb.id, 'Token not found', true);
+        if (days === 0) t.expiresAt = 0;
+        else t.expiresAt = ((t.expiresAt && t.expiresAt > Date.now()) ? t.expiresAt : Date.now()) + days * 86400000;
+        config = await saveConfig(env, config);
+        const v = tgBuildTokenDetailView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, days === 0 ? 'Set to Unlimited' : `Extended +${days}d`);
+    }
+    if (data.startsWith('tok_tog:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (!t) return tgAnswer(token, cb.id, 'Token not found', true);
+        t.enabled = t.enabled === false;
+        config = await saveConfig(env, config);
+        const v = tgBuildTokenDetailView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, t.enabled ? 'Token enabled' : 'Token disabled');
+    }
+    if (data.startsWith('tok_ip:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const st = await tgGetState(env, chatId);
+        st.mode = 'tok_ip'; st.targetIdx = idx;
+        await tgSetState(env, chatId, st);
+        await tgEdit(token, chatId, msgId, '👥 Send Soft Max IPs per edge (<code>0</code> = Unlimited, e.g. <code>2</code>).\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `tok_v:${idx}` }]] });
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('tok_rot:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
+        const v = tgConfirmView(`⚠️ Rotate secret for token <b>${tgEscapeHtml(t.name)}</b>?\nAll WS links signed with it will stop working!`, '🔄 Yes, Rotate', `tok_rotok:${idx}`, `tok_v:${idx}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('tok_rotok:')) {
+        const idx = parseInt(data.slice(10), 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
+        t.token = tgRandomSecret(22);
+        config = await saveConfig(env, config);
+        const v = tgBuildTokenDetailView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Secret rotated!', true);
+    }
+    if (data.startsWith('tok_del:')) {
+        const idx = parseInt(data.slice(8), 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
+        const v = tgConfirmView(`⚠️ Permanently delete token <b>${tgEscapeHtml(t.name)}</b>?\nAll WS links signed with it will be revoked!`, '🗑 Yes, Delete', `tok_delok:${idx}`, `tok_v:${idx}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('tok_delok:')) {
+        const idx = parseInt(data.slice(10), 10);
+        const t = (config.proxyTokens || [])[idx];
+        if (t) {
+            const delId = t.id;
+            config.proxyTokens.splice(idx, 1);
+            (config.subscriptions || []).forEach(s => { if (s.proxyTokenId === delId) { s.proxyTokenId = ''; s.proxyAuthMode = 'inherit'; } });
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildTokensListView(config, 'all', 0);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Token deleted!');
     }
     if (data === 'tools') {
         const v = tgBuildToolsView(config);
@@ -3071,6 +3548,15 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     if (data.startsWith('snap_del:')) {
         const idx = parseInt(data.slice(9), 10);
         const list = await tgReadSnapshots(env);
+        const bk = list[idx];
+        if (!bk) return tgAnswer(token, cb.id, 'Snapshot not found', true);
+        const v = tgConfirmView(`⚠️ Permanently delete snapshot <b>${tgEscapeHtml(bk.name || 'Snapshot')}</b>?`, '🗑 Yes, Delete', `snap_del_ok:${idx}`, 'snaps');
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('snap_del_ok:')) {
+        const idx = parseInt(data.slice(12), 10);
+        const list = await tgReadSnapshots(env);
         if (list[idx]) {
             list.splice(idx, 1);
             await env.KV.put('edgerelay_backups', JSON.stringify(list));
@@ -3080,14 +3566,28 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         return tgAnswer(token, cb.id, 'Snapshot deleted!');
     }
     if (data === 'clear_sub') {
+        const v = tgConfirmView('⚠️ Clear all cached external subscription responses (<code>sub_cache:*</code>)?', '🧹 Yes, Clear', 'clear_sub_ok', 'tools');
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'clear_sub_ok') {
         let cleared = 0;
         const list = await env.KV.list({ prefix: 'sub_cache:' });
         await Promise.all(list.keys.map(k => { cleared++; return env.KV.delete(k.name); }));
-        return tgAnswer(token, cb.id, `Cleared ${cleared} cached sub(s)!`, true);
+        const v = tgBuildToolsView(config);
+        await tgEdit(token, chatId, msgId, `✅ Cleared <b>${cleared}</b> cached subscription(s).\n\n${v.text}`, v.kb);
+        return tgAnswer(token, cb.id, `Cleared ${cleared} cached sub(s)!`);
     }
     if (data === 'clear_geo') {
+        const v = tgConfirmView('⚠️ Clear all cached GeoIP lookups (7-day KV map)?', '🗺 Yes, Clear', 'clear_geo_ok', 'tools');
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data === 'clear_geo_ok') {
         await env.KV.delete('geo_cache_map');
-        return tgAnswer(token, cb.id, 'GeoIP cache cleared!', true);
+        const v = tgBuildToolsView(config);
+        await tgEdit(token, chatId, msgId, `✅ GeoIP cache cleared.\n\n${v.text}`, v.kb);
+        return tgAnswer(token, cb.id, 'GeoIP cache cleared!');
     }
     if (data === 'backup') {
         await tgAnswer(token, cb.id, 'Preparing backup JSON...');
@@ -3166,6 +3666,28 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
         const saved = await saveConfig(env, config);
         const v = tgBuildToolsView(saved);
         return tgSend(token, chatId, `✅ Fallback Website updated!\n\n${v.text}`, v.kb);
+    }
+    if (st.mode === 'tok_new') {
+        const rec = normalizeProxyToken({ id: 'tok_' + tgRandomSecret(8), name: cleanStr(text), token: tgRandomSecret(22), enabled: true, expiresAt: 0 });
+        config.proxyTokens.unshift(rec);
+        delete st.mode;
+        await tgSetState(env, chatId, st);
+        config = await saveConfig(env, config);
+        const v = tgBuildTokenDetailView(config, 0);
+        return tgSend(token, chatId, `✅ Token created! Tap <b>+7d / +30d / +90d</b> below to set an expiry:\n\n${v.text}`, v.kb);
+    }
+    if (st.mode === 'tok_ip') {
+        const idx = st.targetIdx;
+        const maxIps = parseInt(cleanStr(text), 10);
+        if (isNaN(maxIps) || maxIps < 0 || maxIps > 1000) return tgSend(token, chatId, '⚠️ Enter a number from 0 to 1000 (or /cancel).');
+        if (config.proxyTokens?.[idx]) {
+            config.proxyTokens[idx].maxIps = maxIps;
+            config = await saveConfig(env, config);
+        }
+        delete st.mode; delete st.targetIdx;
+        await tgSetState(env, chatId, st);
+        const v = tgBuildTokenDetailView(config, idx);
+        return tgSend(token, chatId, `✅ Soft Max IPs updated!\n\n${v.text}`, v.kb);
     }
     if (st.mode === 'add_srv') {
         const lines = text.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
@@ -3295,14 +3817,16 @@ function tgParseCustomMeta(link) {
 function tgUpdateCustomField(link, field, value) {
     const s = cleanStr(link);
     const val = field === 'tls' ? !!value : cleanStr(value);
-    if (s.toLowerCase().startsWith('vmess://')) {
-        const o = JSON.parse(Base64.decode(s.slice(8)));
-        const map = { name: 'ps', addr: 'add', port: 'port', id: 'id', host: 'host', path: 'path', sni: 'sni' };
-        if (field === 'tls') o.tls = val ? 'tls' : '';
-        else if (field === 'port') o.port = parseInt(val, 10) || o.port;
-        else if (map[field]) o[map[field]] = val;
-        return 'vmess://' + Base64.encode(JSON.stringify(o));
-    }
+    try {
+        if (s.toLowerCase().startsWith('vmess://')) {
+            const o = JSON.parse(Base64.decode(s.slice(8)));
+            const map = { name: 'ps', addr: 'add', port: 'port', id: 'id', host: 'host', path: 'path', sni: 'sni' };
+            if (field === 'tls') o.tls = val ? 'tls' : '';
+            else if (field === 'port') o.port = parseInt(val, 10) || o.port;
+            else if (map[field]) o[map[field]] = val;
+            return 'vmess://' + Base64.encode(JSON.stringify(o));
+        }
+    } catch { return s; }
     if (!/^(vless|trojan):\/\//i.test(s)) return s;
     const m = tgParseCustomMeta(s);
     if (!m) return s;
@@ -3321,11 +3845,13 @@ function tgUpdateCustomField(link, field, value) {
 function tgRenameCustomLink(link, newName) {
     const s = cleanStr(link);
     const label = cleanStr(newName);
-    if (s.toLowerCase().startsWith('vmess://')) {
-        const o = JSON.parse(Base64.decode(s.slice(8)));
-        o.ps = label;
-        return 'vmess://' + Base64.encode(JSON.stringify(o));
-    }
+    try {
+        if (s.toLowerCase().startsWith('vmess://')) {
+            const o = JSON.parse(Base64.decode(s.slice(8)));
+            o.ps = label;
+            return 'vmess://' + Base64.encode(JSON.stringify(o));
+        }
+    } catch { return s; }
     const base = s.split('#')[0];
     return label ? `${base}#${encodeURIComponent(label)}` : base;
 }
@@ -3708,13 +4234,19 @@ async function handleManageCallback(cb, env, ctx, config) {
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return true;
     }
-    if (data === 'cs_flagall') {
+    if (data === 'cs_flagall' || data === 'cs_flagall_ok') {
         const targets = [];
         (config.customServers || []).forEach((raw, idx) => {
             const m = tgParseCustomMeta(raw);
             if (m?.addr && !startsWithFlagEmoji(m.name)) targets.push({ idx, raw, m, host: m.addr.replace(/[\[\]]/g, '') });
         });
         if (!targets.length) { await tgAnswer(token, cb.id, 'All servers already have flags!', true); return true; }
+        if (data === 'cs_flagall') {
+            const v = tgConfirmView(`🚩 Detect countries and prepend flag emojis to <b>${targets.length}</b> unflagged custom server(s)?`, '🚩 Yes, Auto Flag', 'cs_flagall_ok', 'cs:0');
+            await tgEdit(token, chatId, msgId, v.text, v.kb);
+            await tgAnswer(token, cb.id);
+            return true;
+        }
         await tgAnswer(token, cb.id, `Detecting countries for ${targets.length} server(s)...`);
         const geoMap = await lookupGeoBatch(env, ctx, targets.map(t => t.host), config, 34);
         let updated = 0;
@@ -3851,6 +4383,16 @@ async function handleManageCallback(cb, env, ctx, config) {
     if (data.startsWith('ip_del:')) {
         const [, idxStr, filter, pageStr] = data.split(':');
         const idx = parseInt(idxStr, 10);
+        const val = config.ipList?.[idx];
+        if (val === undefined) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        const v = tgConfirmView(`⚠️ Remove <code>${tgEscapeHtml(val)}</code> from IP / Domain Pool?`, '🗑 Yes, Delete', `ip_delok:${idx}:${filter || 'all'}:${pageStr || 0}`, `ip_v:${idx}:${filter || 'all'}:${pageStr || 0}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('ip_delok:')) {
+        const [, idxStr, filter, pageStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
         if (config.ipList?.[idx] !== undefined) {
             config.ipList.splice(idx, 1);
             config = await saveConfig(env, config);
@@ -3861,6 +4403,15 @@ async function handleManageCallback(cb, env, ctx, config) {
         return true;
     }
     if (data === 'ip_dedup') {
+        const all = config.ipList || [];
+        const dupCount = all.length - new Set(all.map(tgPoolNormalize).filter(Boolean)).size;
+        if (!dupCount) { await tgAnswer(token, cb.id, 'No duplicates found', true); return true; }
+        const v = tgConfirmView(`🧹 Remove <b>${dupCount}</b> duplicate entry(s) from the Global IP / Domain Pool?`, '🧹 Yes, Dedupe', 'ip_dedup_ok', 'ip:all:0');
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data === 'ip_dedup_ok') {
         const seen = new Set();
         const before = (config.ipList || []).length;
         config.ipList = (config.ipList || []).filter(item => {
@@ -3894,6 +4445,17 @@ async function handleManageCallback(cb, env, ctx, config) {
         return true;
     }
     if (data.startsWith('dom_del:')) {
+        const [, kind, idxStr, pageStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
+        const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
+        const dom = arr?.[idx];
+        if (!dom) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        const v = tgConfirmView(`⚠️ Remove ${kind === 'p' ? 'Pages' : 'Worker'} domain <code>${tgEscapeHtml(dom)}</code>?`, '🗑 Yes, Remove', `dom_delok:${kind}:${idx}:${pageStr || 0}`, `dom_l:${kind}:${pageStr || 0}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('dom_delok:')) {
         const [, kind, idxStr, pageStr] = data.split(':');
         const idx = parseInt(idxStr, 10);
         const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
@@ -4175,9 +4737,10 @@ function tgBuildSubTlsView(config, idx) {
 function tgBuildSubAdvView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
+    const tokObj = sub.proxyAuthMode === 'token' ? (config.proxyTokens || []).find(t => t.id === sub.proxyTokenId) : null;
     const rows = [[{ text: `🔐 Auth Mode: ${sub.proxyAuthMode || 'inherit'}`, callback_data: `se_t:${idx}:proxyAuthMode` }]];
-    if (sub.proxyAuthMode === 'custom') {
-        rows.push([{ text: '🔄 Rotate Sub Proxy Token', callback_data: `se_rot:${idx}` }]);
+    if (sub.proxyAuthMode === 'token') {
+        rows.push([{ text: `🔑 Token: ${tokObj ? tgShort(tokObj.name, 22) : 'Select Token...'}`, callback_data: `se_toks:${idx}` }]);
     }
     rows.push([
         { text: `🌐 IP Pool: ${sub.ipPoolMode}`, callback_data: `se_t:${idx}:ipPoolMode` },
@@ -4191,16 +4754,30 @@ function tgBuildSubAdvView(config, idx) {
         { text: `🔌 Ports: ${sub.portsMode}`, callback_data: `se_t:${idx}:portsMode` },
         ...(sub.portsMode === 'custom' ? [{ text: '🔌 Select Ports', callback_data: `se_pt:${idx}` }] : [])
     ]);
+    rows.push([{ text: '🌐 Website URL', callback_data: `se_web:${idx}` }, { text: '💬 Support URL', callback_data: `se_sup:${idx}` }]);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return {
         text:
-            `<b>🌐 Auth &amp; Pool Overrides — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `<b>🌐 Auth, URLs &amp; Pool Overrides — ${tgEscapeHtml(sub.name)}</b>\n` +
             `Proxy Auth: <b>${tgEscapeHtml(sub.proxyAuthMode || 'inherit')}</b>` +
-            (sub.proxyAuthMode === 'custom' && sub.proxyAuthToken ? ` (<code>${tgEscapeHtml(sub.proxyAuthToken.slice(0, 6))}…</code>)` : '') + '\n' +
-            `Custom IPs: <b>${(sub.customIpList || []).length}</b> · Worker Dom: <b>${(sub.customDomainsWorker || []).length}</b> · Pages Dom: <b>${(sub.customDomainsPages || []).length}</b>`,
+            (tokObj ? ` (<b>${tgEscapeHtml(tokObj.name)}</b> · ${tgFormatExpiryShort(tokObj.expiresAt)})` : '') + '\n' +
+            `IP=<code>${sub.ipPoolMode}</code> · Domains=<code>${sub.domainsMode}</code> · Ports=<code>${sub.portsMode}</code>\n` +
+            `<i>Tip: Set any pool to <code>direct</code> to keep the original server's IP, Host/Path, or Port.</i>`,
         kb: { inline_keyboard: rows }
     };
 }
+
+function tgBuildSubTokenPicker(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    const tokens = config.proxyTokens || [];
+    const rows = tokens.slice(0, 10).map((t, ti) => [{
+        text: `${sub?.proxyTokenId === t.id ? '✓ ' : ''}🔑 ${tgShort(t.name, 22)} (${t.enabled === false ? 'Off' : tgFormatExpiryShort(t.expiresAt)})`,
+        callback_data: `se_tok:${idx}:${ti}`
+    }]);
+    rows.push([{ text: '➕ New Timed Token', callback_data: 'tok_new' }, { text: '« Back', callback_data: `se_adv:${idx}` }]);
+    return { text: `<b>🔑 Assign Managed Token — ${tgEscapeHtml(sub?.name || '')}</b>\nSelect a token from Token Manager:`, kb: { inline_keyboard: rows } };
+}
+
 
 function tgBuildSubPortsView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
@@ -4268,21 +4845,31 @@ async function handleSubEditorCallback(cb, env, config) {
     if (cmd === 'se_tls') { const v = tgBuildSubTlsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_adv') { const v = tgBuildSubAdvView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_pt') { const v = tgBuildSubPortsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_toks') { const v = tgBuildSubTokenPicker(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_tok') {
+        const t = (config.proxyTokens || [])[parseInt(parts[2], 10)];
+        if (t) { sub.proxyAuthMode = 'token'; sub.proxyTokenId = t.id; config = await saveConfig(env, config); }
+        const v = tgBuildSubAdvView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, 'Token assigned!');
+        return true;
+    }
 
     if (cmd === 'se_rpath') {
-        sub.path = '/' + tgRandomSecret(16);
+        const v = tgConfirmView(`⚠️ Generate a new random path for <b>${tgEscapeHtml(sub.name)}</b>?\nCurrent clients subscribed to <code>${tgEscapeHtml(sub.path)}</code> will need the new URL.`, '🎲 Yes, Change Path', `se_rpath_ok:${idx}`, `se:${idx}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (cmd === 'se_rpath_ok') {
+        const taken = new Set([normalizePath(config.adminPath, '/panel').toLowerCase(), ...(config.subscriptions || []).map(s => normalizePath(s.path).toLowerCase())]);
+        let nextP = '';
+        do { nextP = '/' + tgRandomSecret(16); } while (taken.has(nextP.toLowerCase()));
+        sub.path = nextP;
         config = await saveConfig(env, config);
         const v = tgBuildSubEditHub(config, idx);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         await tgAnswer(token, cb.id, 'Random path generated!');
-        return true;
-    }
-    if (cmd === 'se_rot') {
-        sub.proxyAuthToken = tgRandomSecret(20);
-        config = await saveConfig(env, config);
-        const v = tgBuildSubAdvView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Sub token rotated!', true);
         return true;
     }
     if (cmd === 'se_m') {
@@ -4364,10 +4951,9 @@ async function handleSubEditorCallback(cb, env, config) {
         } else if (field === 'packetEncoding') {
             sub.packetEncoding = cycle(['xudp', 'packet', 'none'], sub.packetEncoding || 'xudp');
         } else if (field === 'proxyAuthMode') {
-            sub.proxyAuthMode = cycle(['inherit', 'disabled', 'global', 'custom'], sub.proxyAuthMode || 'inherit');
-            if (sub.proxyAuthMode === 'custom' && !cleanStr(sub.proxyAuthToken)) sub.proxyAuthToken = tgRandomSecret(20);
+            sub.proxyAuthMode = cycle(['inherit', 'disabled', 'token'], sub.proxyAuthMode || 'inherit');
         } else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
-            sub[field] = sub[field] === 'custom' ? 'global' : 'custom';
+            sub[field] = cycle(['global', 'custom', 'direct'], sub[field] || 'global');
             if (field === 'portsMode' && sub.portsMode === 'custom' && !sub.customPortsTLS?.length && !sub.customPortsNoTLS?.length) {
                 sub.customPortsTLS = [...(config.portListTLS || [443])];
                 sub.customPortsNoTLS = [...(config.portListNoTLS || [80])];
@@ -4391,6 +4977,8 @@ async function handleSubEditorCallback(cb, env, config) {
         se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Send custom IP/CIDR/Domain list for this subscription (comma/newline separated, or <code>-</code> to clear):` },
         se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Send custom Worker domains for this subscription (comma/newline separated, or <code>-</code> to clear):` },
         se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Send custom Pages domains for this subscription (comma/newline separated, or <code>-</code> to clear):` }
+        , se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Send Profile Website URL override (<code>https://...</code>, or <code>-</code> to use global default):` },
+        se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Send Support URL override (<code>https://...</code>, or <code>-</code> to use global default):` }
     };
     if (promptMap[cmd]) {
         const p = promptMap[cmd];
@@ -4434,6 +5022,8 @@ async function handleSubEditorTextInput(st, text, chatId, env, config) {
     } else if (mode === 'se_ips') { sub.customIpList = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
     else if (mode === 'se_dw') { sub.customDomainsWorker = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
     else if (mode === 'se_dp') { sub.customDomainsPages = isClear ? [] : toStrArray(text); viewFn = () => tgBuildSubAdvView(config, idx); }
+    else if (mode === 'se_web') { sub.profileWebPageUrl = isClear ? '' : val; viewFn = () => tgBuildSubAdvView(config, idx); }
+    else if (mode === 'se_sup') { sub.supportUrl = isClear ? '' : val; viewFn = () => tgBuildSubAdvView(config, idx); }
 
     await clear();
     config = await saveConfig(env, config);
@@ -4456,11 +5046,13 @@ async function handleWebSocketProxy(request, env) {
         let config = null;
         try { config = await getConfig(env, false, PROXY_CACHE_TTL); } catch {}
         if (config) {
+            const clientIp = request.headers.get('CF-Connecting-IP') || '';
             const checkAuth = async (cfg) => {
-                const hasSubAuth = (cfg.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
+                const hasManagedTok = (cfg.proxyTokens || []).some(t => cleanStr(t.token));
+                const hasSubAuth = hasManagedTok || (cfg.subscriptions || []).some(s => s.enabled !== false && ['token', 'custom', 'global'].includes(s.proxyAuthMode));
                 const mustVerify = !!cfg.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
                 if (!mustVerify) return true;
-                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg));
+                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg, clientIp));
             };
             let allowed = await checkAuth(config);
             if (!allowed && (Date.now() - lastForceRefresh >= FORCE_REFRESH_COOLDOWN)) {
@@ -4575,18 +5167,23 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
                 updatedConfig.subscriptions = (updatedConfig.subscriptions || []).map(normalizeSubscription);
                 updatedConfig.geoProviders = (updatedConfig.geoProviders || []).map(normalizeGeoProvider);
+                updatedConfig.proxyTokens = (updatedConfig.proxyTokens || []).map(normalizeProxyToken);
+                updatedConfig.defaultProxyTokenId = cleanStr(updatedConfig.defaultProxyTokenId);
+                delete updatedConfig.proxyAuthToken;
                 updatedConfig.telegramEnabled = !!updatedConfig.telegramEnabled;
                 updatedConfig.telegramBotToken = cleanStr(updatedConfig.telegramBotToken);
                 updatedConfig.telegramAllowedChatIds = toStrArray(updatedConfig.telegramAllowedChatIds);
                 updatedConfig.telegramWebhookPath = normalizePath(updatedConfig.telegramWebhookPath, '/tg-webhook');
                 updatedConfig.telegramWebhookSecret = cleanStr(updatedConfig.telegramWebhookSecret);
                 updatedConfig.telegramMiniAppAutoLogin = updatedConfig.telegramMiniAppAutoLogin !== false;
+                updatedConfig.profileWebPageUrl = cleanStr(updatedConfig.profileWebPageUrl) || GITHUB_REPO_URL;
+                updatedConfig.supportUrl = cleanStr(updatedConfig.supportUrl) || GITHUB_REPO_URL;
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
                 }
@@ -4890,6 +5487,7 @@ function getAdminPanelHtml(adminPath) {
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='4' y1='4' x2='60' y2='60' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%232563eb'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M16 34C16 21 26 16 36 16M48 30C48 43 38 48 28 48' stroke='%23fff' stroke-opacity='.45' stroke-width='3.8' stroke-linecap='round'/%3E%3Cpath d='M20 43C32 39 32 25 44 21' stroke='%23bae6fd' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='46' r='6' fill='%23fff'/%3E%3Ccircle cx='48' cy='18' r='6' fill='%23fff'/%3E%3C/svg%3E">
 <style>/* @edgerelay-start: src/ui/styles.css */
 :root {
+    color-scheme: light;
     --bg: #f1f5f9;
     --surface: #ffffff;
     --surface-alt: #f8fafc;
@@ -4916,6 +5514,7 @@ function getAdminPanelHtml(adminPath) {
     --radius-sm: 10px;
 }
 html.dark {
+    color-scheme: dark;
     --bg: #080d1a;
     --surface: #111827;
     --surface-alt: #162033;
@@ -5051,7 +5650,7 @@ body {
 .card-subtitle { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; overflow-wrap: anywhere; }
 
 label.field-label { display: block; font-size: 12.5px; font-weight: 600; color: var(--text-muted); margin-bottom: 5px; }
-input[type="text"], input[type="search"], input[type="password"], select, textarea {
+input[type="text"], input[type="search"], input[type="password"], input[type="datetime-local"], select, textarea {
     width: 100%; max-width: 100%; min-width: 0;
     padding: 8px 11px; font-size: 13.5px; color: var(--text);
     background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -5094,6 +5693,8 @@ textarea.sub-pool-box.expanded {
     }
 }
 input:focus, select:focus, textarea:focus { border-color: var(--border-focus); box-shadow: 0 0 0 3px var(--primary-soft); }
+input[type="datetime-local"] { min-height: 36px; }
+input[type="datetime-local"]::-webkit-calendar-picker-indicator { cursor: pointer; opacity: 0.78; }
 .field { margin-bottom: 14px; }
 .field:last-child { margin-bottom: 0; }
 .hint { font-size: 11.5px; color: var(--text-muted); margin-top: 5px; overflow-wrap: anywhere; }
@@ -5418,7 +6019,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     display: inline-flex; align-items: center; justify-content: center; line-height: 1;
 }
 
+.span-full { grid-column: 1 / -1; }
 .floating-save-bar {
+    display: none;
     position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%); z-index: 50;
     width: min(520px, calc(100% - 24px));
@@ -5426,7 +6029,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
     border: 1px solid var(--border-focus); border-radius: 16px;
     padding: 10px 14px; box-shadow: var(--shadow-lg);
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    align-items: center; justify-content: space-between; gap: 10px;
     animation: sheetUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .fsb-info { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; min-width: 0; }
@@ -5443,7 +6046,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     .brand-title { font-size: 15px; }
     .header-actions { gap: 6px; flex-wrap: nowrap; }
     .main-container { padding: 16px 14px calc(132px + env(safe-area-inset-bottom, 0px)); }
-    .floating-save-bar { bottom: calc(70px + env(safe-area-inset-bottom, 0px)); padding: 9px 12px; }
+    .floating-save-bar { display: flex; bottom: calc(70px + env(safe-area-inset-bottom, 0px)); padding: 9px 12px; }
 }
 
 @media (max-width: 640px) {
@@ -5453,7 +6056,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     .section-head h2 { font-size: 17.5px; }
     .section-tools { width: 100%; }
     .sub-search { flex: 1; width: auto !important; height: 40px; }
-    input[type="text"], input[type="search"], input[type="password"], select, textarea { font-size: 16px; padding: 9px 11px; }
+    input[type="text"], input[type="search"], input[type="password"], input[type="datetime-local"], select, textarea { font-size: 16px; padding: 9px 11px; }
     .btn { height: 38px; padding: 0 13px; }
     .btn-sm { height: 34px; padding: 0 10px; font-size: 12.5px; }
     .btn-icon { width: 34px; height: 34px; }
@@ -5648,8 +6251,23 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <label class="field-label">ECH DNS (optional)</label>
                             <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
                         </div>
+                        <div id="qc-proxy-mode-field" class="field" style="margin:0;">
+                            <label class="field-label">Proxy Access Token</label>
+                            <select id="qc-proxyAuthMode">
+                                <option value="inherit">Default (★ Default Token if Global Auth ON)</option>
+                                <option value="disabled">Open (No Token)</option>
+                                <option value="token">Managed Token (Timed / Revocable)</option>
+                            </select>
+                        </div>
+                        <div id="qc-proxy-token-wrap" class="field hidden" style="margin:0;">
+                            <label class="field-label">Select Managed Token</label>
+                            <div class="input-group">
+                                <select id="qc-proxyTokenId"></select>
+                                <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'qc')">+ New</button>
+                            </div>
+                        </div>
                     </div>
-                    <div class="field" style="margin: 10px 0 8px;">
+                    <div id="qc-genmodes-wrap" class="field" style="margin: 10px 0 8px;">
                         <label class="field-label">Generation Modes</label>
                         <div class="check-grid" id="qc-genModes">
                             <label class="check-pill"><input type="checkbox" value="ip_tls" checked> IPv4 TLS</label>
@@ -5670,7 +6288,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <label class="switch"><input type="checkbox" id="qc-randomizeHeaders" checked> <span>Random DPI Headers</span></label>
                         <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicates</span></label>
                     </div>
-                    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                    <div id="qc-relay-pools-wrap" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
                         <div class="modal-section-title" style="margin-bottom: 8px;">Network &amp; Pools Override</div>
                         <div class="grid-2" style="gap: 10px 14px;">
                             <div class="field" style="margin:0;">
@@ -5685,6 +6303,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                 <select id="qc-ipPoolMode">
                                     <option value="global">Use Global IP Pool (Random)</option>
                                     <option value="custom">Custom List for Quick Convert</option>
+                                    <option value="direct">Original Server Address (No IP Override)</option>
                                 </select>
                                 <div id="qc-custom-ip-wrap" class="hidden" style="margin-top:6px;">
                                     <textarea id="qc-customIpList" class="mono sub-pool-box" rows="3" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
@@ -5697,8 +6316,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                     <button id="qc-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains', 'qc')">Copy Global</button>
                                 </div>
                                 <select id="qc-domainsMode">
-                                    <option value="global">Use Global CF Domains (Random)</option>
-                                    <option value="custom">Custom Domains for Quick Convert</option>
+                                    <option value="global">Use Global CF Domains (Worker Relay)</option>
+                                    <option value="custom">Custom Domains (Worker Relay)</option>
+                                    <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
                                 </select>
                                 <div id="qc-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px; gap:8px;">
                                     <div class="field" style="margin:0;">
@@ -5730,6 +6350,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <select id="qc-portsMode">
                                 <option value="global">Use Global Ports (Random)</option>
                                 <option value="custom">Custom Ports for Quick Convert</option>
+                                <option value="direct">Original Server Port (No Port Override)</option>
                             </select>
                             <div id="qc-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px; gap:10px 14px;">
                                 <div class="field" style="margin:0;">
@@ -5965,6 +6586,16 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <label class="field-label" for="cfg-defaultWebsite">Fallback Website URL (Masquerade)</label>
                         <input type="text" id="cfg-defaultWebsite" placeholder="https://www.w3schools.com">
                     </div>
+                    <div class="grid-2" style="gap: 10px 14px; margin-bottom: 14px;">
+                        <div class="field" style="margin:0;">
+                            <label class="field-label" for="cfg-profileWebPageUrl">Subscription Website URL (Default)</label>
+                            <input type="text" id="cfg-profileWebPageUrl" placeholder="https://github.com/NetForgeDev/EdgeRelay">
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label" for="cfg-supportUrl">Subscription Support URL (Default)</label>
+                            <input type="text" id="cfg-supportUrl" placeholder="https://github.com/NetForgeDev/EdgeRelay">
+                        </div>
+                    </div>
                     <div class="field">
                         <label class="field-label" for="cfg-adminPath">Admin Panel Path</label>
                         <div class="input-group">
@@ -5981,16 +6612,8 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <input type="password" id="cfg-newPassword" placeholder="Enter new password...">
                     </div>
                     <div class="field" style="padding-top: 10px; border-top: 1px dashed var(--border);">
-                        <div style="margin-bottom: 10px;">
-                            <label class="switch"><input type="checkbox" id="cfg-enableProxyAuth"> <span>Require Proxy Access Token (Revocable WS Links)</span></label>
-                        </div>
-                        <label class="field-label" for="cfg-proxyAuthToken">Global Proxy Secret Token</label>
-                        <div class="input-group">
-                            <input type="text" id="cfg-proxyAuthToken" class="mono" placeholder="Click Rotate to generate...">
-                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('global')">Rotate</button>
-                            <button class="btn btn-sm" type="button" onclick="copyText(document.getElementById('cfg-proxyAuthToken').value)">Copy</button>
-                        </div>
-                        <div class="hint">Rotating this token invalidates old servers using the Global Token (~30s cache TTL). Normal HTTP visits still load the Fallback Website.</div>
+                        <label class="switch"><input type="checkbox" id="cfg-enableProxyAuth"> <span>Require Proxy Access Token Globally (Revocable WS Links)</span></label>
+                        <div class="hint">When enabled, all WS relay links require a valid token from <strong>Proxy Token Manager</strong> below (uses the <strong>★ Default</strong> token unless overridden). Normal HTTP visits still load the Fallback Website.</div>
                     </div>
                 </div>
 
@@ -6011,6 +6634,27 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     </div>
                 </div>
             </div>
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Proxy Token Manager (Subscriptions &amp; Quick Convert)</h3>
+                        <div class="card-subtitle">Unified revocable &amp; time-limited tokens for both Subscription profiles and Quick Convert. Only tiny ~150B token records are stored in KV (zero converted servers stored).</div>
+                    </div>
+                    <div class="backup-tools">
+                        <input type="search" id="tok-search-input" class="backup-name-input" placeholder="Search tokens...">
+                        <button class="btn btn-primary btn-sm" type="button" onclick="openTokenModal(-1)">+ New Token</button>
+                    </div>
+                </div>
+                <div class="filter-bar" id="tok-filter-bar">
+                    <button type="button" class="filter-pill active" data-filter="all" onclick="setTokenFilter('all')">All</button>
+                    <button type="button" class="filter-pill" data-filter="active" onclick="setTokenFilter('active')">Active</button>
+                    <button type="button" class="filter-pill" data-filter="expiring" onclick="setTokenFilter('expiring')">Expiring (&le;3d)</button>
+                    <button type="button" class="filter-pill" data-filter="expired" onclick="setTokenFilter('expired')">Expired</button>
+                    <button type="button" class="filter-pill" data-filter="disabled" onclick="setTokenFilter('disabled')">Disabled</button>
+                </div>
+                <div id="tokens-list" class="list-stack"></div>
+            </div>
+
             <div class="card" style="margin-top: 18px;">
                 <div class="card-header">
                     <div>
@@ -6177,25 +6821,34 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         </select>
                     </div>
                 </div>
-                <div class="grid-2" style="margin-top: 8px; align-items: end;">
-                    <div class="field">
+                <div id="sm-proxy-auth-row" class="grid-2" style="margin-top: 8px; align-items: end;">
+                    <div id="sm-proxy-mode-field" class="field">
                         <label class="field-label">Proxy Access Token</label>
                         <select id="sm-proxyAuthMode">
-                            <option value="inherit">Inherit Global Setting</option>
-                            <option value="disabled">Disabled (Open — when Global Auth is off)</option>
-                            <option value="global">Use Global Proxy Token</option>
-                            <option value="custom">Custom Token for this Subscription</option>
+                            <option value="inherit">Default (★ Default Token if Global Auth ON)</option>
+                            <option value="disabled">Open (No Token — when Global Auth is OFF)</option>
+                            <option value="token">Managed Token (Token Manager — Expiry &amp; IP Limit)</option>
                         </select>
                     </div>
                     <div id="sm-proxy-token-wrap" class="field hidden">
-                        <label class="field-label">Custom Subscription Token</label>
+                        <label class="field-label">Select Managed Token</label>
                         <div class="input-group">
-                            <input type="text" id="sm-proxyAuthToken" class="mono" placeholder="Click Rotate...">
-                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('sub')">Rotate</button>
+                            <select id="sm-proxyTokenId"></select>
+                            <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'sm')">+ New</button>
                         </div>
                     </div>
                 </div>
-                <div style="margin-top: 6px;">
+                <div class="grid-2" style="margin-top: 8px;">
+                    <div class="field">
+                        <label class="field-label">Website URL Override (optional)</label>
+                        <input type="text" id="sm-profileWebPageUrl" placeholder="Leave blank for global default">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Support URL Override (optional)</label>
+                        <input type="text" id="sm-supportUrl" placeholder="Leave blank for global default">
+                    </div>
+                </div>
+                <div style="margin-top: 8px;">
                     <label class="switch"><input type="checkbox" id="sm-enabled"> <span>Subscription Enabled</span></label>
                 </div>
             </div>
@@ -6218,6 +6871,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         </div>
                     </div>
                 </div>
+                <div id="sm-genmodes-wrap">
                 <label class="field-label">Generation Modes</label>
                 <div class="check-grid" id="sm-genModes" style="margin-bottom: 10px;">
                     <label class="check-pill"><input type="checkbox" value="ip_tls"> IPv4 TLS</label>
@@ -6226,6 +6880,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
                     <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
                     <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                </div>
                 </div>
                 <div class="field">
                     <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
@@ -6360,7 +7015,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 </div>
             </div>
 
-            <div class="modal-section">
+            <div id="sm-section-pools" class="modal-section">
                 <div class="modal-section-title">6. Network &amp; Pools Override</div>
                 <div class="field">
                     <div class="divider-row" style="margin-bottom:4px;">
@@ -6374,6 +7029,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     <select id="sm-ipPoolMode">
                         <option value="global">Use Global IP / CIDR / Domain Pool (Random)</option>
                         <option value="custom">Custom List for this Subscription</option>
+                        <option value="direct">Original Server Address (No IP Override)</option>
                     </select>
                     <div id="sm-custom-ip-wrap" class="hidden" style="margin-top:6px;">
                         <textarea id="sm-customIpList" class="mono sub-pool-box" rows="4" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
@@ -6387,8 +7043,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <button id="sm-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains')">Copy Global</button>
                     </div>
                     <select id="sm-domainsMode">
-                        <option value="global">Use Global Cloudflare Domains (Random)</option>
-                        <option value="custom">Custom Domains for this Subscription</option>
+                        <option value="global">Use Global Cloudflare Domains (Worker Relay)</option>
+                        <option value="custom">Custom Domains (Worker Relay)</option>
+                        <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
                     </select>
                     <div id="sm-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px;">
                         <div class="field">
@@ -6419,6 +7076,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     <select id="sm-portsMode">
                         <option value="global">Use Global Ports (Random)</option>
                         <option value="custom">Custom Ports for this Subscription</option>
+                        <option value="direct">Original Server Port (No Port Override)</option>
                     </select>
                     <div id="sm-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px;">
                         <div class="field">
@@ -6819,6 +7477,66 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
         <div class="modal-footer">
             <button class="btn" type="button" onclick="closeModal('dedupe-modal')">Cancel</button>
             <button id="dedupe-apply-btn" class="btn btn-danger" style="background: var(--danger); color: #fff;" type="button" onclick="applyDedupeSelection()">Delete Selected (0)</button>
+        </div>
+    </div>
+</div>
+
+<!-- Proxy Token Modal -->
+<div id="token-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <h3 id="tm-title">New Proxy Token</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('token-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label class="field-label" for="tm-name">Token Name / User Label</label>
+                <input type="text" id="tm-name" placeholder="e.g. Ali VIP (30d)">
+            </div>
+            <div class="field">
+                <label class="field-label" for="tm-token">Secret Token</label>
+                <div class="input-group">
+                    <input type="text" id="tm-token" class="mono" placeholder="Auto-generated...">
+                    <button class="btn btn-sm btn-soft" type="button" onclick="document.getElementById('tm-token').value = generateSecureToken(22)">Rotate</button>
+                    <button class="btn btn-sm" type="button" onclick="copyText(document.getElementById('tm-token').value)">Copy</button>
+                </div>
+            </div>
+            <div class="grid-2">
+                <div class="field">
+                    <label class="field-label" for="tm-expiresPreset">Quick Expiry</label>
+                    <select id="tm-expiresPreset">
+                        <option value="keep">-- Select Duration --</option>
+                        <option value="0">Unlimited (Never Expires)</option>
+                        <option value="1">1 Day</option>
+                        <option value="7">7 Days</option>
+                        <option value="30">30 Days</option>
+                        <option value="90">90 Days</option>
+                        <option value="365">1 Year</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label class="field-label" for="tm-expiresAt">Exact Expiry Date/Time</label>
+                    <input type="datetime-local" id="tm-expiresAt" class="mono">
+                </div>
+            </div>
+            <div class="grid-2" style="margin-top: 8px; align-items: end;">
+                <div class="field">
+                    <label class="field-label" for="tm-maxIps">Soft Max IPs (0 = Unlimited)</label>
+                    <input type="text" id="tm-maxIps" class="mono" placeholder="0">
+                    <div class="hint">Per-edge RAM soft limit (90s window, 0 KV writes).</div>
+                </div>
+                <div class="field" style="padding-bottom: 18px;">
+                    <label class="switch"><input type="checkbox" id="tm-enabled" checked> <span>Token Enabled</span></label>
+                </div>
+            </div>
+            <div class="field" style="margin-top: 8px;">
+                <label class="field-label" for="tm-note">Note (optional)</label>
+                <input type="text" id="tm-note" placeholder="e.g. Sent via Quick Convert">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('token-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveTokenModal()">Apply Token</button>
         </div>
     </div>
 </div>
@@ -7346,8 +8064,10 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let portListNoTLS = src.portListNoTLS || [];
     let defaultWebsite = src.defaultWebsite || '';
     let adminPath = src.adminPath || '/panel';
+    let profileWebPageUrl = src.profileWebPageUrl || GITHUB_REPO_URL;
+    let supportUrl = src.supportUrl || GITHUB_REPO_URL;
     let enableProxyAuth = !!src.enableProxyAuth;
-    let proxyAuthToken = src.proxyAuthToken || '';
+    let defaultProxyTokenId = src.defaultProxyTokenId || '';
     let telegramEnabled = !!src.telegramEnabled;
     let telegramBotToken = src.telegramBotToken || '';
     let telegramAllowedChatIds = src.telegramAllowedChatIds || [];
@@ -7373,8 +8093,9 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
         defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
         adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+        profileWebPageUrl = document.getElementById('cfg-profileWebPageUrl').value.trim() || GITHUB_REPO_URL;
+        supportUrl = document.getElementById('cfg-supportUrl').value.trim() || GITHUB_REPO_URL;
         enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
-        proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
         telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
         telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
         telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
@@ -7395,14 +8116,17 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         portListNoTLS: portListNoTLS.slice().sort((a, b) => a - b),
         defaultWebsite: String(defaultWebsite).trim(),
         adminPath: String(adminPath).trim() || '/panel',
+        profileWebPageUrl: String(profileWebPageUrl).trim() || GITHUB_REPO_URL,
+        supportUrl: String(supportUrl).trim() || GITHUB_REPO_URL,
         enableProxyAuth: !!enableProxyAuth,
-        proxyAuthToken: String(proxyAuthToken).trim(),
+        defaultProxyTokenId: String(defaultProxyTokenId).trim(),
         telegramEnabled: !!telegramEnabled,
         telegramBotToken: String(telegramBotToken).trim(),
         telegramAllowedChatIds: (telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean),
         telegramWebhookPath: String(telegramWebhookPath).trim() || '/tg-webhook',
         telegramWebhookSecret: String(telegramWebhookSecret).trim(),
         telegramMiniAppAutoLogin: !!telegramMiniAppAutoLogin,
+        proxyTokens: src.proxyTokens || [],
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
@@ -7866,12 +8590,14 @@ function updateCounts() {
     });
     const csLen = (state.csPresets || []).length;
     const fmLen = (state.fmPresets || []).length;
-    const customAuthSubs = subs.filter(s => s.proxyAuthMode === 'custom' && s.proxyAuthToken).length;
+    const activeTokens = (state.proxyTokens || []).filter(t => t.enabled !== false && !(t.expiresAt > 0 && Date.now() > t.expiresAt)).length;
     const globalAuthOn = document.getElementById('cfg-enableProxyAuth') ? document.getElementById('cfg-enableProxyAuth').checked : !!state.enableProxyAuth;
     document.getElementById('stat-subs').textContent = activeSubs + ' / ' + subs.length;
     document.getElementById('stat-sources').textContent = srcTotal;
     document.getElementById('stat-pool').textContent = (state.ipList || []).length;
-    document.getElementById('stat-proxy-auth').textContent = globalAuthOn ? 'Global Active' : (customAuthSubs ? 'Per-Sub (' + customAuthSubs + ')' : 'Open');
+    document.getElementById('stat-proxy-auth').textContent = globalAuthOn
+        ? ('Required (' + activeTokens + ' Active)')
+        : (activeTokens ? ('Optional (' + activeTokens + ' Active)') : 'Open');
     document.getElementById('stat-presets').textContent = csLen + ' CS · ' + fmLen + ' FM';
 }
 
@@ -7923,17 +8649,26 @@ function renderSubscriptions() {
             ? '<span class="badge badge-primary">ECH' + (sub.echDns ? '+DNS' : '') + '</span>'
             : '';
 
+        const isDirectDom = sub.domainsMode === 'direct';
+        const isDirectIp = sub.ipPoolMode === 'direct';
+        const relayBadge = isDirectDom ? '<span class="badge badge-warning">Direct (No-Relay)</span>' : '';
         const netBadges = [
-            sub.ipPoolMode === 'custom' ? '<span class="badge badge-info">Custom IPs</span>' : '',
+            sub.ipPoolMode === 'custom' ? '<span class="badge badge-info">Custom IPs</span>' : (isDirectIp ? '<span class="badge badge-warning">Orig IP</span>' : ''),
             sub.domainsMode === 'custom' ? '<span class="badge badge-info">Custom Domains</span>' : '',
-            sub.portsMode === 'custom' ? '<span class="badge badge-info">Custom Ports</span>' : ''
+            sub.portsMode === 'custom' ? '<span class="badge badge-info">Custom Ports</span>' : (sub.portsMode === 'direct' ? '<span class="badge badge-warning">Orig Port</span>' : '')
         ].join('');
         const pMode = sub.proxyAuthMode || 'inherit';
-        const authBadge = (pMode === 'custom' && sub.proxyAuthToken)
-            ? '<span class="badge badge-warning">Custom Token</span>'
-            : ((pMode === 'global' || (pMode === 'inherit' && state.enableProxyAuth)) ? '<span class="badge badge-info">Token Auth</span>' : '');
+        const tokens = state.proxyTokens || [];
+        const linkedTok = pMode === 'token'
+            ? (tokens.find(t => t.id === sub.proxyTokenId) || null)
+            : ((pMode === 'inherit' && state.enableProxyAuth) ? (tokens.find(t => t.id === state.defaultProxyTokenId) || tokens[0] || null) : null);
+        const authBadge = isDirectDom ? '' : (pMode === 'token'
+            ? (linkedTok ? '<span class="badge ' + (linkedTok.enabled === false ? 'badge-danger' : 'badge-warning') + '">Token: ' + escapeHtml(linkedTok.name) + '</span>' : '<span class="badge badge-danger">Missing Token</span>')
+            : (linkedTok ? '<span class="badge badge-info">Default: ' + escapeHtml(linkedTok.name) + '</span>' : ''));
+        const expInfo = (linkedTok?.expiresAt > 0) ? formatExpiryMeta(linkedTok.expiresAt) : null;
+        const expBadge = expInfo ? '<span class="badge ' + expInfo.cls + '">' + expInfo.short + '</span>' : '';
 
-        const modePills = (sub.genModes || []).map(m => '<span class="badge badge-success">' + (modeLabels[m] || m) + '</span>').join('');
+        const modePills = (isDirectIp && isDirectDom) ? '' : (sub.genModes || []).map(m => '<span class="badge badge-success">' + (modeLabels[m] || m) + '</span>').join('');
         const cTotal = (state.customServers || []).filter(x => x.trim()).length;
         const sTotal = (state.defaultSublink || []).filter(x => x.trim()).length;
         const cTxt = sub.includeCustomServers ? ('Custom' + (sub.customServerMode === 'selected' ? ' (' + (sub.selectedCustomServers || []).length + '/' + cTotal + ')' : '')) : '';
@@ -7955,7 +8690,7 @@ function renderSubscriptions() {
                     '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
                 '</div>' +
             '</div>' +
-            '<div class="sub-pills">' + coreBadge + fmtBadge + methodBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
+            '<div class="sub-pills">' + coreBadge + fmtBadge + relayBadge + expBadge + methodBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
             '<div class="sub-actions">' +
                 '<div class="sub-actions-left">' +
                     '<button class="btn btn-sm btn-primary" type="button" onclick="openSubModal(' + idx + ')">Edit</button>' +
@@ -8816,10 +9551,16 @@ function syncSubModalVisibility() {
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
     document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-randomizeHeaders').checked);
 
+    const directDom = document.getElementById('sm-domainsMode').value === 'direct';
+    const directIp = document.getElementById('sm-ipPoolMode').value === 'direct';
+    const showTokenPick = !directDom && document.getElementById('sm-proxyAuthMode').value === 'token';
+    document.getElementById('sm-proxy-auth-row').classList.toggle('hidden', directDom);
+    document.getElementById('sm-proxy-token-wrap').classList.toggle('hidden', !showTokenPick);
+    document.getElementById('sm-proxy-mode-field').classList.toggle('span-full', !showTokenPick);
+    document.getElementById('sm-genmodes-wrap').classList.toggle('hidden', directIp && directDom);
     syncPoolOverrideVisibility('sm');
     document.getElementById('sm-custom-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeCustom').checked);
     document.getElementById('sm-sublink-pick-wrap').classList.toggle('hidden', !document.getElementById('sm-includeSubLinks').checked);
-    document.getElementById('sm-proxy-token-wrap').classList.toggle('hidden', document.getElementById('sm-proxyAuthMode').value !== 'custom');
     updateSmSelectionLabels();
 }
 
@@ -8990,23 +9731,8 @@ document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVi
 document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
-document.getElementById('sm-proxyAuthMode').addEventListener('change', () => {
-    if (document.getElementById('sm-proxyAuthMode').value === 'custom' && !document.getElementById('sm-proxyAuthToken').value.trim()) {
-        document.getElementById('sm-proxyAuthToken').value = generateSecureToken(20);
-    }
-    syncSubModalVisibility();
-});
-
-window.rotateProxyToken = (target) => {
-    if (target === 'global') {
-        document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
-        markDirty(true);
-        toast('Global Proxy Token rotated — save changes to apply');
-    } else {
-        document.getElementById('sm-proxyAuthToken').value = generateSecureToken(20);
-        toast('Subscription token rotated — apply & save to revoke old links');
-    }
-};
+document.getElementById('sm-proxyAuthMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('tm-expiresPreset').addEventListener('change', () => applyExpiryPreset('tm-expiresPreset', 'tm-expiresAt'));
 bindPoolOverrideEvents('sm', syncSubModalVisibility);
 
 document.getElementById('sm-echPreset').addEventListener('change', (e) => {
@@ -9028,7 +9754,7 @@ const SUB_VAL_DEFAULTS = {
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
-    proxyAuthMode: 'inherit', proxyAuthToken: ''
+    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: ''
 };
 const SUB_BOOL_MAP = [
     ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'],
@@ -9056,6 +9782,7 @@ window.openSubModal = (idx = -1) => {
     } : state.subscriptions[idx];
 
     populatePresetSelects(sub.fnfCsId, sub.fnfFmId);
+    populateTokenSelects(sub.proxyTokenId || '', null);
     Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
         const el = document.getElementById('sm-' + k);
         if (el) el.value = (sub[k] !== undefined && sub[k] !== null && sub[k] !== '') ? sub[k] : SUB_VAL_DEFAULTS[k];
@@ -9116,17 +9843,14 @@ function collectSubFromModal() {
 
 window.saveSubModal = () => {
     const sub = collectSubFromModal();
-    if (!sub.genModes.length && !sub.extraServers.trim()) {
+    if (sub.ipPoolMode !== 'direct' && !sub.genModes.length && !sub.extraServers.trim()) {
         return toast('Select at least one generation mode or add extra servers', 'error');
     }
     if (sub.portsMode === 'custom' && !sub.customPortsTLS.length && !sub.customPortsNoTLS.length) {
         return toast('Select at least one TLS or No-TLS port in Custom Ports', 'error');
     }
-    if (sub.proxyAuthMode === 'custom' && !sub.proxyAuthToken) {
-        return toast('Generate or enter a Custom Subscription Token', 'error');
-    }
-    if (sub.proxyAuthMode === 'global' && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
-        return toast('Set a Global Proxy Secret Token in General & Security first', 'error');
+    if (sub.domainsMode !== 'direct' && sub.proxyAuthMode === 'token' && !sub.proxyTokenId) {
+        return toast('Select or create a Managed Token', 'error');
     }
     const adminP = document.getElementById('cfg-adminPath').value.trim();
     if (sub.path === adminP) return toast('Subscription path cannot match Admin Path', 'error');
@@ -9155,8 +9879,9 @@ function syncNetworkAndSettingsToState() {
     state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
     state.defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
     state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
+    state.profileWebPageUrl = document.getElementById('cfg-profileWebPageUrl').value.trim() || GITHUB_REPO_URL;
+    state.supportUrl = document.getElementById('cfg-supportUrl').value.trim() || GITHUB_REPO_URL;
     state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
-    state.proxyAuthToken = document.getElementById('cfg-proxyAuthToken').value.trim();
     state.telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
     state.telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
     state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
@@ -9209,8 +9934,9 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
     document.getElementById('cfg-defaultWebsite').value = state.defaultWebsite || '';
     document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
+    document.getElementById('cfg-profileWebPageUrl').value = state.profileWebPageUrl || GITHUB_REPO_URL;
+    document.getElementById('cfg-supportUrl').value = state.supportUrl || GITHUB_REPO_URL;
     document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
-    document.getElementById('cfg-proxyAuthToken').value = state.proxyAuthToken || '';
     document.getElementById('cfg-telegramEnabled').checked = !!state.telegramEnabled;
     document.getElementById('cfg-telegramBotToken').value = state.telegramBotToken || '';
     document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
@@ -9260,10 +9986,19 @@ function togglePoolChip(inputId, sep, val) {
 }
 
 document.getElementById('cfg-enableProxyAuth').addEventListener('change', (e) => {
-    if (e.target.checked && !document.getElementById('cfg-proxyAuthToken').value.trim()) {
-        document.getElementById('cfg-proxyAuthToken').value = generateSecureToken(24);
-    }
     state.enableProxyAuth = e.target.checked;
+    if (e.target.checked) {
+        if (!Array.isArray(state.proxyTokens)) state.proxyTokens = [];
+        if (!state.proxyTokens.length) {
+            const def = { id: '__global__', name: 'Default Global Token', token: generateSecureToken(22), enabled: true, expiresAt: 0, maxIps: 0, note: 'Default token', createdAt: new Date().toISOString() };
+            state.proxyTokens.unshift(def);
+            state.defaultProxyTokenId = def.id;
+            toast('Created "Default Global Token" in Proxy Token Manager', 'info');
+        } else if (!state.defaultProxyTokenId) {
+            state.defaultProxyTokenId = state.proxyTokens[0].id;
+        }
+        renderTokens();
+    }
     markDirty(true);
     updateCounts();
     renderSubscriptions();
@@ -9373,7 +10108,7 @@ window.runTelegramAction = async (action) => {
     }
 };
 
-['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-adminPath', 'cfg-newPassword', 'cfg-proxyAuthToken', 'cfg-telegramBotToken', 'cfg-telegramAllowedChatIds', 'cfg-telegramWebhookPath', 'cfg-telegramWebhookSecret'].forEach(id => {
+['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages', 'cfg-alpnList', 'cfg-fpList', 'cfg-defaultWebsite', 'cfg-profileWebPageUrl', 'cfg-supportUrl', 'cfg-adminPath', 'cfg-newPassword', 'cfg-telegramBotToken', 'cfg-telegramAllowedChatIds', 'cfg-telegramWebhookPath', 'cfg-telegramWebhookSecret'].forEach(id => {
     document.getElementById(id).addEventListener('input', () => {
         if (id === 'cfg-ipList') commitIpPoolTextareaToState();
         if (['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].includes(id)) {
@@ -9410,7 +10145,266 @@ function applyStateToUi() {
     markDirty(false);
     renderGeoProviders();
     populateQcSelects();
+    renderTokens();
 }
+
+let tokenFilter = 'all';
+let editingTokenIdx = -1;
+let tokenBindTarget = '';
+
+function tsToDatetimeLocal(ms) {
+    if (!ms || ms <= 0) return '';
+    const d = new Date(ms);
+    if (isNaN(d.getTime())) return '';
+    const pad = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function datetimeLocalToTs(str) {
+    if (!str || !str.trim()) return 0;
+    const t = new Date(str).getTime();
+    return (t > 0 && !isNaN(t)) ? t : 0;
+}
+
+function applyExpiryPreset(presetId, inputId) {
+    const v = document.getElementById(presetId).value;
+    if (v === 'keep') return;
+    const days = parseInt(v, 10);
+    document.getElementById(inputId).value = days > 0 ? tsToDatetimeLocal(Date.now() + days * 86400000) : '';
+}
+
+function formatExpiryMeta(expiresAt) {
+    if (!expiresAt || expiresAt <= 0) return { status: 'unlimited', short: 'Unlimited', cls: 'badge-neutral' };
+    const diff = expiresAt - Date.now();
+    if (diff <= 0) return { status: 'expired', short: 'Expired', cls: 'badge-danger' };
+    const hrs = Math.ceil(diff / 3600000);
+    const days = Math.ceil(diff / 86400000);
+    const txt = diff < 86400000 ? (hrs + 'h left') : (days + 'd left');
+    return { status: diff <= 3 * 86400000 ? 'expiring' : 'active', short: txt, cls: diff <= 3 * 86400000 ? 'badge-warning' : 'badge-success' };
+}
+
+function getTokenStateKind(tok) {
+    if (tok.enabled === false) return 'disabled';
+    if (tok.expiresAt > 0) {
+        const diff = tok.expiresAt - Date.now();
+        if (diff <= 0) return 'expired';
+        if (diff <= 3 * 86400000) return 'expiring';
+    }
+    return 'active';
+}
+
+function populateTokenSelects(smVal = null, qcVal = null) {
+    const tokens = state?.proxyTokens || [];
+    const fill = (selId, wanted) => {
+        const sel = document.getElementById(selId);
+        if (!sel) return;
+        const cur = wanted !== null ? wanted : sel.value;
+        sel.innerHTML = '<option value="">-- Select Managed Token --</option>';
+        tokens.forEach(t => {
+            const o = document.createElement('option');
+            o.value = t.id;
+            const kind = getTokenStateKind(t);
+            const tag = kind === 'disabled' ? ' [Disabled]' : (kind === 'expired' ? ' [Expired]' : (t.expiresAt ? ' [' + formatExpiryMeta(t.expiresAt).short + ']' : ' [Unlimited]'));
+            o.textContent = t.name + tag;
+            sel.appendChild(o);
+        });
+        if (cur && sel.querySelector('option[value="' + CSS.escape(cur) + '"]')) sel.value = cur;
+        else sel.value = '';
+    };
+    fill('sm-proxyTokenId', smVal);
+    fill('qc-proxyTokenId', qcVal);
+}
+
+window.setTokenFilter = (f) => {
+    tokenFilter = f;
+    document.querySelectorAll('#tok-filter-bar .filter-pill').forEach(p => p.classList.toggle('active', p.dataset.filter === f));
+    renderTokens();
+};
+
+document.getElementById('tok-search-input').addEventListener('input', () => renderTokens());
+
+function renderTokens() {
+    const el = document.getElementById('tokens-list');
+    const tokens = state?.proxyTokens || [];
+    const counts = { all: tokens.length, active: 0, expiring: 0, expired: 0, disabled: 0 };
+    tokens.forEach(t => {
+        const k = getTokenStateKind(t);
+        if (k === 'active' || k === 'expiring') counts.active++;
+        if (k === 'expiring') counts.expiring++;
+        if (k === 'expired') counts.expired++;
+        if (k === 'disabled') counts.disabled++;
+    });
+    const lbls = { all: 'All', active: 'Active', expiring: 'Expiring (<=3d)', expired: 'Expired', disabled: 'Disabled' };
+    document.querySelectorAll('#tok-filter-bar .filter-pill').forEach(p => {
+        const f = p.dataset.filter;
+        p.textContent = lbls[f] + ' (' + counts[f] + ')';
+    });
+
+    populateTokenSelects();
+    const query = (document.getElementById('tok-search-input')?.value || '').trim().toLowerCase();
+    const matched = tokens.map((t, idx) => ({ t, idx, kind: getTokenStateKind(t) })).filter(({ t, kind }) => {
+        if (tokenFilter === 'active' && kind !== 'active' && kind !== 'expiring') return false;
+        if (tokenFilter === 'expiring' && kind !== 'expiring') return false;
+        if (tokenFilter === 'expired' && kind !== 'expired') return false;
+        if (tokenFilter === 'disabled' && kind !== 'disabled') return false;
+        if (!query) return true;
+        const usedBy = (state.subscriptions || []).filter(s => s.proxyTokenId === t.id).map(s => s.name).join(' ');
+        return (t.name + ' ' + (t.note || '') + ' ' + t.id + ' ' + usedBy).toLowerCase().includes(query);
+    });
+
+    if (!matched.length) {
+        el.innerHTML = '<div class="empty-state">' + (tokens.length ? 'No tokens match current search/filter.' : 'No managed tokens yet. Click <strong>+ New Token</strong> to create a time-limited or revocable token for Subscriptions or Quick Convert.') + '</div>';
+        return;
+    }
+
+    el.innerHTML = '';
+    matched.forEach(({ t, idx, kind }) => {
+        const row = document.createElement('div');
+        row.className = 'backup-row' + (t.enabled === false ? ' disabled' : '');
+        const expMeta = formatExpiryMeta(t.expiresAt);
+        const statusBadge = kind === 'disabled'
+            ? '<span class="badge badge-danger">Disabled</span>'
+            : '<span class="badge ' + expMeta.cls + '">' + expMeta.short + '</span>';
+        const ipBadge = t.maxIps > 0 ? '<span class="badge badge-info">Max ' + t.maxIps + ' IP (Soft)</span>' : '';
+        const isDef = state.defaultProxyTokenId === t.id;
+        const defBadge = isDef ? '<span class="badge badge-warning">&#9733; Default</span>' : '';
+        const usedSubs = (state.subscriptions || []).filter(s => s.proxyAuthMode === 'token' && s.proxyTokenId === t.id);
+        const subBadge = usedSubs.length ? '<span class="badge badge-primary">' + usedSubs.length + ' Sub(s)</span>' : '<span class="badge badge-neutral">Quick Convert / Free</span>';
+        const noteHtml = t.note ? '<span style="color:var(--text-muted);">· ' + escapeHtml(t.note) + '</span>' : '';
+        const defBtn = isDef ? '' : '<button class="btn btn-sm" type="button" onclick="setDefaultManagedToken(' + idx + ')" title="Use as Default Global Token">&#9734; Default</button>';
+
+        row.innerHTML =
+            '<div class="backup-info">' +
+                '<div class="backup-title"><span class="tok-name-txt"></span> ' + defBadge + ' ' + statusBadge + ' ' + ipBadge + ' ' + subBadge + '</div>' +
+                '<div class="backup-meta"><span class="mono">' + escapeHtml(t.token.slice(0, 6) + '…' + t.token.slice(-4)) + '</span>' + (t.expiresAt ? '<span>· Exp: ' + tsToDatetimeLocal(t.expiresAt).replace('T', ' ') + '</span>' : '') + ' ' + noteHtml + '</div>' +
+            '</div>' +
+            '<div class="backup-actions">' +
+                '<label class="switch" title="Enable/Disable"><input type="checkbox" ' + (t.enabled !== false ? 'checked' : '') + ' onchange="toggleTokenEnabled(' + idx + ', this.checked)"></label>' +
+                defBtn +
+                '<button class="btn btn-sm" type="button" onclick="extendManagedToken(' + idx + ', 7)" title="Add 7 days">+7d</button>' +
+                '<button class="btn btn-sm" type="button" onclick="extendManagedToken(' + idx + ', 30)" title="Add 30 days">+30d</button>' +
+                '<button class="btn btn-sm" type="button" onclick="rotateManagedToken(' + idx + ')">Rotate</button>' +
+                '<button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(' + idx + ')">Edit</button>' +
+                '<button class="btn btn-sm btn-danger" type="button" onclick="deleteManagedToken(' + idx + ')">&#10005;</button>' +
+            '</div>';
+        row.querySelector('.tok-name-txt').textContent = t.name;
+        el.appendChild(row);
+    });
+}
+
+window.openTokenModal = (idx = -1, bindTarget = '') => {
+    editingTokenIdx = idx;
+    tokenBindTarget = bindTarget;
+    const isNew = idx === -1;
+    document.getElementById('tm-title').textContent = isNew ? 'Create Proxy Token' : 'Edit Proxy Token';
+    const t = isNew
+        ? { name: '', token: generateSecureToken(22), enabled: true, expiresAt: 0, maxIps: 0, note: '' }
+        : state.proxyTokens[idx];
+    document.getElementById('tm-name').value = t.name || '';
+    document.getElementById('tm-token').value = t.token || generateSecureToken(22);
+    document.getElementById('tm-expiresPreset').value = 'keep';
+    document.getElementById('tm-expiresAt').value = tsToDatetimeLocal(t.expiresAt || 0);
+    document.getElementById('tm-maxIps').value = t.maxIps || 0;
+    document.getElementById('tm-enabled').checked = t.enabled !== false;
+    document.getElementById('tm-note').value = t.note || '';
+    openModal('token-modal');
+    setTimeout(() => document.getElementById('tm-name').focus(), 40);
+};
+
+window.saveTokenModal = () => {
+    const name = document.getElementById('tm-name').value.trim();
+    const token = document.getElementById('tm-token').value.trim();
+    if (!name) return toast('Token Name is required', 'error');
+    if (!token) return toast('Secret Token is required', 'error');
+    const maxIps = Math.max(0, Math.min(1000, parseInt(document.getElementById('tm-maxIps').value, 10) || 0));
+    const rec = {
+        id: editingTokenIdx >= 0 ? state.proxyTokens[editingTokenIdx].id : ('tok_' + generateSecureToken(8)),
+        name,
+        token,
+        enabled: document.getElementById('tm-enabled').checked,
+        expiresAt: datetimeLocalToTs(document.getElementById('tm-expiresAt').value),
+        maxIps,
+        note: document.getElementById('tm-note').value.trim(),
+        createdAt: editingTokenIdx >= 0 ? (state.proxyTokens[editingTokenIdx].createdAt || new Date().toISOString()) : new Date().toISOString()
+    };
+    if (!Array.isArray(state.proxyTokens)) state.proxyTokens = [];
+    if (editingTokenIdx === -1) state.proxyTokens.unshift(rec);
+    else state.proxyTokens[editingTokenIdx] = rec;
+    if (!state.defaultProxyTokenId && state.proxyTokens.length) state.defaultProxyTokenId = state.proxyTokens[0].id;
+
+    markDirty(true);
+    updateCounts();
+    renderTokens();
+    renderSubscriptions();
+    if (tokenBindTarget === 'sm') {
+        document.getElementById('sm-proxyAuthMode').value = 'token';
+        populateTokenSelects(rec.id, null);
+        syncSubModalVisibility();
+    } else if (tokenBindTarget === 'qc') {
+        document.getElementById('qc-proxyAuthMode').value = 'token';
+        populateTokenSelects(null, rec.id);
+        syncQcOptionsVisibility();
+    }
+    closeModal('token-modal');
+    toast('Token saved (click Save Changes to persist to KV)');
+};
+
+window.toggleTokenEnabled = (idx, val) => {
+    state.proxyTokens[idx].enabled = val;
+    markDirty(true);
+    updateCounts();
+    renderTokens();
+    renderSubscriptions();
+};
+
+window.setDefaultManagedToken = (idx) => {
+    const t = state.proxyTokens[idx];
+    if (!t) return;
+    state.defaultProxyTokenId = t.id;
+    markDirty(true);
+    renderTokens();
+    renderSubscriptions();
+    toast('"' + t.name + '" set as Default Global Token');
+};
+
+window.extendManagedToken = (idx, days) => {
+    const t = state.proxyTokens[idx];
+    if (!t) return;
+    const base = (t.expiresAt && t.expiresAt > Date.now()) ? t.expiresAt : Date.now();
+    t.expiresAt = base + days * 86400000;
+    markDirty(true);
+    renderTokens();
+    renderSubscriptions();
+    toast('Extended "' + t.name + '" by +' + days + ' days');
+};
+
+window.rotateManagedToken = async (idx) => {
+    const t = state.proxyTokens[idx];
+    if (!t) return;
+    const ok = await confirmDelete('Rotate Proxy Token', 'Rotating this secret revokes all existing WS links signed with this token once saved.', t.name, 'Rotate', 'warning');
+    if (!ok) return;
+    t.token = generateSecureToken(22);
+    markDirty(true);
+    renderTokens();
+    toast('Token rotated — save changes to revoke old links');
+};
+
+window.deleteManagedToken = async (idx) => {
+    const t = state.proxyTokens[idx];
+    if (!t) return;
+    const ok = await confirmDelete('Delete Proxy Token', 'Deleting this token will immediately revoke all WS links signed with it once saved.', t.name);
+    if (!ok) return;
+    const delId = t.id;
+    state.proxyTokens.splice(idx, 1);
+    if (state.defaultProxyTokenId === delId) state.defaultProxyTokenId = state.proxyTokens[0]?.id || '';
+    (state.subscriptions || []).forEach(s => {
+        if (s.proxyTokenId === delId) { s.proxyTokenId = ''; s.proxyAuthMode = 'inherit'; }
+    });
+    markDirty(true);
+    updateCounts();
+    renderTokens();
+    renderSubscriptions();
+};
 
 let qcResult = null;
 let qcActivePresetSub = null;
@@ -9447,13 +10441,28 @@ function syncQcOptionsVisibility() {
     document.getElementById('qc-fnf-cs-wrap').classList.toggle('hidden', !isFnf);
     document.getElementById('qc-fnf-fm-wrap').classList.toggle('hidden', !isFnf);
 
+    const ipMode = document.getElementById('qc-ipPoolMode').value;
+    const domMode = document.getElementById('qc-domainsMode').value;
+    const portMode = document.getElementById('qc-portsMode').value;
+    const directDom = domMode === 'direct';
+    const directIp = ipMode === 'direct';
+    const showQcTok = !directDom && document.getElementById('qc-proxyAuthMode').value === 'token';
+    document.getElementById('qc-proxy-mode-field').classList.toggle('hidden', directDom);
+    document.getElementById('qc-proxy-token-wrap').classList.toggle('hidden', !showQcTok);
+    document.getElementById('qc-genmodes-wrap').classList.toggle('hidden', directIp && directDom);
     const { customIp, customDom, customPorts } = syncPoolOverrideVisibility('qc');
 
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;
     const fragMap = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Record Frag', fnf: 'F&F' };
     const hasExtra = !!document.getElementById('qc-extraServers').value.trim();
-    const ov = [hasExtra ? 'Extra' : '', customIp ? 'Custom IPs' : '', customDom ? 'Custom Domains' : '', customPorts ? 'Custom Ports' : ''].filter(Boolean);
-    document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + modes + ' mode(s) · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
+    const ov = [
+        directDom ? 'Direct' : (customDom ? 'Custom Dom' : ''),
+        directIp ? 'Orig IP' : (customIp ? 'Custom IPs' : ''),
+        portMode === 'direct' ? 'Orig Port' : (customPorts ? 'Custom Ports' : ''),
+        hasExtra ? 'Extra' : '',
+        showQcTok ? 'Timed Token' : ''
+    ].filter(Boolean);
+    document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
 
 window.toggleQcOptions = () => {
@@ -9472,6 +10481,7 @@ document.getElementById('qc-fragmentMode').addEventListener('change', () => {
 ['qc-coreType', 'qc-fpMode', 'qc-alpnMode'].forEach(id => {
     document.getElementById(id).addEventListener('change', syncQcOptionsVisibility);
 });
+document.getElementById('qc-proxyAuthMode').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-extraServers').addEventListener('input', syncQcOptionsVisibility);
 bindPoolOverrideEvents('qc', syncQcOptionsVisibility);
 document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
@@ -9481,6 +10491,8 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
     if (v === '') {
         qcActivePresetSub = null;
         document.getElementById('qc-coreType').value = 'singbox';
+        document.getElementById('qc-proxyAuthMode').value = 'inherit';
+        document.getElementById('qc-proxyTokenId').value = '';
         document.getElementById('qc-fragmentMode').value = 'none';
         document.getElementById('qc-fpMode').value = 'random_list';
         document.getElementById('qc-alpnMode').value = 'random_list';
@@ -9506,6 +10518,8 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         if (!sub) return;
         qcActivePresetSub = sub;
         document.getElementById('qc-coreType').value = sub.coreType || 'singbox';
+        document.getElementById('qc-proxyAuthMode').value = ['inherit', 'disabled', 'token'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit';
+        populateTokenSelects(null, sub.proxyTokenId || '');
         document.getElementById('qc-fragmentMode').value = sub.fragmentMode || 'none';
         document.getElementById('qc-fnfCsId').value = sub.fnfCsId || '';
         document.getElementById('qc-fnfFmId').value = sub.fnfFmId || '';
@@ -9541,15 +10555,22 @@ window.clearQuickConvert = () => {
 window.runQuickConvert = async () => {
     const rawInput = document.getElementById('qc-input').value.trim();
     if (!rawInput) return toast('Paste at least one server link first', 'error');
+    const ipPoolMode = document.getElementById('qc-ipPoolMode').value;
+    const domainsMode = document.getElementById('qc-domainsMode').value;
+    const proxyAuthMode = document.getElementById('qc-proxyAuthMode').value;
+    const proxyTokenId = document.getElementById('qc-proxyTokenId').value;
     const genModes = Array.from(document.querySelectorAll('#qc-genModes input:checked')).map(c => c.value);
     const extraServers = document.getElementById('qc-extraServers').value;
-    if (!genModes.length && !extraServers.trim()) return toast('Select at least one generation mode or add extra servers', 'error');
+    if (ipPoolMode !== 'direct' && !genModes.length && !extraServers.trim()) return toast('Select at least one generation mode or add extra servers', 'error');
+    if (domainsMode !== 'direct' && proxyAuthMode === 'token' && !proxyTokenId) return toast('Select or create a Managed Token first', 'error');
 
     syncNetworkAndSettingsToState();
     const frag = document.getElementById('qc-fragmentMode').value;
     const options = {
         ...(qcActivePresetSub || {}),
         extraServers,
+        proxyAuthMode,
+        proxyTokenId,
         coreType: frag === 'fnf' ? 'xray' : document.getElementById('qc-coreType').value,
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
@@ -9774,8 +10795,8 @@ window.checkForUpdates = async (manual = false) => {
 
 async function saveAll() {
     syncNetworkAndSettingsToState();
-    if (state.enableProxyAuth && !state.proxyAuthToken) {
-        return toast('Generate or enter a Global Proxy Secret Token before saving', 'error');
+    if (state.enableProxyAuth && !(state.proxyTokens || []).length) {
+        return toast('Create at least one token in Proxy Token Manager before requiring Proxy Auth', 'error');
     }
     const payload = {
         ...state,

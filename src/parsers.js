@@ -57,8 +57,11 @@ function extractOutboundFromJson(out) {
         if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
             const ws = stream.wsSettings || {};
             const tlsSet = stream.tlsSettings || {};
-            const target = out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0];
-            const cred = out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id;
+            const flat = out.settings?.address ? out.settings : null;
+            const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
+            const cred = flat
+                ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
+                : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
             if (!target?.address || !target?.port || !cred) return { status: 'skip' };
             const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
             const parsed = {

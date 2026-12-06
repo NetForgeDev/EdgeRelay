@@ -27,7 +27,7 @@ Instead of connecting directly to your origin server's IP address, **EdgeRelay**
 - **Cloudflare Workers & Pages Compatible:** Runs seamlessly on both platforms with a single script.
 - **WebSocket Relay:** Proxies `VLESS`, `VMess`, and `Trojan` WebSocket connections behind Cloudflare's edge.
 - **Fallback Website (Masquerade):** Proxies unmatched web traffic to any target URL (e.g., `https://www.w3schools.com`) to blend in.
-- **Revocable Proxy Access Token (Stealth Base62):** Optional global and per-subscription HMAC-SHA256 WebSocket relay authentication using patternless, variable-length Base62 tokens with isolate-memory key caching.
+- **Unified Proxy Token Manager (Stealth Base62):** Single central registry for revocable, time-limited HMAC-SHA256 WebSocket relay tokens (patternless, variable-length Base62 with isolate-memory key caching), shared across Global Auth (`★ Default`), Subscriptions, and Quick Convert. Includes Search/Filter (`All / Active / Expiring / Expired / Disabled`), quick expiry (`+7d / +30d / +90d / Custom`), automatic `Subscription-Userinfo` client expiry display + instant cutoff on expiration, and an optional zero-KV-write **Soft Edge IP Limit** (RAM per-edge).
 
 ### 2. Subscriptions (Multi-Profile Output Engine)
 Create as many independent subscription endpoints as needed, each with its own URL path and settings:
@@ -41,13 +41,15 @@ Create as many independent subscription endpoints as needed, each with its own U
   - `F&F (Patterniha)` for Xray-based clients (`cs` & `fm` parameters)
 - **ECH & Custom DNS:** Supports `domain+dns`, `dns`-only, `domain`-only, and static Base64/PEM ECHConfigList across `udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, and `local` — compatible with **Xray** (`ech=`) and **Sing-box** (`1.12–1.14+` typed DNS + `domain_resolver`, `1.10–1.11` legacy, or `Outbound Only`).
 - **TLS & Transport Controls:** Per-profile `Fingerprint` (`random`, browser list, `unsafe`, `none`, omit, or custom), `ALPN`, `Allow Insecure`, `Randomize SNI Subdomain`, `Randomize DPI Headers` (or custom header key/value), `Packet Encoding`, and `Early Data`.
+- **Independent `Global / Custom / Direct` Network Overrides:** Independently keep the original server address (`IP Pool = Direct`), bypass Worker relay while keeping original Host/SNI/Path (`CF Domains = Direct`), or keep the original server port (`Ports = Direct`) — letting you combine Clean CF IPs/Ports + F&F/ECH without relaying through the Worker, or run pure Direct passthrough.
+- **Custom Website & Support Headers + Expiry:** Configure `Profile-Web-Page-Url` and `Support-Url` globally or per profile (defaulting to GitHub), and automatically serve standard `Subscription-Userinfo` expiry headers when linked to a timed Managed Token.
 - **Live Preview & Duplicate:** Preview generated output before saving and clone existing profiles in one click.
 - **Built-in QR Code Generator:** Generate and download (PNG/SVG) offline QR codes for any subscription URL without external services.
 
 ### 3. Sources (Server & Subscription Inputs)
-- **Custom Servers:** Add WebSocket `VMess`, `VLESS`, or `Trojan` links individually, edit fields through a visual modal editor, or import in bulk (non-WS configs are automatically filtered).
-- **Server GeoIP Lookup & Flags:** Inspect resolved IP and country per custom server and prepend country flag emojis in one click.
-- **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64 subscriptions, and Sing-box JSON `outbounds`), with automatic deduplication, 15-minute KV caching, and optional `?sublink=` query overrides.
+- **Custom Servers:** Add WebSocket `VMess`, `VLESS`, or `Trojan` links individually, edit fields through a visual modal editor, filter with live search, or import in bulk (non-WS configs are automatically filtered).
+- **Server GeoIP Lookup & Batch Auto-Flag:** Inspect resolved IP and country per custom server, view cached country badges, or auto-flag all unflagged servers in one click.
+- **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64, Sing-box JSON, and Xray 26+ flat / legacy JSON), optional custom labels, live search, automatic deduplication, 15-minute KV caching, and optional `?sublink=` overrides.
 
 ### 4. Network & Pools
 - **IP / CIDR / Domain Pool:** Supports single IPv4/IPv6 addresses, IPv4 CIDR, IPv6 CIDR (using `BigInt`), and clean domains with live pool statistics and popup bulk-add tools.
@@ -59,14 +61,20 @@ Create as many independent subscription endpoints as needed, each with its own U
 - Store and manage reusable **Cipher Suites (`cs`)** and **Final Masks (`fm`)** presets (preloaded with `Fragment v1` and `Fragment v2` defaults, live JSON validator, and Format/Minify tools) for Xray F&F clients such as **PattNG**, **PattN**, and **Throne**.
 
 ### 6. General & Security
-- **Zero-CDN Admin Panel:** Completely self-contained responsive web UI (mobile & desktop) with Dark/Light themes and no external CSS, JS, or font dependencies.
+- **Zero-CDN Mobile-First Admin Panel & Mini App UI:** Self-contained responsive UI with a **3-mode Theme Switcher** (**True Black AMOLED** default / **Midnight Blue** / **Light**), translucent Glassmorphic header, fixed 6-tab **Bottom Navigation Bar** & **Floating Save Bar** on mobile/Mini App, Bottom-Sheet modals, and zero external CSS, JS, or font dependencies.
 - **Security & Maintenance:** HMAC-SHA256 signed `HttpOnly` session cookies, customizable admin panel path, password update support, and one-click upstream subscription cache clearing.
 - **Backup & Restore:** Export/import JSON configuration files locally and manage up to 10 snapshots in Cloudflare KV (passwords excluded).
 - **GeoIP Provider Manager:** Configure a priority fallback chain of custom or free GeoIP APIs with live testing, custom JSON field mapping, 7-day KV caching, and subrequest-budget batching.
 
 ### 7. Quick Convert (Instant Server Converter)
 - Paste single or multiple links (`VMess`, `VLESS`, `Trojan`, `http/https` subscription URLs, Base64, Sing-box JSON, or Xray JSON) to automatically isolate tunnelable WebSocket servers, deduplicate entries, and auto-prefix country flags.
-- Convert instantly using default settings, any existing subscription preset, or per-conversion **Network & Pools** overrides, with Plain, Base64, and QR outputs both in bulk and per server.
+- Convert instantly using default settings, any existing subscription preset, per-conversion **Global / Custom / Direct** network overrides, or a **time-limited Managed Token**, with Plain, Base64, and QR outputs both in bulk and per server.
+
+### 8. Optional Telegram Bot & Mini App (24/7 Webhook)
+Disabled by default (zero overhead until enabled in **General & Security**):
+- **Full Management via Inline Keyboards:** Create/edit/toggle/duplicate/delete Subscriptions (with config file & offline 1-bit PNG QR export), manage **Custom Servers** (per-field UUID/Host/Path/SNI/TLS editor + GeoIP + Auto-Flag), **External Sub Links**, **IP/CIDR/Domain Pool** (filter + Dedupe), **Worker/Pages Domains**, **Global Ports**, **Proxy Token Manager** (timed tokens + Soft IP Limit), **KV Snapshots** (Create/Restore), JSON Backup export, and Update Checker — all protected by 2-step confirmation prompts on critical actions.
+- **Direct-Chat Quick Convert:** Paste any WS links or subscription URLs directly in chat to convert immediately using your permanently saved preset & settings (including live multi-server GeoIP, Base64, File & QR actions).
+- **Seamless Telegram Mini App:** Automatically registers the persistent **`Open Panel`** Chat Menu Button (`setChatMenuButton`), syncs Telegram's native top/bottom frame colors live with your Dark/Light theme (zero-CDN native WebView bridge), and supports optional **cryptographic HMAC-SHA256 passwordless auto-login** for Allowed Admin Chat IDs.
 
 ---
 
@@ -134,6 +142,22 @@ Create as many independent subscription endpoints as needed, each with its own U
 3. Add your WebSocket servers or external subscription URLs in **Sources**.
 4. Configure your Cloudflare IPs/CIDRs and domains in **Network & Pools**.
 5. Customize or create output links in **Subscriptions**, verify them with **Live Preview**, and click **Save Changes**.
+
+---
+
+## Development & Local Building (Modular `src/`)
+
+EdgeRelay's source code is organized modularly under `src/` (`config.js`, `utils.js`, `crypto.js`, `parsers.js`, `geoip.js`, `generator.js`, `proxy.js`, `admin-api.js`, `telegram*.js`, `index.js`, and pure unescaped HTML/CSS/JS under `src/ui/`). Prebuilt [`worker.js`](./worker.js) is kept committed at the repository root so direct Workers/Pages deployment works without any build step.
+
+To rebuild `worker.js` and `_worker.zip` after editing files in `src/` (requires only Python 3 standard library — no Node.js or `pip` needed):
+```bash
+python build.py
+```
+To losslessly unpack any `build.py`-generated `worker.js` back into `src/`:
+```bash
+python split_worker.py
+```
+Both `build.py` and `split_worker.py` are compatible with `auto-py-to-exe --onefile` for standalone Windows `.exe` usage.
 
 ---
 

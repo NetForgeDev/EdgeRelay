@@ -25,14 +25,16 @@ function tgParseCustomMeta(link) {
 function tgUpdateCustomField(link, field, value) {
     const s = cleanStr(link);
     const val = field === 'tls' ? !!value : cleanStr(value);
-    if (s.toLowerCase().startsWith('vmess://')) {
-        const o = JSON.parse(Base64.decode(s.slice(8)));
-        const map = { name: 'ps', addr: 'add', port: 'port', id: 'id', host: 'host', path: 'path', sni: 'sni' };
-        if (field === 'tls') o.tls = val ? 'tls' : '';
-        else if (field === 'port') o.port = parseInt(val, 10) || o.port;
-        else if (map[field]) o[map[field]] = val;
-        return 'vmess://' + Base64.encode(JSON.stringify(o));
-    }
+    try {
+        if (s.toLowerCase().startsWith('vmess://')) {
+            const o = JSON.parse(Base64.decode(s.slice(8)));
+            const map = { name: 'ps', addr: 'add', port: 'port', id: 'id', host: 'host', path: 'path', sni: 'sni' };
+            if (field === 'tls') o.tls = val ? 'tls' : '';
+            else if (field === 'port') o.port = parseInt(val, 10) || o.port;
+            else if (map[field]) o[map[field]] = val;
+            return 'vmess://' + Base64.encode(JSON.stringify(o));
+        }
+    } catch { return s; }
     if (!/^(vless|trojan):\/\//i.test(s)) return s;
     const m = tgParseCustomMeta(s);
     if (!m) return s;
@@ -51,11 +53,13 @@ function tgUpdateCustomField(link, field, value) {
 function tgRenameCustomLink(link, newName) {
     const s = cleanStr(link);
     const label = cleanStr(newName);
-    if (s.toLowerCase().startsWith('vmess://')) {
-        const o = JSON.parse(Base64.decode(s.slice(8)));
-        o.ps = label;
-        return 'vmess://' + Base64.encode(JSON.stringify(o));
-    }
+    try {
+        if (s.toLowerCase().startsWith('vmess://')) {
+            const o = JSON.parse(Base64.decode(s.slice(8)));
+            o.ps = label;
+            return 'vmess://' + Base64.encode(JSON.stringify(o));
+        }
+    } catch { return s; }
     const base = s.split('#')[0];
     return label ? `${base}#${encodeURIComponent(label)}` : base;
 }
@@ -438,13 +442,19 @@ async function handleManageCallback(cb, env, ctx, config) {
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return true;
     }
-    if (data === 'cs_flagall') {
+    if (data === 'cs_flagall' || data === 'cs_flagall_ok') {
         const targets = [];
         (config.customServers || []).forEach((raw, idx) => {
             const m = tgParseCustomMeta(raw);
             if (m?.addr && !startsWithFlagEmoji(m.name)) targets.push({ idx, raw, m, host: m.addr.replace(/[\[\]]/g, '') });
         });
         if (!targets.length) { await tgAnswer(token, cb.id, 'All servers already have flags!', true); return true; }
+        if (data === 'cs_flagall') {
+            const v = tgConfirmView(`🚩 Detect countries and prepend flag emojis to <b>${targets.length}</b> unflagged custom server(s)?`, '🚩 Yes, Auto Flag', 'cs_flagall_ok', 'cs:0');
+            await tgEdit(token, chatId, msgId, v.text, v.kb);
+            await tgAnswer(token, cb.id);
+            return true;
+        }
         await tgAnswer(token, cb.id, `Detecting countries for ${targets.length} server(s)...`);
         const geoMap = await lookupGeoBatch(env, ctx, targets.map(t => t.host), config, 34);
         let updated = 0;
@@ -581,6 +591,16 @@ async function handleManageCallback(cb, env, ctx, config) {
     if (data.startsWith('ip_del:')) {
         const [, idxStr, filter, pageStr] = data.split(':');
         const idx = parseInt(idxStr, 10);
+        const val = config.ipList?.[idx];
+        if (val === undefined) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        const v = tgConfirmView(`⚠️ Remove <code>${tgEscapeHtml(val)}</code> from IP / Domain Pool?`, '🗑 Yes, Delete', `ip_delok:${idx}:${filter || 'all'}:${pageStr || 0}`, `ip_v:${idx}:${filter || 'all'}:${pageStr || 0}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('ip_delok:')) {
+        const [, idxStr, filter, pageStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
         if (config.ipList?.[idx] !== undefined) {
             config.ipList.splice(idx, 1);
             config = await saveConfig(env, config);
@@ -591,6 +611,15 @@ async function handleManageCallback(cb, env, ctx, config) {
         return true;
     }
     if (data === 'ip_dedup') {
+        const all = config.ipList || [];
+        const dupCount = all.length - new Set(all.map(tgPoolNormalize).filter(Boolean)).size;
+        if (!dupCount) { await tgAnswer(token, cb.id, 'No duplicates found', true); return true; }
+        const v = tgConfirmView(`🧹 Remove <b>${dupCount}</b> duplicate entry(s) from the Global IP / Domain Pool?`, '🧹 Yes, Dedupe', 'ip_dedup_ok', 'ip:all:0');
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data === 'ip_dedup_ok') {
         const seen = new Set();
         const before = (config.ipList || []).length;
         config.ipList = (config.ipList || []).filter(item => {
@@ -624,6 +653,17 @@ async function handleManageCallback(cb, env, ctx, config) {
         return true;
     }
     if (data.startsWith('dom_del:')) {
+        const [, kind, idxStr, pageStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
+        const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
+        const dom = arr?.[idx];
+        if (!dom) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        const v = tgConfirmView(`⚠️ Remove ${kind === 'p' ? 'Pages' : 'Worker'} domain <code>${tgEscapeHtml(dom)}</code>?`, '🗑 Yes, Remove', `dom_delok:${kind}:${idx}:${pageStr || 0}`, `dom_l:${kind}:${pageStr || 0}`);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
+    if (data.startsWith('dom_delok:')) {
         const [, kind, idxStr, pageStr] = data.split(':');
         const idx = parseInt(idxStr, 10);
         const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;

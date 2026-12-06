@@ -11,11 +11,13 @@ async function handleWebSocketProxy(request, env) {
         let config = null;
         try { config = await getConfig(env, false, PROXY_CACHE_TTL); } catch {}
         if (config) {
+            const clientIp = request.headers.get('CF-Connecting-IP') || '';
             const checkAuth = async (cfg) => {
-                const hasSubAuth = (cfg.subscriptions || []).some(s => s.enabled !== false && (s.proxyAuthMode === 'custom' || s.proxyAuthMode === 'global'));
+                const hasManagedTok = (cfg.proxyTokens || []).some(t => cleanStr(t.token));
+                const hasSubAuth = hasManagedTok || (cfg.subscriptions || []).some(s => s.enabled !== false && ['token', 'custom', 'global'].includes(s.proxyAuthMode));
                 const mustVerify = !!cfg.enableProxyAuth || (hasSubAuth && firstSeg.length >= 21);
                 if (!mustVerify) return true;
-                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg));
+                return pathSegments.length >= 2 && (await verifyWsSegment(firstSeg, encodedTarget, cfg, clientIp));
             };
             let allowed = await checkAuth(config);
             if (!allowed && (Date.now() - lastForceRefresh >= FORCE_REFRESH_COOLDOWN)) {

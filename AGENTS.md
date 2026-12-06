@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v2.6.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.0.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -14,10 +14,10 @@ Source code is organized modularly under `src/` and compiled into a single self-
 - `src/config.js` — License header, constants (`APP_VERSION`, `GITHUB_REPO_URL`), `DEFAULT_CONFIG`, `DEFAULT_GEO_PROVIDERS`, `BASE_SUB_DEFAULTS`, normalization, `migrateLegacyConfig`, `getConfig`.
 - `src/utils.js` — `Base64`, IPv4/IPv6/CIDR helpers, `addressSelector`, `fetchWithTimeout`, version & URL helpers.
 - `src/crypto.js` — Admin HMAC-SHA256 cookie auth (`signHmac`, `createSessionCookie`, `isAuthenticated`), cryptographic Telegram Mini App `initData` HMAC-SHA256 verifier (`verifyTelegramInitData`, 24h replay window + allowlist), & Stealth Base62 proxy token (`bytesToBase62`, `base62ToBytes`, `hmacKeyCache`, `resolveWsPathPrefix`, `verifyWsSegment`).
-- `src/parsers.js` — `cleanParsedServer`, `decodeUriConfig`, `extractOutboundFromJson`, `parseConfigSource`.
+- `src/parsers.js` — `cleanParsedServer`, `decodeUriConfig`, `extractOutboundFromJson` (Sing-box JSON, Xray 25.9+/26+ flat VLESS/VMess/Trojan JSON, and legacy `vnext`/`servers` JSON), `parseConfigSource`.
 - `src/geoip.js` — Cloudflare DoH, GeoIP provider chain, `lookupGeoBatch` with 50-subrequest budget protection.
 - `src/generator.js` — Sing-box / Xray / F&F / ECH builders, `generateServerVariants`, `formatVariantsOutput`, `buildSubscriptionContent`, `handleSubscriptionRequest`.
-- `src/telegram.js` — Optional Telegram Bot & Mini App webhook engine (`handleTelegramWebhook`), offline 1-bit PNG QR encoder (`encodeQrPng` reusing `generateQrMatrix`), Dashboard, paginated Subscriptions manager (toggle/core/format/duplicate/delete/QR/file), direct chat Quick Convert, Proxy Auth, Tools, KV Snapshots, Fallback URL editor, and Bot API webhook + `setChatMenuButton` (`Open Panel`) helpers.
+- `src/telegram.js` — Optional Telegram Bot & Mini App webhook engine (`handleTelegramWebhook`), media-safe `tgEdit` fallback (`sendMessage` when editing document/photo/expired messages), DRY `tgConfirmView` 2-step confirmations across all destructive/critical actions, offline 1-bit PNG QR encoder (`encodeQrPng` reusing `generateQrMatrix`), Dashboard, paginated Subscriptions manager, persistent Quick Convert with live GeoIP lookup, Proxy Auth, Tools, KV Snapshots, Fallback URL editor, and Bot API webhook + `setChatMenuButton` (`Open Panel`) helpers.
 - `src/telegram-manage.js` — Paginated Telegram Bot CRUD managers for Input Sources (Custom Servers WS with full per-field editing [Name, UUID/Pass, Address, Port, Host, Path, SNI, TLS], raw link edit, GeoIP/Auto-Flag, delete + External Sub Links) and Network & Pools (IP/CIDR/Domain Pool with All/IPv4/IPv6/Dom filter & Dedupe, Worker/Pages Domains, and Global TLS/No-TLS Port toggle grid).
 - `src/telegram-sub-editor.js` — Full Telegram Bot Subscription Creator (`Sing-box Clean`, `Xray F&F`, `Xray Standard`) and 6-section interactive Subscription Profile Editor (Name/Path/Random Path, Sources, 6 Gen Modes, Extra Servers, Fragment/F&F + CS/FM presets, ECH+DNS presets & schema, TLS/FP/ALPN/Headers/PacketEncoding, Proxy Auth + token rotation, and Custom IP/Domain/Port overrides).
 - `src/proxy.js` — `handleWebSocketProxy` (pure `fetch()` WebSocket reverse proxy with 5-min `PROXY_CACHE_TTL` + 30s `FORCE_REFRESH_COOLDOWN`).
@@ -61,7 +61,7 @@ Requests are routed strictly in this order:
    - `tgRegisterWebhook` automatically sets Telegram's persistent `Open Panel` Chat Menu Button (`setChatMenuButton` web_app) and bot commands.
 4. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
    - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath` (no `/64` or `/raw` URL suffixes; each profile defines its own `coreType` and `outputFormat`). Optional `?sublink=` query param supported.
-   - Response headers ALWAYS include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url: GITHUB_REPO_URL`, and `Support-Url: GITHUB_REPO_URL` (mandatory attribution — do NOT make GitHub URL headers removable).
+   - Response headers include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url`, `Support-Url` (configurable globally + per-subscription overrides, default `GITHUB_REPO_URL`), and `Subscription-Userinfo: upload=0; download=0; total=0; expire=<unix_sec>` whenever an expiry is configured (on the subscription or its assigned Managed Token). Expired/disabled subscriptions return `403`.
 5. **Fallback Masquerade Website:** Any unmatched normal HTTP request is proxied to `config.defaultWebsite` (never affected by Proxy Access Token).
 
 ---
@@ -71,12 +71,13 @@ Requests are routed strictly in this order:
 - **Stealth Base62 Proxy Access Token (DPI-Resistant):**
   - Functions: `bytesToBase62`, `base62ToBytes`, `subScopeTagBytes`, `getWsHmacKey`, `computeWsHmac8`, `resolveWsPathPrefix`, `verifyWsSegment`.
   - Packet format: `[nonce (6B, byte0 != 0) || maskedScopeTag (2B XOR SHA256(nonce)[0..1]) || hmac8 (8B over nonce+scopeTag+encodedTarget) || randomPad (0..5B)]` → pure `[0-9A-Za-z]` Base62 (`21–29` chars). Zero fixed prefixes, zero dots, variable length.
-  - Supports 4 per-subscription modes: `inherit`, `disabled`, `global`, `custom` (disabling/deleting a custom-token sub revokes its links).
+  - Unified **Proxy Token Manager (`config.proxyTokens` + `config.defaultProxyTokenId`)**: single source of truth for ALL revocable & time-limited proxy tokens (`{ id, name, token, enabled, expiresAt, maxIps, note }`) across Global Auth (`★ Default`), Subscriptions (`inherit`/`disabled`/`token`), and Quick Convert — no separate Global Proxy Token field or duplicate Subscription Expiry field. Legacy `proxyAuthToken` auto-migrates to `id: '__global__'` (`scopeTag: [0, 0]`) and legacy per-sub `custom` tokens preserve exact `scopeTag` bytes. Supports optional RAM-only **Soft Edge IP Limit** (`maxIps`, 90s sliding window, 0 KV writes).
 - **Universal Config Parser:**
   - `extractOutboundFromJson` (Sing-box & Xray/V2Ray JSON, single outbound or array) + `parseConfigSource` (raw URIs, whole/per-line Base64, mixed lines, `http/https` subLinks). Strictly filters WebSocket (`ws`) configs and rejects `reality` / non-WS protocols.
 - **Address & Variant Engine:**
   - `addressSelector` (IPv4, IPv4 CIDR, IPv6, IPv6 CIDR via `BigInt`, domains).
   - `resolveSubResources` (supports Global or per-subscription Custom `ipPoolMode`, `domainsMode`, `portsMode`; Pages domains excluded from No-TLS).
+  - `generateServerVariants` supports independent 3-mode overrides (`global` / `custom` / `direct`) on `ipPoolMode`, `domainsMode` (`direct` = no Worker relay, keeps original Host/SNI/Path), and `portsMode` (`direct` = keeps original server port), enabling any combination (classic Relay, Clean CF IP + Ports without Worker relay, or pure Direct passthrough) while still applying Core formatting, Fragment/F&F, ECH+DNS, FP, ALPN, Headers, Packet Encoding & EarlyData.
   - `formatVariantsOutput`, `toSingboxOutbound` + `buildSingboxDnsBlock` (`modern` Sing-box 1.12–1.14+ typed DNS + `domain_resolver`, `legacy` 1.10–1.11, `outbound_only`), `buildXrayUriParams` + `toStandardUri` + `buildXrayEchValue` (Xray `ech=domain+dns`, Patterniha F&F `cs`/`fm`/`fp=unsafe`/`headerType=none`).
 - **GeoIP Provider Chain & 50-Subrequest Protection:**
   - `resolveHostToIp` (Cloudflare DoH JSON `A`/`AAAA`), `extractGeoResult` (auto-detects `country_code`/`countryCode`/`country`/`ip`/`flag` + custom dot-path mapping), `buildProviderUrl` (`{ip}` vs `{query}`), `queryGeoProvider` (`single_get`, `single_post`, `batch_countryis`, `batch_ipapi`), `lookupGeoBatch`.
@@ -91,7 +92,7 @@ Six top-level tabs:
 3. **Sources:** Custom Servers (WS) & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`, `↑`/`↓` reordering), optional custom labels for External Sub Links (`config.sublinkNames` map, shown cleanly on rows & in `#source-picker-modal` search/list), visual WS server editor, Bulk import, per-row GeoIP inspect + prepend flag, persistent country/flag badges hydrated on panel load via `cacheOnly` KV lookup (`hostGeoCache`), and batch **Auto Flag** (with confirm modal + skips servers already starting with a flag emoji `0x1F1E6–0x1F1FF`).
 4. **Network & Pools:** IP/CIDR/Domain Pool (live `All / IPv4 / IPv6 / Domains` filter preserving hidden items & order), `Sep: ,` / `Sep: ↵` toggle, `Expand/Collapse`, `+ Add` modal (with optional duplicate skip), interactive **Duplicate Manager (`Dups` → `#dedupe-modal`)** across all 9 global & override pools, Worker/Pages domains, compact port grids, interactive ALPN/FP toggle chips.
 5. **F&F Presets:** Cipher Suites (`cs`) & Final Masks (`fm`) library (collapsible > 4 items, `Fragment v1` & `v2` defaults, live JSON validator + Format/Minify).
-6. **General & Security:** Fallback Masquerade URL, randomizable Admin Panel Path, password change, Proxy Access Token (`Require` toggle + `Rotate`/`Copy`), 6-tile live System Overview, Clear Sub Cache + Update Checker, **Telegram Bot & Mini App (Optional)** (Enable toggle, Bot Token, Allowed Chat IDs, randomizable Webhook Path, rotatable Secret Token, `Save & Set Webhook`, `Remove Webhook`, `Check Status`), **GeoIP API Providers** (priority `↑`/`↓`, live `Test`, `Clear Geo Cache`, `Reset Defaults`), and **Backup & Restore** (local JSON Export/Import + up to 10 KV Snapshots).
+6. **General & Security:** Fallback Masquerade URL, global Subscription Website & Support URLs, randomizable Admin Panel Path, password change, Global Proxy Access Token, 6-tile live System Overview, Clear Sub Cache + Update Checker, **Unified Proxy Token Manager** (Search + All/Active/Expiring/Expired/Disabled filters, Create/Edit/Extend `+7d/+30d`/Rotate/Soft IP Limit/Delete — shared across Subscriptions & Quick Convert), **Telegram Bot & Mini App (Optional)**, **GeoIP API Providers**, and **Backup & Restore**.
 
 Other built-in UI components:
 - **Pure-SVG Offline QR Engine** (`generateQrSvg`, ISO/IEC 18004 Versions 1–40, PNG & SVG download).
@@ -109,7 +110,7 @@ Other built-in UI components:
 4. **Schema Compatibility:** Any new config/subscription/provider field MUST be added to `DEFAULT_CONFIG`/`BASE_SUB_DEFAULTS`, normalized in `normalizeSubscription`/`normalizeGeoProvider`/`migrateLegacyConfig`, and included in `buildComparableSnapshot` if editable in UI.
 5. **Mobile & Cross-Browser Safety:** Preserve `overflow-x: clip`, `minmax(0, 1fr)`, `min-width: 0`, and `@media (max-width: 600px)` rules (`.item-row`, `.backup-row`, `.qc-item` — always place `@media` overrides *after* base `flex: 1 1 220px` rules so column flex-basis does not create vertical gaps). NEVER use `<linearGradient id="...">` inside inline HTML `<svg>` elements inside `.hidden` containers (WebKit bug — keep gradients on CSS `.auth-logo`/`.brand-icon`). Keep `<title>EdgeRelay</title>`.
 6. **Cloudflare Free-Tier Safety:** Never add per-connection KV reads/writes in `handleWebSocketProxy`; keep batch operations safely under the **50 subrequest/invocation** limit via client-side chunking (15 items/chunk) and consolidated KV maps.
-7. **Always Preserve Attribution:** Keep `Profile-Web-Page-Url` and `Support-Url` headers pointing to `GITHUB_REPO_URL` and keep the AGPL-3.0 header.
+7. **Always Preserve Attribution:** Keep `GITHUB_REPO_URL` as the default fallback for `Profile-Web-Page-Url` and `Support-Url`, and keep the AGPL-3.0 header.
 8. **Keep `AGENTS.md` Synchronized:** Whenever routes, KV keys, UI architecture, version milestones, or critical constraints change, update `AGENTS.md` alongside the code changes.
 
 ---

@@ -276,12 +276,30 @@ function toStandardUri(v) {
 async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
     const variants = [];
     const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
-    const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
-    let rawPath = `${addr}:${parsedServer.port}`;
-    if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
-    const encodedRawPath = Base64.encode(rawPath);
-    const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
-    const finalPath = `/${pathPrefix}/${encodedRawPath}`;
+    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
+    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
+
+    const isDirectIp = sub.ipPoolMode === 'direct';
+    const isDirectDomain = sub.domainsMode === 'direct';
+    const isDirectPort = sub.portsMode === 'direct';
+
+    const origServer = cleanStr(parsedServer.add) || cleanStr(parsedServer.host);
+    const origTls = ['tls', true, '1', 1].includes(parsedServer.tls) || cleanStr(parsedServer.security).toLowerCase() === 'tls';
+    const origPort = parseInt(parsedServer.port, 10) || (origTls ? 443 : 80);
+    const origHost = cleanStr(parsedServer.host);
+    const origSni = cleanStr(parsedServer.sni) || origHost || origServer;
+    const origPathRaw = cleanStr(parsedServer.path);
+    const origPath = origPathRaw ? (origPathRaw.startsWith('/') ? origPathRaw : '/' + origPathRaw) : '/';
+
+    let finalPath = origPath;
+    if (!isDirectDomain) {
+        const addr = parsedServer.host || parsedServer.sni || parsedServer.add;
+        let rawPath = `${addr}:${parsedServer.port}`;
+        if (parsedServer.path && parsedServer.path !== '/') rawPath += `/${parsedServer.path.replace(/^\//, '')}`;
+        const encodedRawPath = Base64.encode(rawPath);
+        const pathPrefix = await resolveWsPathPrefix(sub, config, encodedRawPath);
+        finalPath = `/${pathPrefix}/${encodedRawPath}`;
+    }
 
     const useCustomDomains = sub.domainsMode === 'custom';
     const rawWorkerDomains = useCustomDomains ? (sub.customDomainsWorker || []) : (config.domainsWorker || []);
@@ -298,12 +316,22 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const tlsDomains = [...workerDomains, ...rawPagesDomains];
     const randomSni = () => tlsDomains.length ? tlsDomains[Math.floor(Math.random() * tlsDomains.length)] : urlHostname;
     const randomDomain = () => domainList.length ? domainList[Math.floor(Math.random() * domainList.length)] : null;
-    const uuid = serverType === 'trojan' ? parsedServer.password : parsedServer.id;
 
     const activeTlsPorts = sub.portsMode === 'custom' && sub.customPortsTLS?.length ? sub.customPortsTLS : config.portListTLS;
     const activeNoTlsPorts = sub.portsMode === 'custom' && sub.customPortsNoTLS?.length ? sub.customPortsNoTLS : config.portListNoTLS;
     const tlsPorts = activeTlsPorts?.length ? activeTlsPorts : [443];
     const noTlsPorts = activeNoTlsPorts?.length ? activeNoTlsPorts : [80];
+    const pickPort = (tls) => isDirectPort ? origPort : (tls ? tlsPorts[Math.floor(Math.random() * tlsPorts.length)] : noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)]);
+
+    const pickRouting = (tls) => {
+        if (isDirectDomain) return { host: origHost, sni: tls ? origSni : '', rawSni: true };
+        if (tls) {
+            const d = randomSni();
+            return { host: d, sni: sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, rawSni: false };
+        }
+        const h = randomHostNoTls();
+        return h ? { host: h, sni: '', rawSni: false } : null;
+    };
 
     const activeModes = Array.isArray(sub.genModes) ? sub.genModes : [];
     const gen = {
@@ -311,18 +339,20 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
         ipv6Tls: activeModes.includes('ipv6_tls'), ipv6NoTls: activeModes.includes('ipv6_notls'),
         domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
     };
-    const getFullName = (s) => `${prefix ? `${prefix}${baseName ? ' ' : ''}` : ''}${baseName} ${s}`.trim();
 
-    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled, customSni, customHost) => {
+    const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled) => {
+        const route = pickRouting(tlsEnabled);
+        if (!route || !serverAddr) return;
+        const dirPrefix = isDirectDomain ? 'Direct-' : '';
         variants.push(buildServerDescriptor({
             serverType,
-            tag: getFullName(tagSuffix),
+            tag: getFullName(`[${dirPrefix}${tagSuffix}]`),
             server: serverAddr,
             port: portNum,
             uuidOrPassword: uuid,
             tlsEnabled,
-            sni: tlsEnabled ? randomizeCase(customSni) : '',
-            host: customHost,
+            sni: tlsEnabled ? (route.rawSni ? route.sni : randomizeCase(route.sni)) : '',
+            host: route.host,
             path: finalPath,
             fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
             alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
@@ -343,40 +373,32 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
         }));
     };
 
-    if (gen.ipTls && ipv4List.length) {
-        const d = randomSni();
-        addVariant('[TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    if (gen.ipNoTls && ipv4List.length) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-IPv4]', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-    if (gen.ipv6Tls && ipv6List.length) {
-        const d = randomSni();
-        addVariant('[TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    if (gen.ipv6NoTls && ipv6List.length) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-IPv6]', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
-    }
-    const domTls = randomDomain();
-    if (gen.domainTls && domTls) {
-        const d = randomSni();
-        addVariant('[TLS-Domain]', domTls, tlsPorts[Math.floor(Math.random() * tlsPorts.length)], true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-    }
-    const domNoTls = randomDomain();
-    if (gen.domainNoTls && domNoTls) {
-        const h = randomHostNoTls();
-        if (h) addVariant('[No-TLS-Domain]', domNoTls, noTlsPorts[Math.floor(Math.random() * noTlsPorts.length)], false, '', h);
+    if (isDirectIp) {
+        if (origServer) {
+            if (isDirectDomain) {
+                addVariant(origTls ? 'TLS' : 'No-TLS', origServer, pickPort(origTls), origTls);
+            } else {
+                const wantTls = gen.ipTls || gen.ipv6Tls || gen.domainTls;
+                const wantNoTls = gen.ipNoTls || gen.ipv6NoTls || gen.domainNoTls;
+                if (wantTls || !wantNoTls) addVariant('TLS-OrigIP', origServer, pickPort(true), true);
+                if (wantNoTls) addVariant('No-TLS-OrigIP', origServer, pickPort(false), false);
+            }
+        }
+    } else {
+        if (gen.ipTls && ipv4List.length) addVariant('TLS-IPv4', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), pickPort(true), true);
+        if (gen.ipNoTls && ipv4List.length) addVariant('No-TLS-IPv4', addressSelector.select(ipv4List[Math.floor(Math.random() * ipv4List.length)]), pickPort(false), false);
+        if (gen.ipv6Tls && ipv6List.length) addVariant('TLS-IPv6', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), pickPort(true), true);
+        if (gen.ipv6NoTls && ipv6List.length) addVariant('No-TLS-IPv6', addressSelector.select(ipv6List[Math.floor(Math.random() * ipv6List.length)]), pickPort(false), false);
+        const domTls = randomDomain();
+        if (gen.domainTls && domTls) addVariant('TLS-Domain', domTls, pickPort(true), true);
+        const domNoTls = randomDomain();
+        if (gen.domainNoTls && domNoTls) addVariant('No-TLS-Domain', domNoTls, pickPort(false), false);
     }
 
     if (sub.extraServers) {
         for (const line of sub.extraServers.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)) {
             const parsed = parseServerAddressAndPort(line);
-            if (parsed) {
-                const d = randomSni();
-                addVariant(`[Extra-${formatShortAddress(parsed.addr)}]`, parsed.addr, parsed.port, true, sub.randomizeSniPrefix ? randomizeSubdomain(d) : d, d);
-            }
+            if (parsed) addVariant(`Extra-${formatShortAddress(parsed.addr)}`, parsed.addr, parsed.port, true);
         }
     }
     return variants;
@@ -501,7 +523,27 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
     };
 }
 
+function resolveSubscriptionExpiry(sub, config) {
+    const linkedTok = resolveActiveToken(sub, config);
+    const effectiveExpiresAt = linkedTok?.expiresAt > 0 ? linkedTok.expiresAt : 0;
+    const tokenDisabled = !!(linkedTok && linkedTok.enabled === false);
+    const expired = effectiveExpiresAt > 0 && Date.now() > effectiveExpiresAt;
+    return { linkedTok, effectiveExpiresAt, tokenDisabled, expired };
+}
+
 async function handleSubscriptionRequest(request, env, ctx, config, sub) {
+    const { effectiveExpiresAt, tokenDisabled, expired } = resolveSubscriptionExpiry(sub, config);
+    const headers = {
+        'Profile-Web-Page-Url': cleanStr(sub.profileWebPageUrl) || cleanStr(config.profileWebPageUrl) || GITHUB_REPO_URL,
+        'Support-Url': cleanStr(sub.supportUrl) || cleanStr(config.supportUrl) || GITHUB_REPO_URL
+    };
+    if (effectiveExpiresAt > 0) {
+        headers['Subscription-Userinfo'] = `upload=0; download=0; total=0; expire=${Math.floor(effectiveExpiresAt / 1000)}`;
+    }
+    if (tokenDisabled || expired) {
+        return new Response(expired ? 'Subscription expired' : 'Subscription access token disabled', { status: 403, headers });
+    }
+
     const { output, contentType } = await buildSubscriptionContent(request, env, ctx, config, sub);
     const profileName = cleanStr(sub.name) || 'EdgeRelay';
     const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
@@ -509,11 +551,10 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
         || 'subscription';
     return new Response(output, {
         headers: {
+            ...headers,
             'Content-Type': contentType,
             'Profile-Title': 'base64:' + Base64.encode(profileName),
-            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`,
-            'Profile-Web-Page-Url': GITHUB_REPO_URL,
-            'Support-Url': GITHUB_REPO_URL
+            'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`
         }
     });
 }
@@ -565,8 +606,14 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     }
 
     const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, optSub);
+    const pickOriginHost = (p) => {
+        const add = cleanStr(p.add), host = cleanStr(p.host) || cleanStr(p.sni);
+        const isCfIp = /^(104\.(1[6-9]|2[0-9]|3[01])\.|172\.(6[4-9]|7[01])\.|162\.15[89]\.|188\.114\.|198\.41\.)/.test(add);
+        if (add && (!host || (isIpOrCidr(add) && !isCfIp))) return add;
+        return host || add;
+    };
     const autoFlag = options?.autoFlag !== false;
-    const originHosts = tunnelable.map(item => cleanStr(item.parsed.add) || cleanStr(item.parsed.host));
+    const originHosts = tunnelable.map(item => pickOriginHost(item.parsed));
     const pendingGeoSet = new Set();
     const geoBudget = Math.max(8, 38 - uniqueSubLinks.length);
     const geoMap = autoFlag && tunnelable.length ? await lookupGeoBatch(env, ctx, originHosts, config, geoBudget, pendingGeoSet) : {};
@@ -576,7 +623,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     let counter = 1;
     for (const item of tunnelable) {
         const { parsed, type } = item;
-        const originHost = cleanStr(parsed.add) || cleanStr(parsed.host);
+        const originHost = pickOriginHost(parsed);
         const geo = geoMap[originHost.replace(/[\[\]]/g, '')] || null;
         const rawName = (type === 'vmess' ? parsed.ps : (parsed.name || parsed.password)) || '';
         const flagPrefix = (autoFlag && geo?.flag && !startsWithFlagEmoji(rawName)) ? `${geo.flag} ` : '';
@@ -586,7 +633,8 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
 
         const variants = await generateServerVariants(parsed, type, optSub, ipv4List, ipv6List, domainList, config, '', urlHostname, fnfCsValue, fnfFmValue);
         if (variants.length) {
-            variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost }); });
+            const srvIdx = counter;
+            variants.forEach(v => { allVariants.push(v); variantMeta.push({ geo, originHost, serverIndex: srvIdx, baseName: rawName }); });
             counter++;
         }
     }
@@ -596,7 +644,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     const items = allVariants.map((v, i) => {
         const uri = toStandardUri(v);
         const plain = isSingbox ? JSON.stringify(toSingboxOutbound(v, hasDnsBlock), null, 2) : uri;
-        return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, geo: variantMeta[i].geo };
+        return { tag: v.tag, protocol: v.serverType, server: v.server, port: v.port, tls: v.tlsEnabled, plain, base64: Base64.encode(plain), uri, originHost: variantMeta[i].originHost, serverIndex: variantMeta[i].serverIndex, baseName: variantMeta[i].baseName, geo: variantMeta[i].geo };
     });
 
     return {

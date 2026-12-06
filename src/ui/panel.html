@@ -175,8 +175,23 @@
                             <label class="field-label">ECH DNS (optional)</label>
                             <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
                         </div>
+                        <div id="qc-proxy-mode-field" class="field" style="margin:0;">
+                            <label class="field-label">Proxy Access Token</label>
+                            <select id="qc-proxyAuthMode">
+                                <option value="inherit">Default (★ Default Token if Global Auth ON)</option>
+                                <option value="disabled">Open (No Token)</option>
+                                <option value="token">Managed Token (Timed / Revocable)</option>
+                            </select>
+                        </div>
+                        <div id="qc-proxy-token-wrap" class="field hidden" style="margin:0;">
+                            <label class="field-label">Select Managed Token</label>
+                            <div class="input-group">
+                                <select id="qc-proxyTokenId"></select>
+                                <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'qc')">+ New</button>
+                            </div>
+                        </div>
                     </div>
-                    <div class="field" style="margin: 10px 0 8px;">
+                    <div id="qc-genmodes-wrap" class="field" style="margin: 10px 0 8px;">
                         <label class="field-label">Generation Modes</label>
                         <div class="check-grid" id="qc-genModes">
                             <label class="check-pill"><input type="checkbox" value="ip_tls" checked> IPv4 TLS</label>
@@ -197,7 +212,7 @@
                         <label class="switch"><input type="checkbox" id="qc-randomizeHeaders" checked> <span>Random DPI Headers</span></label>
                         <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicates</span></label>
                     </div>
-                    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                    <div id="qc-relay-pools-wrap" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
                         <div class="modal-section-title" style="margin-bottom: 8px;">Network &amp; Pools Override</div>
                         <div class="grid-2" style="gap: 10px 14px;">
                             <div class="field" style="margin:0;">
@@ -212,6 +227,7 @@
                                 <select id="qc-ipPoolMode">
                                     <option value="global">Use Global IP Pool (Random)</option>
                                     <option value="custom">Custom List for Quick Convert</option>
+                                    <option value="direct">Original Server Address (No IP Override)</option>
                                 </select>
                                 <div id="qc-custom-ip-wrap" class="hidden" style="margin-top:6px;">
                                     <textarea id="qc-customIpList" class="mono sub-pool-box" rows="3" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
@@ -224,8 +240,9 @@
                                     <button id="qc-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains', 'qc')">Copy Global</button>
                                 </div>
                                 <select id="qc-domainsMode">
-                                    <option value="global">Use Global CF Domains (Random)</option>
-                                    <option value="custom">Custom Domains for Quick Convert</option>
+                                    <option value="global">Use Global CF Domains (Worker Relay)</option>
+                                    <option value="custom">Custom Domains (Worker Relay)</option>
+                                    <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
                                 </select>
                                 <div id="qc-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px; gap:8px;">
                                     <div class="field" style="margin:0;">
@@ -257,6 +274,7 @@
                             <select id="qc-portsMode">
                                 <option value="global">Use Global Ports (Random)</option>
                                 <option value="custom">Custom Ports for Quick Convert</option>
+                                <option value="direct">Original Server Port (No Port Override)</option>
                             </select>
                             <div id="qc-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px; gap:10px 14px;">
                                 <div class="field" style="margin:0;">
@@ -492,6 +510,16 @@
                         <label class="field-label" for="cfg-defaultWebsite">Fallback Website URL (Masquerade)</label>
                         <input type="text" id="cfg-defaultWebsite" placeholder="https://www.w3schools.com">
                     </div>
+                    <div class="grid-2" style="gap: 10px 14px; margin-bottom: 14px;">
+                        <div class="field" style="margin:0;">
+                            <label class="field-label" for="cfg-profileWebPageUrl">Subscription Website URL (Default)</label>
+                            <input type="text" id="cfg-profileWebPageUrl" placeholder="https://github.com/NetForgeDev/EdgeRelay">
+                        </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label" for="cfg-supportUrl">Subscription Support URL (Default)</label>
+                            <input type="text" id="cfg-supportUrl" placeholder="https://github.com/NetForgeDev/EdgeRelay">
+                        </div>
+                    </div>
                     <div class="field">
                         <label class="field-label" for="cfg-adminPath">Admin Panel Path</label>
                         <div class="input-group">
@@ -508,16 +536,8 @@
                         <input type="password" id="cfg-newPassword" placeholder="Enter new password...">
                     </div>
                     <div class="field" style="padding-top: 10px; border-top: 1px dashed var(--border);">
-                        <div style="margin-bottom: 10px;">
-                            <label class="switch"><input type="checkbox" id="cfg-enableProxyAuth"> <span>Require Proxy Access Token (Revocable WS Links)</span></label>
-                        </div>
-                        <label class="field-label" for="cfg-proxyAuthToken">Global Proxy Secret Token</label>
-                        <div class="input-group">
-                            <input type="text" id="cfg-proxyAuthToken" class="mono" placeholder="Click Rotate to generate...">
-                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('global')">Rotate</button>
-                            <button class="btn btn-sm" type="button" onclick="copyText(document.getElementById('cfg-proxyAuthToken').value)">Copy</button>
-                        </div>
-                        <div class="hint">Rotating this token invalidates old servers using the Global Token (~30s cache TTL). Normal HTTP visits still load the Fallback Website.</div>
+                        <label class="switch"><input type="checkbox" id="cfg-enableProxyAuth"> <span>Require Proxy Access Token Globally (Revocable WS Links)</span></label>
+                        <div class="hint">When enabled, all WS relay links require a valid token from <strong>Proxy Token Manager</strong> below (uses the <strong>★ Default</strong> token unless overridden). Normal HTTP visits still load the Fallback Website.</div>
                     </div>
                 </div>
 
@@ -538,6 +558,27 @@
                     </div>
                 </div>
             </div>
+            <div class="card" style="margin-top: 18px;">
+                <div class="card-header">
+                    <div>
+                        <h3 class="card-title">Proxy Token Manager (Subscriptions &amp; Quick Convert)</h3>
+                        <div class="card-subtitle">Unified revocable &amp; time-limited tokens for both Subscription profiles and Quick Convert. Only tiny ~150B token records are stored in KV (zero converted servers stored).</div>
+                    </div>
+                    <div class="backup-tools">
+                        <input type="search" id="tok-search-input" class="backup-name-input" placeholder="Search tokens...">
+                        <button class="btn btn-primary btn-sm" type="button" onclick="openTokenModal(-1)">+ New Token</button>
+                    </div>
+                </div>
+                <div class="filter-bar" id="tok-filter-bar">
+                    <button type="button" class="filter-pill active" data-filter="all" onclick="setTokenFilter('all')">All</button>
+                    <button type="button" class="filter-pill" data-filter="active" onclick="setTokenFilter('active')">Active</button>
+                    <button type="button" class="filter-pill" data-filter="expiring" onclick="setTokenFilter('expiring')">Expiring (&le;3d)</button>
+                    <button type="button" class="filter-pill" data-filter="expired" onclick="setTokenFilter('expired')">Expired</button>
+                    <button type="button" class="filter-pill" data-filter="disabled" onclick="setTokenFilter('disabled')">Disabled</button>
+                </div>
+                <div id="tokens-list" class="list-stack"></div>
+            </div>
+
             <div class="card" style="margin-top: 18px;">
                 <div class="card-header">
                     <div>
@@ -704,25 +745,34 @@
                         </select>
                     </div>
                 </div>
-                <div class="grid-2" style="margin-top: 8px; align-items: end;">
-                    <div class="field">
+                <div id="sm-proxy-auth-row" class="grid-2" style="margin-top: 8px; align-items: end;">
+                    <div id="sm-proxy-mode-field" class="field">
                         <label class="field-label">Proxy Access Token</label>
                         <select id="sm-proxyAuthMode">
-                            <option value="inherit">Inherit Global Setting</option>
-                            <option value="disabled">Disabled (Open — when Global Auth is off)</option>
-                            <option value="global">Use Global Proxy Token</option>
-                            <option value="custom">Custom Token for this Subscription</option>
+                            <option value="inherit">Default (★ Default Token if Global Auth ON)</option>
+                            <option value="disabled">Open (No Token — when Global Auth is OFF)</option>
+                            <option value="token">Managed Token (Token Manager — Expiry &amp; IP Limit)</option>
                         </select>
                     </div>
                     <div id="sm-proxy-token-wrap" class="field hidden">
-                        <label class="field-label">Custom Subscription Token</label>
+                        <label class="field-label">Select Managed Token</label>
                         <div class="input-group">
-                            <input type="text" id="sm-proxyAuthToken" class="mono" placeholder="Click Rotate...">
-                            <button class="btn btn-sm btn-soft" type="button" onclick="rotateProxyToken('sub')">Rotate</button>
+                            <select id="sm-proxyTokenId"></select>
+                            <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'sm')">+ New</button>
                         </div>
                     </div>
                 </div>
-                <div style="margin-top: 6px;">
+                <div class="grid-2" style="margin-top: 8px;">
+                    <div class="field">
+                        <label class="field-label">Website URL Override (optional)</label>
+                        <input type="text" id="sm-profileWebPageUrl" placeholder="Leave blank for global default">
+                    </div>
+                    <div class="field">
+                        <label class="field-label">Support URL Override (optional)</label>
+                        <input type="text" id="sm-supportUrl" placeholder="Leave blank for global default">
+                    </div>
+                </div>
+                <div style="margin-top: 8px;">
                     <label class="switch"><input type="checkbox" id="sm-enabled"> <span>Subscription Enabled</span></label>
                 </div>
             </div>
@@ -745,6 +795,7 @@
                         </div>
                     </div>
                 </div>
+                <div id="sm-genmodes-wrap">
                 <label class="field-label">Generation Modes</label>
                 <div class="check-grid" id="sm-genModes" style="margin-bottom: 10px;">
                     <label class="check-pill"><input type="checkbox" value="ip_tls"> IPv4 TLS</label>
@@ -753,6 +804,7 @@
                     <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
                     <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
                     <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                </div>
                 </div>
                 <div class="field">
                     <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
@@ -887,7 +939,7 @@
                 </div>
             </div>
 
-            <div class="modal-section">
+            <div id="sm-section-pools" class="modal-section">
                 <div class="modal-section-title">6. Network &amp; Pools Override</div>
                 <div class="field">
                     <div class="divider-row" style="margin-bottom:4px;">
@@ -901,6 +953,7 @@
                     <select id="sm-ipPoolMode">
                         <option value="global">Use Global IP / CIDR / Domain Pool (Random)</option>
                         <option value="custom">Custom List for this Subscription</option>
+                        <option value="direct">Original Server Address (No IP Override)</option>
                     </select>
                     <div id="sm-custom-ip-wrap" class="hidden" style="margin-top:6px;">
                         <textarea id="sm-customIpList" class="mono sub-pool-box" rows="4" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
@@ -914,8 +967,9 @@
                         <button id="sm-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains')">Copy Global</button>
                     </div>
                     <select id="sm-domainsMode">
-                        <option value="global">Use Global Cloudflare Domains (Random)</option>
-                        <option value="custom">Custom Domains for this Subscription</option>
+                        <option value="global">Use Global Cloudflare Domains (Worker Relay)</option>
+                        <option value="custom">Custom Domains (Worker Relay)</option>
+                        <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
                     </select>
                     <div id="sm-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px;">
                         <div class="field">
@@ -946,6 +1000,7 @@
                     <select id="sm-portsMode">
                         <option value="global">Use Global Ports (Random)</option>
                         <option value="custom">Custom Ports for this Subscription</option>
+                        <option value="direct">Original Server Port (No Port Override)</option>
                     </select>
                     <div id="sm-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px;">
                         <div class="field">
@@ -1346,6 +1401,66 @@
         <div class="modal-footer">
             <button class="btn" type="button" onclick="closeModal('dedupe-modal')">Cancel</button>
             <button id="dedupe-apply-btn" class="btn btn-danger" style="background: var(--danger); color: #fff;" type="button" onclick="applyDedupeSelection()">Delete Selected (0)</button>
+        </div>
+    </div>
+</div>
+
+<!-- Proxy Token Modal -->
+<div id="token-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog narrow">
+        <div class="modal-header">
+            <h3 id="tm-title">New Proxy Token</h3>
+            <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('token-modal')">&#10005;</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label class="field-label" for="tm-name">Token Name / User Label</label>
+                <input type="text" id="tm-name" placeholder="e.g. Ali VIP (30d)">
+            </div>
+            <div class="field">
+                <label class="field-label" for="tm-token">Secret Token</label>
+                <div class="input-group">
+                    <input type="text" id="tm-token" class="mono" placeholder="Auto-generated...">
+                    <button class="btn btn-sm btn-soft" type="button" onclick="document.getElementById('tm-token').value = generateSecureToken(22)">Rotate</button>
+                    <button class="btn btn-sm" type="button" onclick="copyText(document.getElementById('tm-token').value)">Copy</button>
+                </div>
+            </div>
+            <div class="grid-2">
+                <div class="field">
+                    <label class="field-label" for="tm-expiresPreset">Quick Expiry</label>
+                    <select id="tm-expiresPreset">
+                        <option value="keep">-- Select Duration --</option>
+                        <option value="0">Unlimited (Never Expires)</option>
+                        <option value="1">1 Day</option>
+                        <option value="7">7 Days</option>
+                        <option value="30">30 Days</option>
+                        <option value="90">90 Days</option>
+                        <option value="365">1 Year</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label class="field-label" for="tm-expiresAt">Exact Expiry Date/Time</label>
+                    <input type="datetime-local" id="tm-expiresAt" class="mono">
+                </div>
+            </div>
+            <div class="grid-2" style="margin-top: 8px; align-items: end;">
+                <div class="field">
+                    <label class="field-label" for="tm-maxIps">Soft Max IPs (0 = Unlimited)</label>
+                    <input type="text" id="tm-maxIps" class="mono" placeholder="0">
+                    <div class="hint">Per-edge RAM soft limit (90s window, 0 KV writes).</div>
+                </div>
+                <div class="field" style="padding-bottom: 18px;">
+                    <label class="switch"><input type="checkbox" id="tm-enabled" checked> <span>Token Enabled</span></label>
+                </div>
+            </div>
+            <div class="field" style="margin-top: 8px;">
+                <label class="field-label" for="tm-note">Note (optional)</label>
+                <input type="text" id="tm-note" placeholder="e.g. Sent via Quick Convert">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn" type="button" onclick="closeModal('token-modal')">Cancel</button>
+            <button class="btn btn-primary" type="button" onclick="saveTokenModal()">Apply Token</button>
         </div>
     </div>
 </div>
