@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.0.0';
+const APP_VERSION = 'v3.1.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -20,6 +20,8 @@ const BASE_SUB_DEFAULTS = {
     supportUrl: '',
     includeCustomServers: true,
     includeSubLinks: true,
+    dedupeServers: true,
+    subPrefixMode: 'index',
     genModes: ['ip_tls'],
     extraServers: '',
     fragmentMode: 'none',
@@ -134,6 +136,7 @@ const DEFAULT_CONFIG = {
     domainsPages: [],
     defaultSublink: [],
     sublinkNames: {},
+    sublinkDedupe: {},
     customServers: [],
     alpnList: ['http/1.1', 'h2', 'h3'],
     fpList: ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'],
@@ -235,6 +238,8 @@ function normalizeSubscription(sub) {
         supportUrl: cleanStr(sub.supportUrl),
         includeCustomServers: sub.includeCustomServers !== false,
         includeSubLinks: sub.includeSubLinks !== false,
+        dedupeServers: sub.dedupeServers !== false,
+        subPrefixMode: sub.subPrefixMode === 'name' ? 'name' : 'index',
         genModes: Array.isArray(sub.genModes) && sub.genModes.length ? sub.genModes : ['ip_tls'],
         extraServers: sub.extraServers || '',
         fragmentMode,
@@ -307,6 +312,10 @@ function migrateLegacyConfig(config) {
     }
     if (!config.sublinkNames || typeof config.sublinkNames !== 'object' || Array.isArray(config.sublinkNames)) {
         config.sublinkNames = {};
+        changed = true;
+    }
+    if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object' || Array.isArray(config.sublinkDedupe)) {
+        config.sublinkDedupe = {};
         changed = true;
     }
     if (!Array.isArray(config.fmPresets)) {

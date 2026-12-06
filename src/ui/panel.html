@@ -187,6 +187,7 @@
                             <label class="field-label">Select Managed Token</label>
                             <div class="input-group">
                                 <select id="qc-proxyTokenId"></select>
+                                <button id="qc-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('qc')">Edit</button>
                                 <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'qc')">+ New</button>
                             </div>
                         </div>
@@ -758,6 +759,7 @@
                         <label class="field-label">Select Managed Token</label>
                         <div class="input-group">
                             <select id="sm-proxyTokenId"></select>
+                            <button id="sm-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('sm')">Edit</button>
                             <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'sm')">+ New</button>
                         </div>
                     </div>
@@ -793,6 +795,18 @@
                             <span id="sm-sublink-pick-label" class="badge badge-neutral">All</span>
                             <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('sublink')">Select...</button>
                         </div>
+                    </div>
+                </div>
+                <div class="grid-2" style="margin-bottom: 10px; align-items: end;">
+                    <div class="field" style="margin:0;">
+                        <label class="field-label">External Sub Prefix</label>
+                        <select id="sm-subPrefixMode">
+                            <option value="index">Sub Number (&#128279; [1/1])</option>
+                            <option value="name">Sub Link Name (&#128279; [SubName/1])</option>
+                        </select>
+                    </div>
+                    <div class="field" style="margin:0; padding-bottom: 6px;">
+                        <label class="switch"><input type="checkbox" id="sm-dedupeServers" checked> <span>Smart Remove Duplicates</span></label>
                     </div>
                 </div>
                 <div id="sm-genmodes-wrap">
@@ -1289,18 +1303,25 @@
     </div>
 </div>
 
-<!-- Sublink Name Modal -->
+<!-- Sublink Options Modal -->
 <div id="sublink-name-modal" class="modal-backdrop hidden">
     <div class="modal-dialog narrow">
         <div class="modal-header">
-            <h3>Subscription Link Name</h3>
+            <h3>External Subscription Options</h3>
             <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('sublink-name-modal')">&#10005;</button>
         </div>
         <div class="modal-body">
             <div class="field">
-                <label class="field-label" for="sln-name">Optional Label / Name</label>
-                <input type="text" id="sln-name" placeholder="e.g. Patterniha Free Configs">
-                <div class="hint">Leave blank to remove custom name.</div>
+                <label class="field-label" for="sln-name">Label / Name (auto-detected from URL or headers)</label>
+                <div class="input-group">
+                    <input type="text" id="sln-name" placeholder="e.g. Patterniha Free Configs">
+                    <button id="sln-detect-btn" class="btn btn-sm btn-soft" type="button" onclick="detectSublinkNameInModal()">Detect</button>
+                </div>
+                <div class="hint">Used in UI and when Output Subscription Prefix is set to Sub Link Name.</div>
+            </div>
+            <div class="field">
+                <label class="switch"><input type="checkbox" id="sln-dedupe" checked> <span>Remove Duplicate Servers from this Sub Link</span></label>
+                <div class="hint">Disable to keep duplicate servers from this specific source even when output dedupe is on.</div>
             </div>
             <div class="field">
                 <label class="field-label">Subscription URL</label>
@@ -1309,7 +1330,7 @@
         </div>
         <div class="modal-footer">
             <button class="btn" type="button" onclick="closeModal('sublink-name-modal')">Cancel</button>
-            <button class="btn btn-primary" type="button" onclick="saveSublinkNameModal()">Save Name</button>
+            <button class="btn btn-primary" type="button" onclick="saveSublinkNameModal()">Save Options</button>
         </div>
     </div>
 </div>

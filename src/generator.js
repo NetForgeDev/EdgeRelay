@@ -431,6 +431,14 @@ function resolveSubResources(config, sub) {
     };
 }
 
+function makeServerDupKey(parsed, type) {
+    const uuid = type === 'trojan' ? parsed.password : parsed.id;
+    const addr = parsed.host || parsed.add || '';
+    const port = cleanStr(parsed.port);
+    const path = parsed.path || '';
+    return `${type}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
+}
+
 async function buildSubscriptionContent(request, env, ctx, config, sub) {
     const allVariants = [];
     const url = new URL(request.url);
@@ -488,21 +496,27 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
         let subCounter = 1;
         const seenServers = new Set();
+        const subDedupeOn = sub.dedupeServers !== false;
+        const useSubName = sub.subPrefixMode === 'name';
 
         for (const result of fetchedResults) {
             if (!result) { subCounter++; continue; }
             const { tunnelable } = parseConfigSource(result.text);
+            const linkDedupeOn = subDedupeOn && (config.sublinkDedupe?.[result.subLink] !== false);
+            const subTag = (useSubName && cleanStr(config.sublinkNames?.[result.subLink]))
+                ? cleanStr(config.sublinkNames[result.subLink])
+                : String(subCounter);
             let serverCounter = 1;
             for (const item of tunnelable) {
                 try {
                     const { parsed, type } = item;
+                    if (linkDedupeOn) {
+                        const dupKey = makeServerDupKey(parsed, type);
+                        if (seenServers.has(dupKey)) continue;
+                        seenServers.add(dupKey);
+                    }
 
-                    const uuid = type === 'vmess' ? parsed.id : (type === 'trojan' ? parsed.password : parsed.id);
-                    const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
-                    if (seenServers.has(dupKey)) continue;
-                    seenServers.add(dupKey);
-
-                    const prefix = `🔗 [${subCounter}/${serverCounter}]`;
+                    const prefix = `🔗 [${subTag}/${serverCounter}]`;
                     const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
                     const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
                     if (variants.length) { allVariants.push(...variants); serverCounter++; }
@@ -598,8 +612,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     let dedupedCount = 0;
     for (const item of rawTunnelable) {
         const { parsed, type } = item;
-        const uuid = type === 'trojan' ? parsed.password : parsed.id;
-        const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+        const dupKey = makeServerDupKey(parsed, type);
         if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
         seenServers.add(dupKey);
         tunnelable.push(item);

@@ -330,6 +330,7 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         subscriptions: src.subscriptions || [],
         geoProviders: src.geoProviders || [],
         sublinkNames: src.sublinkNames || {}
+        , sublinkDedupe: src.sublinkDedupe || {}
     });
 }
 
@@ -984,6 +985,107 @@ window.clearSourceSearch = (kind) => {
     renderSources();
 };
 
+const GRIP_SVG = '<svg width="14" height="14" fill="currentColor" viewBox="0 0 16 16"><circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/></svg>';
+
+function attachDragReorder(container, arr, onDone) {
+    container.querySelectorAll('.drag-handle:not(.disabled)').forEach(handle => {
+        handle.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 && e.pointerType === 'mouse') return;
+            const row = handle.closest('.drag-item');
+            if (!row) return;
+            e.preventDefault();
+            const fromIdx = parseInt(row.dataset.dragIdx, 10);
+            let targetIdx = fromIdx, placeAfter = false;
+            row.classList.add('dragging');
+            handle.setPointerCapture?.(e.pointerId);
+
+            const clearMarks = () => container.querySelectorAll('.drag-item').forEach(r => r.classList.remove('drag-over-top', 'drag-over-bottom'));
+            const onMove = (ev) => {
+                clearMarks();
+                const siblings = Array.from(container.querySelectorAll('.drag-item'));
+                for (const s of siblings) {
+                    const rect = s.getBoundingClientRect();
+                    if (ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+                        const idx = parseInt(s.dataset.dragIdx, 10);
+                        placeAfter = ev.clientY > rect.top + rect.height / 2;
+                        targetIdx = idx;
+                        if (idx !== fromIdx) s.classList.add(placeAfter ? 'drag-over-bottom' : 'drag-over-top');
+                        break;
+                    }
+                }
+            };
+            const finish = (commit) => {
+                handle.removeEventListener('pointermove', onMove);
+                handle.removeEventListener('pointerup', onUp);
+                handle.removeEventListener('pointercancel', onCancel);
+                row.classList.remove('dragging');
+                clearMarks();
+                if (!commit || targetIdx === fromIdx) return;
+                let dest = placeAfter ? targetIdx + 1 : targetIdx;
+                if (fromIdx < dest) dest--;
+                if (dest < 0 || dest >= arr.length || dest === fromIdx) return;
+                const [moved] = arr.splice(fromIdx, 1);
+                arr.splice(dest, 0, moved);
+                markDirty(true);
+                onDone();
+            };
+            const onUp = () => finish(true);
+            const onCancel = () => finish(false);
+            handle.addEventListener('pointermove', onMove);
+            handle.addEventListener('pointerup', onUp);
+            handle.addEventListener('pointercancel', onCancel);
+        });
+    });
+}
+
+function extractHashTitle(urlStr) {
+    try {
+        const u = new URL(urlStr);
+        return (u.hash && u.hash.length > 1) ? decodeURIComponent(u.hash.slice(1)).trim() : '';
+    } catch { return ''; }
+}
+
+async function autoDetectSublinkNames(urls, showToast = false) {
+    if (!state) return;
+    if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
+    const needFetch = [];
+    let detected = 0;
+    for (const raw of (urls || [])) {
+        const u = (raw || '').trim();
+        if (!/^https?:\/\/\S+$/i.test(u) || state.sublinkNames[u]) continue;
+        const hashTitle = extractHashTitle(u);
+        if (hashTitle) {
+            state.sublinkNames[u] = hashTitle;
+            detected++;
+        } else {
+            needFetch.push(u);
+        }
+    }
+    if (needFetch.length) {
+        try {
+            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls: needFetch.slice(0, 10) })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                Object.entries(data.names || {}).forEach(([u, name]) => {
+                    if (name && !state.sublinkNames[u] && (state.defaultSublink || []).includes(u)) {
+                        state.sublinkNames[u] = name;
+                        detected++;
+                    }
+                });
+            }
+        } catch {}
+    }
+    if (detected > 0) {
+        markDirty(true);
+        renderSources();
+        if (showToast) toast('Auto-detected name for ' + detected + ' subscription link(s)', 'info');
+    }
+}
+
 function renderSourceList(containerId, items, kind) {
     const el = document.getElementById(containerId);
     const searchEl = document.getElementById(kind === 'custom' ? 'search-custom-servers' : 'search-sub-links');
@@ -1023,7 +1125,8 @@ function renderSourceList(containerId, items, kind) {
     el.innerHTML = '';
     visibleItems.forEach(({ val, idx }) => {
         const row = document.createElement('div');
-        row.className = 'item-row';
+        row.className = 'item-row drag-item';
+        row.dataset.dragIdx = String(idx);
         let meta = '';
         let geo = null;
         if (kind === 'custom' && val) {
@@ -1036,22 +1139,26 @@ function renderSourceList(containerId, items, kind) {
             }
         } else if (kind === 'sublink' && val) {
             const slName = (state.sublinkNames || {})[val] || '';
-            if (slName) meta = '<div class="item-meta" style="color:var(--primary); font-weight:600;">' + escapeHtml(slName) + '</div>';
+            const noDedupe = state.sublinkDedupe?.[val] === false;
+            if (slName || noDedupe) {
+                meta = '<div class="item-meta" style="display:flex; align-items:center; gap:6px;">' +
+                    (slName ? '<span style="color:var(--primary); font-weight:600; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(slName) + '</span>' : '') +
+                    (noDedupe ? '<span class="badge badge-warning" style="font-size:10px; padding:0 6px;">No-Dedupe</span>' : '') +
+                '</div>';
+            }
         }
         const geoIcon = geo?.flag ? geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
-        const moveBtns =
-            '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + ((idx === 0 || !!query) ? 'disabled' : '') + ' onclick="moveSourceItem(\'' + kind + '\', ' + idx + ', -1)">&#8593;</button>' +
-            '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + ((idx === items.length - 1 || !!query) ? 'disabled' : '') + ' onclick="moveSourceItem(\'' + kind + '\', ' + idx + ', 1)">&#8595;</button>';
+        const dragHandle = '<span class="drag-handle' + (query ? ' disabled' : '') + '" title="' + (query ? 'Clear search to reorder' : 'Drag to reorder') + '">' + GRIP_SVG + '</span>';
         const editBtn = kind === 'custom'
             ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)">' + geoIcon + '</button>' +
               '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
-            : '<button class="btn btn-sm btn-soft" type="button" title="Set Optional Name" onclick="openSublinkNameModal(' + idx + ')">Name</button>';
+            : '<button class="btn btn-sm btn-soft" type="button" title="Name &amp; Dedupe Options" onclick="openSublinkNameModal(' + idx + ')">Options</button>';
 
         row.innerHTML =
+            dragHandle +
             '<span class="item-num">' + (idx + 1) + '</span>' +
             '<div class="item-body">' + meta + '<input type="text" class="mono" placeholder="Enter URL / Config link..."></div>' +
             '<div class="item-actions">' +
-                moveBtns +
                 editBtn +
                 '<button class="btn btn-sm btn-danger" type="button" onclick="deleteSourceItem(\'' + kind + '\', ' + idx + ')">&#10005;</button>' +
             '</div>';
@@ -1065,15 +1172,30 @@ function renderSourceList(containerId, items, kind) {
             } else {
                 const prevVal = state.defaultSublink[idx];
                 state.defaultSublink[idx] = nextVal;
-                if (prevVal && prevVal !== nextVal && state.sublinkNames?.[prevVal]) {
-                    if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
-                    delete state.sublinkNames[prevVal];
+                if (prevVal && prevVal !== nextVal) {
+                    if (state.sublinkNames?.[prevVal]) {
+                        if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
+                        delete state.sublinkNames[prevVal];
+                    }
+                    if (state.sublinkDedupe && prevVal in state.sublinkDedupe) {
+                        if (nextVal) state.sublinkDedupe[nextVal] = state.sublinkDedupe[prevVal];
+                        delete state.sublinkDedupe[prevVal];
+                    }
                 }
             }
             markDirty(true);
         });
+        if (kind === 'sublink') {
+            inp.addEventListener('blur', () => {
+                const u = inp.value.trim();
+                if (/^https?:\/\/\S+$/i.test(u) && !(state.sublinkNames || {})[u]) {
+                    autoDetectSublinkNames([u], true);
+                }
+            });
+        }
         el.appendChild(row);
     });
+    if (!query) attachDragReorder(el, kind === 'custom' ? state.customServers : state.defaultSublink, renderSources);
 
     if (!showAll) appendExpandFooter(el, indexed.length - SOURCE_PREVIEW_LIMIT, 'item(s)', () => toggleSourceExpand(kind));
 }
@@ -1111,6 +1233,9 @@ window.deleteSourceItem = async (kind, idx) => {
     if (kind === 'sublink' && val && state.sublinkNames?.[val] && !arr.includes(val)) {
         delete state.sublinkNames[val];
     }
+    if (kind === 'sublink' && val && state.sublinkDedupe && (val in state.sublinkDedupe) && !arr.includes(val)) {
+        delete state.sublinkDedupe[val];
+    }
     markDirty(true);
     updateCounts();
     renderSources();
@@ -1128,22 +1253,58 @@ window.moveSourceItem = (kind, idx, dir) => {
 let editingSublinkNameIdx = -1;
 window.openSublinkNameModal = (idx) => {
     const url = (state.defaultSublink[idx] || '').trim();
-    if (!url) return toast('Enter a subscription URL first before naming it', 'error');
+    if (!url) return toast('Enter a subscription URL first', 'error');
     editingSublinkNameIdx = idx;
     document.getElementById('sln-url').textContent = url;
     const inp = document.getElementById('sln-name');
     inp.value = (state.sublinkNames || {})[url] || '';
+    document.getElementById('sln-dedupe').checked = state.sublinkDedupe?.[url] !== false;
     openModal('sublink-name-modal');
     setTimeout(() => inp.focus(), 40);
+};
+
+window.detectSublinkNameInModal = async () => {
+    const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
+    if (!url) return;
+    const hashTitle = extractHashTitle(url);
+    if (hashTitle) {
+        document.getElementById('sln-name').value = hashTitle;
+        return toast('Detected name from URL: ' + hashTitle);
+    }
+    const btn = document.getElementById('sln-detect-btn');
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls: [url] })
+        });
+        const data = await res.json();
+        const found = data.names?.[url] || '';
+        if (found) {
+            document.getElementById('sln-name').value = found;
+            toast('Detected name: ' + found);
+        } else {
+            toast('No subscription title header found', 'info');
+        }
+    } catch (e) {
+        toast('Detect failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = 'Detect';
+    }
 };
 
 window.saveSublinkNameModal = () => {
     const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
     if (!url) return closeModal('sublink-name-modal');
     const name = document.getElementById('sln-name').value.trim();
+    const dedupeOn = document.getElementById('sln-dedupe').checked;
     if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
+    if (!state.sublinkDedupe || typeof state.sublinkDedupe !== 'object') state.sublinkDedupe = {};
     if (name) state.sublinkNames[url] = name;
     else delete state.sublinkNames[url];
+    if (dedupeOn) delete state.sublinkDedupe[url];
+    else state.sublinkDedupe[url] = false;
     markDirty(true);
     renderSources();
     closeModal('sublink-name-modal');
@@ -1173,6 +1334,7 @@ window.saveBulkModal = () => {
         state.customServers = lines;
     } else {
         state.defaultSublink = lines;
+        autoDetectSublinkNames(lines, true);
     }
     markDirty(true);
     updateCounts();
@@ -1198,8 +1360,10 @@ function renderGeoProviders() {
     el.innerHTML = '';
     list.forEach((p, idx) => {
         const row = document.createElement('div');
-        row.className = 'backup-row' + (p.enabled === false ? ' disabled' : '');
+        row.className = 'backup-row drag-item' + (p.enabled === false ? ' disabled' : '');
+        row.dataset.dragIdx = String(idx);
         row.innerHTML =
+            '<span class="drag-handle" title="Drag to reorder priority">' + GRIP_SVG + '</span>' +
             '<div class="backup-info">' +
                 '<div class="backup-title"><span class="badge badge-primary">#' + (idx + 1) + '</span><span class="gp-name-txt"></span></div>' +
                 '<div class="backup-meta">' +
@@ -1209,8 +1373,6 @@ function renderGeoProviders() {
             '</div>' +
             '<div class="backup-actions">' +
                 '<label class="switch" title="Enable/Disable"><input type="checkbox" ' + (p.enabled !== false ? 'checked' : '') + ' onchange="toggleGeoProvider(' + idx + ', this.checked)"></label>' +
-                '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', -1)">&#8593;</button>' +
-                '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === list.length - 1 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', 1)">&#8595;</button>' +
                 '<button class="btn btn-sm" type="button" onclick="testGeoProviderFromList(' + idx + ', this)">Test</button>' +
                 '<button class="btn btn-sm btn-soft" type="button" onclick="openGeoProviderModal(' + idx + ')">Edit</button>' +
                 '<button class="btn btn-sm btn-danger" type="button" onclick="deleteGeoProvider(' + idx + ')">&#10005;</button>' +
@@ -1218,6 +1380,7 @@ function renderGeoProviders() {
         row.querySelector('.gp-name-txt').textContent = p.name || 'GeoIP Provider';
         el.appendChild(row);
     });
+    attachDragReorder(el, state.geoProviders, renderGeoProviders);
 }
 
 window.toggleGeoProvider = (idx, val) => {
@@ -1952,10 +2115,10 @@ const SUB_VAL_DEFAULTS = {
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
-    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: ''
+    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index'
 };
 const SUB_BOOL_MAP = [
-    ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'],
+    ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'], ['dedupeServers', 'dedupeServers'],
     ['includeSubLinks', 'includeSubLinks'], ['allowInsecure', 'allowInsecure'],
     ['randomizeSniPrefix', 'randomizeSniPrefix'], ['randomizeHeaders', 'randomizeHeaders']
 ];
@@ -1981,6 +2144,7 @@ window.openSubModal = (idx = -1) => {
 
     populatePresetSelects(sub.fnfCsId, sub.fnfFmId);
     populateTokenSelects(sub.proxyTokenId || '', null);
+    syncEditTokenButtons();
     Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
         const el = document.getElementById('sm-' + k);
         if (el) el.value = (sub[k] !== undefined && sub[k] !== null && sub[k] !== '') ? sub[k] : SUB_VAL_DEFAULTS[k];
@@ -2413,6 +2577,26 @@ function populateTokenSelects(smVal = null, qcVal = null) {
     fill('qc-proxyTokenId', qcVal);
 }
 
+function syncEditTokenButtons() {
+    const smBtn = document.getElementById('sm-edit-tok-btn');
+    if (smBtn) smBtn.disabled = !document.getElementById('sm-proxyTokenId')?.value;
+    const qcBtn = document.getElementById('qc-edit-tok-btn');
+    if (qcBtn) qcBtn.disabled = !document.getElementById('qc-proxyTokenId')?.value;
+}
+['sm-proxyTokenId', 'qc-proxyTokenId'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', syncEditTokenButtons);
+});
+
+window.editSelectedToken = (target) => {
+    const selId = target === 'qc' ? 'qc-proxyTokenId' : 'sm-proxyTokenId';
+    const tokId = document.getElementById(selId)?.value;
+    if (!tokId) return toast('Select a token first', 'error');
+    const idx = (state?.proxyTokens || []).findIndex(t => t.id === tokId);
+    if (idx === -1) return toast('Token not found', 'error');
+    openTokenModal(idx, target);
+};
+
 window.setTokenFilter = (f) => {
     tokenFilter = f;
     document.querySelectorAll('#tok-filter-bar .filter-pill').forEach(p => p.classList.toggle('active', p.dataset.filter === f));
@@ -2439,6 +2623,7 @@ function renderTokens() {
     });
 
     populateTokenSelects();
+    syncEditTokenButtons();
     const query = (document.getElementById('tok-search-input')?.value || '').trim().toLowerCase();
     const matched = tokens.map((t, idx) => ({ t, idx, kind: getTokenStateKind(t) })).filter(({ t, kind }) => {
         if (tokenFilter === 'active' && kind !== 'active' && kind !== 'expiring') return false;

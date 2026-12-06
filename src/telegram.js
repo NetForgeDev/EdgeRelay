@@ -1354,10 +1354,11 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
         for (const line of lines) {
             const [rawUrl, ...nameParts] = line.split('|');
             const subUrl = cleanStr(rawUrl);
-            const label = cleanStr(nameParts.join('|'));
+            let label = cleanStr(nameParts.join('|'));
             if (/^https?:\/\/\S+$/i.test(subUrl) && !existing.has(subUrl)) {
                 config.defaultSublink.push(subUrl);
                 existing.add(subUrl);
+                if (!label) label = await detectSubLinkTitle(subUrl, env, ctx);
                 if (label) config.sublinkNames[subUrl] = label;
                 added++;
             } else skipped++;

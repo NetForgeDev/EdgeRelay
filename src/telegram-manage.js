@@ -204,15 +204,18 @@ function tgBuildSubLinkDetail(config, idx) {
     const urlStr = (config.defaultSublink || [])[idx];
     if (!urlStr) return tgBuildSubLinksView(config, 0);
     const label = (config.sublinkNames || {})[urlStr] || '';
+    const dedupeOn = config.sublinkDedupe?.[urlStr] !== false;
     const page = Math.floor(idx / TG_PAGE_SIZE);
     return {
         text:
             `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
-            `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n\n` +
+            `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n` +
+            `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n\n` +
             `URL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
         kb: {
             inline_keyboard: [
-                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
+                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Name', callback_data: `sl_det:${idx}` }],
+                [{ text: `🧹 Dedupe: ${dedupeOn ? 'ON' : 'OFF'}`, callback_data: `sl_dedup:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
                 [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
             ]
         }
@@ -522,6 +525,34 @@ async function handleManageCallback(cb, env, ctx, config) {
         await tgAnswer(token, cb.id);
         return true;
     }
+    if (data.startsWith('sl_dedup:')) {
+        const idx = parseInt(data.slice(9), 10);
+        const urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object') config.sublinkDedupe = {};
+        if (config.sublinkDedupe[urlStr] === false) delete config.sublinkDedupe[urlStr];
+        else config.sublinkDedupe[urlStr] = false;
+        config = await saveConfig(env, config);
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, config.sublinkDedupe[urlStr] === false ? 'Dedupe OFF for this link' : 'Dedupe ON for this link');
+        return true;
+    }
+    if (data.startsWith('sl_det:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        await tgAnswer(token, cb.id, 'Detecting subscription name...');
+        const found = await detectSubLinkTitle(urlStr, env, ctx);
+        if (found) {
+            if (!config.sublinkNames || typeof config.sublinkNames !== 'object') config.sublinkNames = {};
+            config.sublinkNames[urlStr] = found;
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgEdit(token, chatId, msgId, (found ? `✅ Detected: <b>${tgEscapeHtml(found)}</b>\n\n` : 'ℹ️ No title header found.\n\n') + v.text, v.kb);
+        return true;
+    }
     if (data === 'sl_add' || data.startsWith('sl_ren:')) {
         const st = await tgGetState(env, chatId);
         if (data === 'sl_add') {
@@ -551,6 +582,7 @@ async function handleManageCallback(cb, env, ctx, config) {
         if (removed !== undefined) {
             config.defaultSublink.splice(idx, 1);
             if (config.sublinkNames?.[removed] && !config.defaultSublink.includes(removed)) delete config.sublinkNames[removed];
+            if (config.sublinkDedupe && (removed in config.sublinkDedupe) && !config.defaultSublink.includes(removed)) delete config.sublinkDedupe[removed];
             config = await saveConfig(env, config);
         }
         const v = tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE));

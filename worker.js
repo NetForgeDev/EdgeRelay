@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.0.0';
+const APP_VERSION = 'v3.1.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -21,6 +21,8 @@ const BASE_SUB_DEFAULTS = {
     supportUrl: '',
     includeCustomServers: true,
     includeSubLinks: true,
+    dedupeServers: true,
+    subPrefixMode: 'index',
     genModes: ['ip_tls'],
     extraServers: '',
     fragmentMode: 'none',
@@ -135,6 +137,7 @@ const DEFAULT_CONFIG = {
     domainsPages: [],
     defaultSublink: [],
     sublinkNames: {},
+    sublinkDedupe: {},
     customServers: [],
     alpnList: ['http/1.1', 'h2', 'h3'],
     fpList: ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'],
@@ -236,6 +239,8 @@ function normalizeSubscription(sub) {
         supportUrl: cleanStr(sub.supportUrl),
         includeCustomServers: sub.includeCustomServers !== false,
         includeSubLinks: sub.includeSubLinks !== false,
+        dedupeServers: sub.dedupeServers !== false,
+        subPrefixMode: sub.subPrefixMode === 'name' ? 'name' : 'index',
         genModes: Array.isArray(sub.genModes) && sub.genModes.length ? sub.genModes : ['ip_tls'],
         extraServers: sub.extraServers || '',
         fragmentMode,
@@ -308,6 +313,10 @@ function migrateLegacyConfig(config) {
     }
     if (!config.sublinkNames || typeof config.sublinkNames !== 'object' || Array.isArray(config.sublinkNames)) {
         config.sublinkNames = {};
+        changed = true;
+    }
+    if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object' || Array.isArray(config.sublinkDedupe)) {
+        config.sublinkDedupe = {};
         changed = true;
     }
     if (!Array.isArray(config.fmPresets)) {
@@ -812,6 +821,64 @@ async function checkLatestRelease(env, ctx, force = false) {
     } catch (e) {
         return { currentVersion: APP_VERSION, updateAvailable: false, error: e.message };
     }
+}
+
+function extractSubTitleFromHeaders(urlStr, headers = null) {
+    try {
+        const u = new URL(urlStr);
+        if (u.hash && u.hash.length > 1) {
+            const fromHash = cleanStr(decodeURIComponent(u.hash.slice(1)));
+            if (fromHash) return fromHash;
+        }
+    } catch {}
+    if (!headers) return '';
+
+    const rawTitle = cleanStr(headers.get('profile-title'));
+    if (rawTitle) {
+        if (/^base64:/i.test(rawTitle)) {
+            try {
+                const dec = cleanStr(Base64.decode(rawTitle.slice(7).trim()));
+                if (dec) return dec;
+            } catch {}
+        } else {
+            return rawTitle;
+        }
+    }
+
+    const disp = cleanStr(headers.get('content-disposition'));
+    if (disp) {
+        const utf8m = disp.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+        if (utf8m?.[1]) {
+            try {
+                const name = cleanStr(decodeURIComponent(utf8m[1].trim())).replace(/\.(txt|json|yaml|yml|conf)$/i, '');
+                if (name && name.toLowerCase() !== 'subscription') return name;
+            } catch {}
+        }
+        const plainM = disp.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+        if (plainM?.[1]) {
+            const name = cleanStr(plainM[1]).replace(/\.(txt|json|yaml|yml|conf)$/i, '');
+            if (name && name.toLowerCase() !== 'subscription') return name;
+        }
+    }
+    return '';
+}
+
+async function detectSubLinkTitle(urlStr, env = null, ctx = null) {
+    const cleanUrl = cleanStr(urlStr);
+    if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return '';
+    const hashName = extractSubTitleFromHeaders(cleanUrl, null);
+    if (hashName) return hashName;
+    try {
+        const resp = await fetchWithTimeout(cleanUrl, 3000);
+        if (!resp.ok) return '';
+        const detected = extractSubTitleFromHeaders(cleanUrl, resp.headers);
+        if (env?.KV && ctx) {
+            const cacheKey = `sub_cache:${Base64.encode(cleanUrl)}`;
+            const body = await resp.text().catch(() => '');
+            if (body) ctx.waitUntil(env.KV.put(cacheKey, body, { expirationTtl: 900 }));
+        }
+        return detected;
+    } catch { return ''; }
 }
 
 // @edgerelay-module: src/crypto.js
@@ -1892,6 +1959,14 @@ function resolveSubResources(config, sub) {
     };
 }
 
+function makeServerDupKey(parsed, type) {
+    const uuid = type === 'trojan' ? parsed.password : parsed.id;
+    const addr = parsed.host || parsed.add || '';
+    const port = cleanStr(parsed.port);
+    const path = parsed.path || '';
+    return `${type}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
+}
+
 async function buildSubscriptionContent(request, env, ctx, config, sub) {
     const allVariants = [];
     const url = new URL(request.url);
@@ -1949,21 +2024,27 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
         let subCounter = 1;
         const seenServers = new Set();
+        const subDedupeOn = sub.dedupeServers !== false;
+        const useSubName = sub.subPrefixMode === 'name';
 
         for (const result of fetchedResults) {
             if (!result) { subCounter++; continue; }
             const { tunnelable } = parseConfigSource(result.text);
+            const linkDedupeOn = subDedupeOn && (config.sublinkDedupe?.[result.subLink] !== false);
+            const subTag = (useSubName && cleanStr(config.sublinkNames?.[result.subLink]))
+                ? cleanStr(config.sublinkNames[result.subLink])
+                : String(subCounter);
             let serverCounter = 1;
             for (const item of tunnelable) {
                 try {
                     const { parsed, type } = item;
+                    if (linkDedupeOn) {
+                        const dupKey = makeServerDupKey(parsed, type);
+                        if (seenServers.has(dupKey)) continue;
+                        seenServers.add(dupKey);
+                    }
 
-                    const uuid = type === 'vmess' ? parsed.id : (type === 'trojan' ? parsed.password : parsed.id);
-                    const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
-                    if (seenServers.has(dupKey)) continue;
-                    seenServers.add(dupKey);
-
-                    const prefix = `🔗 [${subCounter}/${serverCounter}]`;
+                    const prefix = `🔗 [${subTag}/${serverCounter}]`;
                     const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
                     const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
                     if (variants.length) { allVariants.push(...variants); serverCounter++; }
@@ -2059,8 +2140,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
     let dedupedCount = 0;
     for (const item of rawTunnelable) {
         const { parsed, type } = item;
-        const uuid = type === 'trojan' ? parsed.password : parsed.id;
-        const dupKey = `${uuid}|${parsed.host || parsed.add || ''}|${parsed.path || ''}|${parsed.tls}`.toLowerCase();
+        const dupKey = makeServerDupKey(parsed, type);
         if (dedupe && seenServers.has(dupKey)) { dedupedCount++; continue; }
         seenServers.add(dupKey);
         tunnelable.push(item);
@@ -3713,10 +3793,11 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
         for (const line of lines) {
             const [rawUrl, ...nameParts] = line.split('|');
             const subUrl = cleanStr(rawUrl);
-            const label = cleanStr(nameParts.join('|'));
+            let label = cleanStr(nameParts.join('|'));
             if (/^https?:\/\/\S+$/i.test(subUrl) && !existing.has(subUrl)) {
                 config.defaultSublink.push(subUrl);
                 existing.add(subUrl);
+                if (!label) label = await detectSubLinkTitle(subUrl, env, ctx);
                 if (label) config.sublinkNames[subUrl] = label;
                 added++;
             } else skipped++;
@@ -3996,15 +4077,18 @@ function tgBuildSubLinkDetail(config, idx) {
     const urlStr = (config.defaultSublink || [])[idx];
     if (!urlStr) return tgBuildSubLinksView(config, 0);
     const label = (config.sublinkNames || {})[urlStr] || '';
+    const dedupeOn = config.sublinkDedupe?.[urlStr] !== false;
     const page = Math.floor(idx / TG_PAGE_SIZE);
     return {
         text:
             `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
-            `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n\n` +
+            `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n` +
+            `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n\n` +
             `URL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
         kb: {
             inline_keyboard: [
-                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
+                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Name', callback_data: `sl_det:${idx}` }],
+                [{ text: `🧹 Dedupe: ${dedupeOn ? 'ON' : 'OFF'}`, callback_data: `sl_dedup:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
                 [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
             ]
         }
@@ -4314,6 +4398,34 @@ async function handleManageCallback(cb, env, ctx, config) {
         await tgAnswer(token, cb.id);
         return true;
     }
+    if (data.startsWith('sl_dedup:')) {
+        const idx = parseInt(data.slice(9), 10);
+        const urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object') config.sublinkDedupe = {};
+        if (config.sublinkDedupe[urlStr] === false) delete config.sublinkDedupe[urlStr];
+        else config.sublinkDedupe[urlStr] = false;
+        config = await saveConfig(env, config);
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id, config.sublinkDedupe[urlStr] === false ? 'Dedupe OFF for this link' : 'Dedupe ON for this link');
+        return true;
+    }
+    if (data.startsWith('sl_det:')) {
+        const idx = parseInt(data.slice(7), 10);
+        const urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        await tgAnswer(token, cb.id, 'Detecting subscription name...');
+        const found = await detectSubLinkTitle(urlStr, env, ctx);
+        if (found) {
+            if (!config.sublinkNames || typeof config.sublinkNames !== 'object') config.sublinkNames = {};
+            config.sublinkNames[urlStr] = found;
+            config = await saveConfig(env, config);
+        }
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgEdit(token, chatId, msgId, (found ? `✅ Detected: <b>${tgEscapeHtml(found)}</b>\n\n` : 'ℹ️ No title header found.\n\n') + v.text, v.kb);
+        return true;
+    }
     if (data === 'sl_add' || data.startsWith('sl_ren:')) {
         const st = await tgGetState(env, chatId);
         if (data === 'sl_add') {
@@ -4343,6 +4455,7 @@ async function handleManageCallback(cb, env, ctx, config) {
         if (removed !== undefined) {
             config.defaultSublink.splice(idx, 1);
             if (config.sublinkNames?.[removed] && !config.defaultSublink.includes(removed)) delete config.sublinkNames[removed];
+            if (config.sublinkDedupe && (removed in config.sublinkDedupe) && !config.defaultSublink.includes(removed)) delete config.sublinkDedupe[removed];
             config = await saveConfig(env, config);
         }
         const v = tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE));
@@ -4619,6 +4732,7 @@ function tgBuildSubEditHub(config, idx) {
         `🔗 Path: <code>${tgEscapeHtml(sub.path)}</code>\n` +
         `⚙️ Core: <b>${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
         `🔌 Sources: Custom <b>${sub.includeCustomServers ? 'ON' : 'OFF'}</b> · SubLinks <b>${sub.includeSubLinks ? 'ON' : 'OFF'}</b>\n` +
+        `🧹 Dedupe: <b>${sub.dedupeServers !== false ? 'ON' : 'OFF'}</b> · Prefix: <code>${sub.subPrefixMode === 'name' ? '[SubName/1]' : '[1/1]'}</code>\n` +
         `🎛 Modes: <code>${tgEscapeHtml((sub.genModes || []).join(', ') || 'none')}</code>\n` +
         `🛡 Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b> · ECH: <code>${tgEscapeHtml(tgShort(echTxt, 28))}</code>\n` +
         `🔐 Auth: <b>${tgEscapeHtml(sub.proxyAuthMode || 'inherit')}</b> · Pools: IP=${sub.ipPoolMode}, Dom=${sub.domainsMode}, Port=${sub.portsMode}`;
@@ -4632,6 +4746,10 @@ function tgBuildSubEditHub(config, idx) {
                 [
                     { text: `📝 Custom: ${sub.includeCustomServers ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeCustomServers` },
                     { text: `🔗 SubLinks: ${sub.includeSubLinks ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeSubLinks` }
+                ],
+                [
+                    { text: `🧹 Dedupe: ${sub.dedupeServers !== false ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:dedupeServers` },
+                    { text: `🏷 Prefix: ${sub.subPrefixMode === 'name' ? 'Name/1' : '1/1'}`, callback_data: `se_t:${idx}:subPrefixMode` }
                 ],
                 [{ text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }, { text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }],
                 [{ text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }, { text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
@@ -4942,8 +5060,10 @@ async function handleSubEditorCallback(cb, env, config) {
     if (cmd === 'se_t') {
         const field = parts[2];
         const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
-        if (['includeCustomServers', 'includeSubLinks', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
+        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
             sub[field] = !sub[field];
+        } else if (field === 'subPrefixMode') {
+            sub.subPrefixMode = sub.subPrefixMode === 'name' ? 'index' : 'name';
         } else if (field === 'fpMode') {
             sub.fpMode = cycle(['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
         } else if (field === 'alpnMode') {
@@ -5167,7 +5287,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'sublinkDedupe', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
@@ -5186,6 +5306,9 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 updatedConfig.supportUrl = cleanStr(updatedConfig.supportUrl) || GITHUB_REPO_URL;
                 if (!updatedConfig.sublinkNames || typeof updatedConfig.sublinkNames !== 'object' || Array.isArray(updatedConfig.sublinkNames)) {
                     updatedConfig.sublinkNames = {};
+                }
+                if (!updatedConfig.sublinkDedupe || typeof updatedConfig.sublinkDedupe !== 'object' || Array.isArray(updatedConfig.sublinkDedupe)) {
+                    updatedConfig.sublinkDedupe = {};
                 }
 
                 let nextCookie = null;
@@ -5367,6 +5490,19 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
         try {
             await env.KV.delete('geo_cache_map');
             return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/sublink-meta' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { urls } = await request.json();
+            const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 10);
+            const entries = await Promise.all(list.map(async (u) => [u, await detectSubLinkTitle(u, env, ctx)]));
+            const names = Object.fromEntries(entries.filter(([, n]) => !!n));
+            return new Response(JSON.stringify({ names }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
@@ -5913,6 +6049,18 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator { cursor: pointe
 .item-meta { font-size: 11px; color: var(--text-muted); margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .item-row input { background: var(--surface); }
 .item-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.drag-handle {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 28px; border-radius: 6px; color: var(--text-muted);
+    cursor: grab; touch-action: none; user-select: none; flex-shrink: 0;
+    transition: color 0.15s, background-color 0.15s;
+}
+.drag-handle:hover { color: var(--text); background: var(--surface); }
+.drag-handle:active { cursor: grabbing; }
+.drag-handle.disabled { opacity: 0.3; pointer-events: none; }
+.drag-item.dragging { opacity: 0.45; border-color: var(--primary); }
+.drag-item.drag-over-top { box-shadow: inset 0 2px 0 0 var(--primary); }
+.drag-item.drag-over-bottom { box-shadow: inset 0 -2px 0 0 var(--primary); }
 .list-expand-footer { text-align: center; padding-top: 4px; }
 
 .check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 7px; }
@@ -6263,6 +6411,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <label class="field-label">Select Managed Token</label>
                             <div class="input-group">
                                 <select id="qc-proxyTokenId"></select>
+                                <button id="qc-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('qc')">Edit</button>
                                 <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'qc')">+ New</button>
                             </div>
                         </div>
@@ -6834,6 +6983,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <label class="field-label">Select Managed Token</label>
                         <div class="input-group">
                             <select id="sm-proxyTokenId"></select>
+                            <button id="sm-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('sm')">Edit</button>
                             <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'sm')">+ New</button>
                         </div>
                     </div>
@@ -6869,6 +7019,18 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <span id="sm-sublink-pick-label" class="badge badge-neutral">All</span>
                             <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('sublink')">Select...</button>
                         </div>
+                    </div>
+                </div>
+                <div class="grid-2" style="margin-bottom: 10px; align-items: end;">
+                    <div class="field" style="margin:0;">
+                        <label class="field-label">External Sub Prefix</label>
+                        <select id="sm-subPrefixMode">
+                            <option value="index">Sub Number (&#128279; [1/1])</option>
+                            <option value="name">Sub Link Name (&#128279; [SubName/1])</option>
+                        </select>
+                    </div>
+                    <div class="field" style="margin:0; padding-bottom: 6px;">
+                        <label class="switch"><input type="checkbox" id="sm-dedupeServers" checked> <span>Smart Remove Duplicates</span></label>
                     </div>
                 </div>
                 <div id="sm-genmodes-wrap">
@@ -7365,18 +7527,25 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </div>
 </div>
 
-<!-- Sublink Name Modal -->
+<!-- Sublink Options Modal -->
 <div id="sublink-name-modal" class="modal-backdrop hidden">
     <div class="modal-dialog narrow">
         <div class="modal-header">
-            <h3>Subscription Link Name</h3>
+            <h3>External Subscription Options</h3>
             <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('sublink-name-modal')">&#10005;</button>
         </div>
         <div class="modal-body">
             <div class="field">
-                <label class="field-label" for="sln-name">Optional Label / Name</label>
-                <input type="text" id="sln-name" placeholder="e.g. Patterniha Free Configs">
-                <div class="hint">Leave blank to remove custom name.</div>
+                <label class="field-label" for="sln-name">Label / Name (auto-detected from URL or headers)</label>
+                <div class="input-group">
+                    <input type="text" id="sln-name" placeholder="e.g. Patterniha Free Configs">
+                    <button id="sln-detect-btn" class="btn btn-sm btn-soft" type="button" onclick="detectSublinkNameInModal()">Detect</button>
+                </div>
+                <div class="hint">Used in UI and when Output Subscription Prefix is set to Sub Link Name.</div>
+            </div>
+            <div class="field">
+                <label class="switch"><input type="checkbox" id="sln-dedupe" checked> <span>Remove Duplicate Servers from this Sub Link</span></label>
+                <div class="hint">Disable to keep duplicate servers from this specific source even when output dedupe is on.</div>
             </div>
             <div class="field">
                 <label class="field-label">Subscription URL</label>
@@ -7385,7 +7554,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
         </div>
         <div class="modal-footer">
             <button class="btn" type="button" onclick="closeModal('sublink-name-modal')">Cancel</button>
-            <button class="btn btn-primary" type="button" onclick="saveSublinkNameModal()">Save Name</button>
+            <button class="btn btn-primary" type="button" onclick="saveSublinkNameModal()">Save Options</button>
         </div>
     </div>
 </div>
@@ -8132,6 +8301,7 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         subscriptions: src.subscriptions || [],
         geoProviders: src.geoProviders || [],
         sublinkNames: src.sublinkNames || {}
+        , sublinkDedupe: src.sublinkDedupe || {}
     });
 }
 
@@ -8786,6 +8956,107 @@ window.clearSourceSearch = (kind) => {
     renderSources();
 };
 
+const GRIP_SVG = '<svg width="14" height="14" fill="currentColor" viewBox="0 0 16 16"><circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/></svg>';
+
+function attachDragReorder(container, arr, onDone) {
+    container.querySelectorAll('.drag-handle:not(.disabled)').forEach(handle => {
+        handle.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 && e.pointerType === 'mouse') return;
+            const row = handle.closest('.drag-item');
+            if (!row) return;
+            e.preventDefault();
+            const fromIdx = parseInt(row.dataset.dragIdx, 10);
+            let targetIdx = fromIdx, placeAfter = false;
+            row.classList.add('dragging');
+            handle.setPointerCapture?.(e.pointerId);
+
+            const clearMarks = () => container.querySelectorAll('.drag-item').forEach(r => r.classList.remove('drag-over-top', 'drag-over-bottom'));
+            const onMove = (ev) => {
+                clearMarks();
+                const siblings = Array.from(container.querySelectorAll('.drag-item'));
+                for (const s of siblings) {
+                    const rect = s.getBoundingClientRect();
+                    if (ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+                        const idx = parseInt(s.dataset.dragIdx, 10);
+                        placeAfter = ev.clientY > rect.top + rect.height / 2;
+                        targetIdx = idx;
+                        if (idx !== fromIdx) s.classList.add(placeAfter ? 'drag-over-bottom' : 'drag-over-top');
+                        break;
+                    }
+                }
+            };
+            const finish = (commit) => {
+                handle.removeEventListener('pointermove', onMove);
+                handle.removeEventListener('pointerup', onUp);
+                handle.removeEventListener('pointercancel', onCancel);
+                row.classList.remove('dragging');
+                clearMarks();
+                if (!commit || targetIdx === fromIdx) return;
+                let dest = placeAfter ? targetIdx + 1 : targetIdx;
+                if (fromIdx < dest) dest--;
+                if (dest < 0 || dest >= arr.length || dest === fromIdx) return;
+                const [moved] = arr.splice(fromIdx, 1);
+                arr.splice(dest, 0, moved);
+                markDirty(true);
+                onDone();
+            };
+            const onUp = () => finish(true);
+            const onCancel = () => finish(false);
+            handle.addEventListener('pointermove', onMove);
+            handle.addEventListener('pointerup', onUp);
+            handle.addEventListener('pointercancel', onCancel);
+        });
+    });
+}
+
+function extractHashTitle(urlStr) {
+    try {
+        const u = new URL(urlStr);
+        return (u.hash && u.hash.length > 1) ? decodeURIComponent(u.hash.slice(1)).trim() : '';
+    } catch { return ''; }
+}
+
+async function autoDetectSublinkNames(urls, showToast = false) {
+    if (!state) return;
+    if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
+    const needFetch = [];
+    let detected = 0;
+    for (const raw of (urls || [])) {
+        const u = (raw || '').trim();
+        if (!/^https?:\\/\\/\\S+$/i.test(u) || state.sublinkNames[u]) continue;
+        const hashTitle = extractHashTitle(u);
+        if (hashTitle) {
+            state.sublinkNames[u] = hashTitle;
+            detected++;
+        } else {
+            needFetch.push(u);
+        }
+    }
+    if (needFetch.length) {
+        try {
+            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls: needFetch.slice(0, 10) })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                Object.entries(data.names || {}).forEach(([u, name]) => {
+                    if (name && !state.sublinkNames[u] && (state.defaultSublink || []).includes(u)) {
+                        state.sublinkNames[u] = name;
+                        detected++;
+                    }
+                });
+            }
+        } catch {}
+    }
+    if (detected > 0) {
+        markDirty(true);
+        renderSources();
+        if (showToast) toast('Auto-detected name for ' + detected + ' subscription link(s)', 'info');
+    }
+}
+
 function renderSourceList(containerId, items, kind) {
     const el = document.getElementById(containerId);
     const searchEl = document.getElementById(kind === 'custom' ? 'search-custom-servers' : 'search-sub-links');
@@ -8825,7 +9096,8 @@ function renderSourceList(containerId, items, kind) {
     el.innerHTML = '';
     visibleItems.forEach(({ val, idx }) => {
         const row = document.createElement('div');
-        row.className = 'item-row';
+        row.className = 'item-row drag-item';
+        row.dataset.dragIdx = String(idx);
         let meta = '';
         let geo = null;
         if (kind === 'custom' && val) {
@@ -8838,22 +9110,26 @@ function renderSourceList(containerId, items, kind) {
             }
         } else if (kind === 'sublink' && val) {
             const slName = (state.sublinkNames || {})[val] || '';
-            if (slName) meta = '<div class="item-meta" style="color:var(--primary); font-weight:600;">' + escapeHtml(slName) + '</div>';
+            const noDedupe = state.sublinkDedupe?.[val] === false;
+            if (slName || noDedupe) {
+                meta = '<div class="item-meta" style="display:flex; align-items:center; gap:6px;">' +
+                    (slName ? '<span style="color:var(--primary); font-weight:600; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(slName) + '</span>' : '') +
+                    (noDedupe ? '<span class="badge badge-warning" style="font-size:10px; padding:0 6px;">No-Dedupe</span>' : '') +
+                '</div>';
+            }
         }
         const geoIcon = geo?.flag ? geo.flag : '<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>';
-        const moveBtns =
-            '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + ((idx === 0 || !!query) ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', -1)">&#8593;</button>' +
-            '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + ((idx === items.length - 1 || !!query) ? 'disabled' : '') + ' onclick="moveSourceItem(\\'' + kind + '\\', ' + idx + ', 1)">&#8595;</button>';
+        const dragHandle = '<span class="drag-handle' + (query ? ' disabled' : '') + '" title="' + (query ? 'Clear search to reorder' : 'Drag to reorder') + '">' + GRIP_SVG + '</span>';
         const editBtn = kind === 'custom'
             ? '<button class="btn btn-sm btn-icon" type="button" title="Check Server IP &amp; Country" onclick="inspectCustomServerGeo(' + idx + ', this)">' + geoIcon + '</button>' +
               '<button class="btn btn-sm btn-soft" type="button" onclick="openServerModal(' + idx + ')">Edit</button>'
-            : '<button class="btn btn-sm btn-soft" type="button" title="Set Optional Name" onclick="openSublinkNameModal(' + idx + ')">Name</button>';
+            : '<button class="btn btn-sm btn-soft" type="button" title="Name &amp; Dedupe Options" onclick="openSublinkNameModal(' + idx + ')">Options</button>';
 
         row.innerHTML =
+            dragHandle +
             '<span class="item-num">' + (idx + 1) + '</span>' +
             '<div class="item-body">' + meta + '<input type="text" class="mono" placeholder="Enter URL / Config link..."></div>' +
             '<div class="item-actions">' +
-                moveBtns +
                 editBtn +
                 '<button class="btn btn-sm btn-danger" type="button" onclick="deleteSourceItem(\\'' + kind + '\\', ' + idx + ')">&#10005;</button>' +
             '</div>';
@@ -8867,15 +9143,30 @@ function renderSourceList(containerId, items, kind) {
             } else {
                 const prevVal = state.defaultSublink[idx];
                 state.defaultSublink[idx] = nextVal;
-                if (prevVal && prevVal !== nextVal && state.sublinkNames?.[prevVal]) {
-                    if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
-                    delete state.sublinkNames[prevVal];
+                if (prevVal && prevVal !== nextVal) {
+                    if (state.sublinkNames?.[prevVal]) {
+                        if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
+                        delete state.sublinkNames[prevVal];
+                    }
+                    if (state.sublinkDedupe && prevVal in state.sublinkDedupe) {
+                        if (nextVal) state.sublinkDedupe[nextVal] = state.sublinkDedupe[prevVal];
+                        delete state.sublinkDedupe[prevVal];
+                    }
                 }
             }
             markDirty(true);
         });
+        if (kind === 'sublink') {
+            inp.addEventListener('blur', () => {
+                const u = inp.value.trim();
+                if (/^https?:\\/\\/\\S+$/i.test(u) && !(state.sublinkNames || {})[u]) {
+                    autoDetectSublinkNames([u], true);
+                }
+            });
+        }
         el.appendChild(row);
     });
+    if (!query) attachDragReorder(el, kind === 'custom' ? state.customServers : state.defaultSublink, renderSources);
 
     if (!showAll) appendExpandFooter(el, indexed.length - SOURCE_PREVIEW_LIMIT, 'item(s)', () => toggleSourceExpand(kind));
 }
@@ -8913,6 +9204,9 @@ window.deleteSourceItem = async (kind, idx) => {
     if (kind === 'sublink' && val && state.sublinkNames?.[val] && !arr.includes(val)) {
         delete state.sublinkNames[val];
     }
+    if (kind === 'sublink' && val && state.sublinkDedupe && (val in state.sublinkDedupe) && !arr.includes(val)) {
+        delete state.sublinkDedupe[val];
+    }
     markDirty(true);
     updateCounts();
     renderSources();
@@ -8930,22 +9224,58 @@ window.moveSourceItem = (kind, idx, dir) => {
 let editingSublinkNameIdx = -1;
 window.openSublinkNameModal = (idx) => {
     const url = (state.defaultSublink[idx] || '').trim();
-    if (!url) return toast('Enter a subscription URL first before naming it', 'error');
+    if (!url) return toast('Enter a subscription URL first', 'error');
     editingSublinkNameIdx = idx;
     document.getElementById('sln-url').textContent = url;
     const inp = document.getElementById('sln-name');
     inp.value = (state.sublinkNames || {})[url] || '';
+    document.getElementById('sln-dedupe').checked = state.sublinkDedupe?.[url] !== false;
     openModal('sublink-name-modal');
     setTimeout(() => inp.focus(), 40);
+};
+
+window.detectSublinkNameInModal = async () => {
+    const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
+    if (!url) return;
+    const hashTitle = extractHashTitle(url);
+    if (hashTitle) {
+        document.getElementById('sln-name').value = hashTitle;
+        return toast('Detected name from URL: ' + hashTitle);
+    }
+    const btn = document.getElementById('sln-detect-btn');
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls: [url] })
+        });
+        const data = await res.json();
+        const found = data.names?.[url] || '';
+        if (found) {
+            document.getElementById('sln-name').value = found;
+            toast('Detected name: ' + found);
+        } else {
+            toast('No subscription title header found', 'info');
+        }
+    } catch (e) {
+        toast('Detect failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = 'Detect';
+    }
 };
 
 window.saveSublinkNameModal = () => {
     const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
     if (!url) return closeModal('sublink-name-modal');
     const name = document.getElementById('sln-name').value.trim();
+    const dedupeOn = document.getElementById('sln-dedupe').checked;
     if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
+    if (!state.sublinkDedupe || typeof state.sublinkDedupe !== 'object') state.sublinkDedupe = {};
     if (name) state.sublinkNames[url] = name;
     else delete state.sublinkNames[url];
+    if (dedupeOn) delete state.sublinkDedupe[url];
+    else state.sublinkDedupe[url] = false;
     markDirty(true);
     renderSources();
     closeModal('sublink-name-modal');
@@ -8975,6 +9305,7 @@ window.saveBulkModal = () => {
         state.customServers = lines;
     } else {
         state.defaultSublink = lines;
+        autoDetectSublinkNames(lines, true);
     }
     markDirty(true);
     updateCounts();
@@ -9000,8 +9331,10 @@ function renderGeoProviders() {
     el.innerHTML = '';
     list.forEach((p, idx) => {
         const row = document.createElement('div');
-        row.className = 'backup-row' + (p.enabled === false ? ' disabled' : '');
+        row.className = 'backup-row drag-item' + (p.enabled === false ? ' disabled' : '');
+        row.dataset.dragIdx = String(idx);
         row.innerHTML =
+            '<span class="drag-handle" title="Drag to reorder priority">' + GRIP_SVG + '</span>' +
             '<div class="backup-info">' +
                 '<div class="backup-title"><span class="badge badge-primary">#' + (idx + 1) + '</span><span class="gp-name-txt"></span></div>' +
                 '<div class="backup-meta">' +
@@ -9011,8 +9344,6 @@ function renderGeoProviders() {
             '</div>' +
             '<div class="backup-actions">' +
                 '<label class="switch" title="Enable/Disable"><input type="checkbox" ' + (p.enabled !== false ? 'checked' : '') + ' onchange="toggleGeoProvider(' + idx + ', this.checked)"></label>' +
-                '<button class="btn btn-sm btn-icon" type="button" title="Move Up" ' + (idx === 0 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', -1)">&#8593;</button>' +
-                '<button class="btn btn-sm btn-icon" type="button" title="Move Down" ' + (idx === list.length - 1 ? 'disabled' : '') + ' onclick="moveGeoProvider(' + idx + ', 1)">&#8595;</button>' +
                 '<button class="btn btn-sm" type="button" onclick="testGeoProviderFromList(' + idx + ', this)">Test</button>' +
                 '<button class="btn btn-sm btn-soft" type="button" onclick="openGeoProviderModal(' + idx + ')">Edit</button>' +
                 '<button class="btn btn-sm btn-danger" type="button" onclick="deleteGeoProvider(' + idx + ')">&#10005;</button>' +
@@ -9020,6 +9351,7 @@ function renderGeoProviders() {
         row.querySelector('.gp-name-txt').textContent = p.name || 'GeoIP Provider';
         el.appendChild(row);
     });
+    attachDragReorder(el, state.geoProviders, renderGeoProviders);
 }
 
 window.toggleGeoProvider = (idx, val) => {
@@ -9754,10 +10086,10 @@ const SUB_VAL_DEFAULTS = {
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
-    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: ''
+    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index'
 };
 const SUB_BOOL_MAP = [
-    ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'],
+    ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'], ['dedupeServers', 'dedupeServers'],
     ['includeSubLinks', 'includeSubLinks'], ['allowInsecure', 'allowInsecure'],
     ['randomizeSniPrefix', 'randomizeSniPrefix'], ['randomizeHeaders', 'randomizeHeaders']
 ];
@@ -9783,6 +10115,7 @@ window.openSubModal = (idx = -1) => {
 
     populatePresetSelects(sub.fnfCsId, sub.fnfFmId);
     populateTokenSelects(sub.proxyTokenId || '', null);
+    syncEditTokenButtons();
     Object.keys(SUB_VAL_DEFAULTS).forEach(k => {
         const el = document.getElementById('sm-' + k);
         if (el) el.value = (sub[k] !== undefined && sub[k] !== null && sub[k] !== '') ? sub[k] : SUB_VAL_DEFAULTS[k];
@@ -10215,6 +10548,26 @@ function populateTokenSelects(smVal = null, qcVal = null) {
     fill('qc-proxyTokenId', qcVal);
 }
 
+function syncEditTokenButtons() {
+    const smBtn = document.getElementById('sm-edit-tok-btn');
+    if (smBtn) smBtn.disabled = !document.getElementById('sm-proxyTokenId')?.value;
+    const qcBtn = document.getElementById('qc-edit-tok-btn');
+    if (qcBtn) qcBtn.disabled = !document.getElementById('qc-proxyTokenId')?.value;
+}
+['sm-proxyTokenId', 'qc-proxyTokenId'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', syncEditTokenButtons);
+});
+
+window.editSelectedToken = (target) => {
+    const selId = target === 'qc' ? 'qc-proxyTokenId' : 'sm-proxyTokenId';
+    const tokId = document.getElementById(selId)?.value;
+    if (!tokId) return toast('Select a token first', 'error');
+    const idx = (state?.proxyTokens || []).findIndex(t => t.id === tokId);
+    if (idx === -1) return toast('Token not found', 'error');
+    openTokenModal(idx, target);
+};
+
 window.setTokenFilter = (f) => {
     tokenFilter = f;
     document.querySelectorAll('#tok-filter-bar .filter-pill').forEach(p => p.classList.toggle('active', p.dataset.filter === f));
@@ -10241,6 +10594,7 @@ function renderTokens() {
     });
 
     populateTokenSelects();
+    syncEditTokenButtons();
     const query = (document.getElementById('tok-search-input')?.value || '').trim().toLowerCase();
     const matched = tokens.map((t, idx) => ({ t, idx, kind: getTokenStateKind(t) })).filter(({ t, kind }) => {
         if (tokenFilter === 'active' && kind !== 'active' && kind !== 'expiring') return false;

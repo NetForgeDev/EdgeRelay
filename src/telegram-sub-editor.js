@@ -30,6 +30,7 @@ function tgBuildSubEditHub(config, idx) {
         `🔗 Path: <code>${tgEscapeHtml(sub.path)}</code>\n` +
         `⚙️ Core: <b>${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
         `🔌 Sources: Custom <b>${sub.includeCustomServers ? 'ON' : 'OFF'}</b> · SubLinks <b>${sub.includeSubLinks ? 'ON' : 'OFF'}</b>\n` +
+        `🧹 Dedupe: <b>${sub.dedupeServers !== false ? 'ON' : 'OFF'}</b> · Prefix: <code>${sub.subPrefixMode === 'name' ? '[SubName/1]' : '[1/1]'}</code>\n` +
         `🎛 Modes: <code>${tgEscapeHtml((sub.genModes || []).join(', ') || 'none')}</code>\n` +
         `🛡 Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b> · ECH: <code>${tgEscapeHtml(tgShort(echTxt, 28))}</code>\n` +
         `🔐 Auth: <b>${tgEscapeHtml(sub.proxyAuthMode || 'inherit')}</b> · Pools: IP=${sub.ipPoolMode}, Dom=${sub.domainsMode}, Port=${sub.portsMode}`;
@@ -43,6 +44,10 @@ function tgBuildSubEditHub(config, idx) {
                 [
                     { text: `📝 Custom: ${sub.includeCustomServers ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeCustomServers` },
                     { text: `🔗 SubLinks: ${sub.includeSubLinks ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeSubLinks` }
+                ],
+                [
+                    { text: `🧹 Dedupe: ${sub.dedupeServers !== false ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:dedupeServers` },
+                    { text: `🏷 Prefix: ${sub.subPrefixMode === 'name' ? 'Name/1' : '1/1'}`, callback_data: `se_t:${idx}:subPrefixMode` }
                 ],
                 [{ text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }, { text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }],
                 [{ text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }, { text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
@@ -353,8 +358,10 @@ async function handleSubEditorCallback(cb, env, config) {
     if (cmd === 'se_t') {
         const field = parts[2];
         const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
-        if (['includeCustomServers', 'includeSubLinks', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
+        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
             sub[field] = !sub[field];
+        } else if (field === 'subPrefixMode') {
+            sub.subPrefixMode = sub.subPrefixMode === 'name' ? 'index' : 'name';
         } else if (field === 'fpMode') {
             sub.fpMode = cycle(['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
         } else if (field === 'alpnMode') {

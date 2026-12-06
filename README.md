@@ -43,13 +43,14 @@ Create as many independent subscription endpoints as needed, each with its own U
 - **TLS & Transport Controls:** Per-profile `Fingerprint` (`random`, browser list, `unsafe`, `none`, omit, or custom), `ALPN`, `Allow Insecure`, `Randomize SNI Subdomain`, `Randomize DPI Headers` (or custom header key/value), `Packet Encoding`, and `Early Data`.
 - **Independent `Global / Custom / Direct` Network Overrides:** Independently keep the original server address (`IP Pool = Direct`), bypass Worker relay while keeping original Host/SNI/Path (`CF Domains = Direct`), or keep the original server port (`Ports = Direct`) — letting you combine Clean CF IPs/Ports + F&F/ECH without relaying through the Worker, or run pure Direct passthrough.
 - **Custom Website & Support Headers + Expiry:** Configure `Profile-Web-Page-Url` and `Support-Url` globally or per profile (defaulting to GitHub), and automatically serve standard `Subscription-Userinfo` expiry headers when linked to a timed Managed Token.
+- **Smart Dedupe & Custom Sub Prefix:** Port-aware duplicate detection (`type + uuid + host + port + path + tls`) toggleable both per output subscription and per input sub link, plus switchable external sub prefix (`🔗 [1/1]` vs `🔗 [SubName/1]`) and inline **Edit / + New** token controls.
 - **Live Preview & Duplicate:** Preview generated output before saving and clone existing profiles in one click.
 - **Built-in QR Code Generator:** Generate and download (PNG/SVG) offline QR codes for any subscription URL without external services.
 
 ### 3. Sources (Server & Subscription Inputs)
 - **Custom Servers:** Add WebSocket `VMess`, `VLESS`, or `Trojan` links individually, edit fields through a visual modal editor, filter with live search, or import in bulk (non-WS configs are automatically filtered).
 - **Server GeoIP Lookup & Batch Auto-Flag:** Inspect resolved IP and country per custom server, view cached country badges, or auto-flag all unflagged servers in one click.
-- **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64, Sing-box JSON, and Xray 26+ flat / legacy JSON), optional custom labels, live search, automatic deduplication, 15-minute KV caching, and optional `?sublink=` overrides.
+- **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64, Sing-box JSON, and Xray 26+ flat / legacy JSON) with **auto-detected subscription names** (from URL `#fragment`, `Profile-Title`, or `Content-Disposition`), per-link dedupe toggle, live search, mouse/touch **Drag-and-Drop reordering** (also on Custom Servers & GeoIP Providers), 15-minute KV caching, and optional `?sublink=` overrides.
 
 ### 4. Network & Pools
 - **IP / CIDR / Domain Pool:** Supports single IPv4/IPv6 addresses, IPv4 CIDR, IPv6 CIDR (using `BigInt`), and clean domains with live pool statistics and popup bulk-add tools.

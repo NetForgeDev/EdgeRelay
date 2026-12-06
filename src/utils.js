@@ -296,3 +296,61 @@ async function checkLatestRelease(env, ctx, force = false) {
         return { currentVersion: APP_VERSION, updateAvailable: false, error: e.message };
     }
 }
+
+function extractSubTitleFromHeaders(urlStr, headers = null) {
+    try {
+        const u = new URL(urlStr);
+        if (u.hash && u.hash.length > 1) {
+            const fromHash = cleanStr(decodeURIComponent(u.hash.slice(1)));
+            if (fromHash) return fromHash;
+        }
+    } catch {}
+    if (!headers) return '';
+
+    const rawTitle = cleanStr(headers.get('profile-title'));
+    if (rawTitle) {
+        if (/^base64:/i.test(rawTitle)) {
+            try {
+                const dec = cleanStr(Base64.decode(rawTitle.slice(7).trim()));
+                if (dec) return dec;
+            } catch {}
+        } else {
+            return rawTitle;
+        }
+    }
+
+    const disp = cleanStr(headers.get('content-disposition'));
+    if (disp) {
+        const utf8m = disp.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+        if (utf8m?.[1]) {
+            try {
+                const name = cleanStr(decodeURIComponent(utf8m[1].trim())).replace(/\.(txt|json|yaml|yml|conf)$/i, '');
+                if (name && name.toLowerCase() !== 'subscription') return name;
+            } catch {}
+        }
+        const plainM = disp.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+        if (plainM?.[1]) {
+            const name = cleanStr(plainM[1]).replace(/\.(txt|json|yaml|yml|conf)$/i, '');
+            if (name && name.toLowerCase() !== 'subscription') return name;
+        }
+    }
+    return '';
+}
+
+async function detectSubLinkTitle(urlStr, env = null, ctx = null) {
+    const cleanUrl = cleanStr(urlStr);
+    if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return '';
+    const hashName = extractSubTitleFromHeaders(cleanUrl, null);
+    if (hashName) return hashName;
+    try {
+        const resp = await fetchWithTimeout(cleanUrl, 3000);
+        if (!resp.ok) return '';
+        const detected = extractSubTitleFromHeaders(cleanUrl, resp.headers);
+        if (env?.KV && ctx) {
+            const cacheKey = `sub_cache:${Base64.encode(cleanUrl)}`;
+            const body = await resp.text().catch(() => '');
+            if (body) ctx.waitUntil(env.KV.put(cacheKey, body, { expirationTtl: 900 }));
+        }
+        return detected;
+    } catch { return ''; }
+}
