@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.1.0';
+const APP_VERSION = 'v3.5.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -23,6 +23,7 @@ const BASE_SUB_DEFAULTS = {
     includeSubLinks: true,
     dedupeServers: true,
     subPrefixMode: 'index',
+    allowedTransports: ['ws'],
     genModes: ['ip_tls'],
     extraServers: '',
     fragmentMode: 'none',
@@ -38,12 +39,14 @@ const BASE_SUB_DEFAULTS = {
     randomizeHeaders: true,
     headerKey: '',
     headerValue: '',
+    headersMode: 'random',
     packetEncoding: 'xudp',
     earlyDataLength: '',
     earlyDataName: '',
     echConfig: '',
     echDns: '',
     echSingboxMode: 'modern',
+    echKeepOriginal: false,
     ipPoolMode: 'global',
     customIpList: [],
     domainsMode: 'global',
@@ -118,6 +121,7 @@ const DEFAULT_TG_CONVERT_PREFS = {
     outputFormat: 'plain',
     fragmentMode: 'none',
     genModes: ['ip_tls'],
+    allowedTransports: ['ws'],
     ipPoolMode: 'global',
     domainsMode: 'global',
     portsMode: 'global',
@@ -222,6 +226,12 @@ function normalizePoolMode(val, legacyDirect = false) {
     return ['global', 'custom', 'direct'].includes(val) ? val : 'global';
 }
 
+const ALL_TRANSPORTS = ['ws', 'httpupgrade', 'xhttp', 'grpc'];
+function normalizeTransports(arr) {
+    const list = (Array.isArray(arr) ? arr : []).map(x => cleanStr(x).toLowerCase()).filter(x => ALL_TRANSPORTS.includes(x));
+    return list.length ? [...new Set(list)] : ['ws'];
+}
+
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
     const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
@@ -241,6 +251,7 @@ function normalizeSubscription(sub) {
         includeSubLinks: sub.includeSubLinks !== false,
         dedupeServers: sub.dedupeServers !== false,
         subPrefixMode: sub.subPrefixMode === 'name' ? 'name' : 'index',
+        allowedTransports: normalizeTransports(sub.allowedTransports),
         genModes: Array.isArray(sub.genModes) && sub.genModes.length ? sub.genModes : ['ip_tls'],
         extraServers: sub.extraServers || '',
         fragmentMode,
@@ -251,9 +262,12 @@ function normalizeSubscription(sub) {
         fpCustom: cleanStr(sub.fpCustom),
         alpnMode: cleanStr(sub.alpnMode) || 'random_list',
         alpnCustom: cleanStr(sub.alpnCustom),
-        allowInsecure: sub.allowInsecure !== undefined ? !!sub.allowInsecure : true,
+        allowInsecure: sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure !== undefined ? !!sub.allowInsecure : true),
         randomizeSniPrefix: sub.randomizeSniPrefix !== undefined ? !!sub.randomizeSniPrefix : true,
-        randomizeHeaders: sub.randomizeHeaders !== undefined ? !!sub.randomizeHeaders : true,
+        headersMode: ['random', 'custom', 'original', 'none'].includes(sub.headersMode)
+            ? sub.headersMode
+            : (sub.randomizeHeaders !== false ? 'random' : (cleanStr(sub.headerKey) ? 'custom' : 'none')),
+        randomizeHeaders: (['random', 'custom', 'original', 'none'].includes(sub.headersMode) ? sub.headersMode === 'random' : (sub.randomizeHeaders !== false)),
         headerKey: cleanStr(sub.headerKey),
         headerValue: cleanStr(sub.headerValue),
         packetEncoding: cleanStr(sub.packetEncoding) || 'xudp',
@@ -261,6 +275,7 @@ function normalizeSubscription(sub) {
         earlyDataName: cleanStr(sub.earlyDataName),
         echConfig: ech.domain,
         echDns: ech.dns,
+        echKeepOriginal: !!sub.echKeepOriginal,
         echSingboxMode: ['modern', 'legacy', 'outbound_only'].includes(sub.echSingboxMode) ? sub.echSingboxMode : 'modern',
         ipPoolMode: normalizePoolMode(sub.ipPoolMode, legacyDirect),
         customIpList: toStrArray(sub.customIpList),
@@ -467,6 +482,7 @@ function migrateLegacyConfig(config) {
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
+            allowedTransports: normalizeTransports(p.allowedTransports),
             ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),
             domainsMode: normalizePoolMode(p.domainsMode, p.relayEnabled === false),
             portsMode: normalizePoolMode(p.portsMode, p.relayEnabled === false),
@@ -863,22 +879,68 @@ function extractSubTitleFromHeaders(urlStr, headers = null) {
     return '';
 }
 
-async function detectSubLinkTitle(urlStr, env = null, ctx = null) {
+function parseSubscriptionUserinfo(headerVal) {
+    const raw = cleanStr(headerVal);
+    if (!raw) return null;
+    const out = { upload: 0, download: 0, total: 0, expire: 0 };
+    let found = false;
+    raw.split(';').forEach(part => {
+        const [k, v] = part.split('=').map(x => cleanStr(x).toLowerCase());
+        const num = parseFloat(v);
+        if (k in out && !isNaN(num) && num >= 0) {
+            out[k] = Math.floor(num);
+            found = true;
+        }
+    });
+    if (!found || (out.upload === 0 && out.download === 0 && out.total === 0 && out.expire === 0)) return null;
+    return out;
+}
+
+async function readSubMetaMap(env) {
+    if (!env?.KV) return {};
+    try {
+        const raw = await env.KV.get('sub_meta_map');
+        const map = raw ? JSON.parse(raw) : {};
+        return (map && typeof map === 'object' && !Array.isArray(map)) ? map : {};
+    } catch { return {}; }
+}
+
+async function saveSubMetaEntries(env, updates) {
+    if (!env?.KV || !updates || !Object.keys(updates).length) return;
+    const now = Date.now();
+    const TTL = 24 * 60 * 60 * 1000;
+    const map = await readSubMetaMap(env);
+    for (const [u, rec] of Object.entries(updates)) {
+        if (u && rec) map[u] = { ...rec, ts: now };
+    }
+    const entries = Object.entries(map).filter(([, v]) => v && (now - (v.ts || 0) < TTL));
+    entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+    await env.KV.put('sub_meta_map', JSON.stringify(Object.fromEntries(entries.slice(0, 100))));
+}
+
+async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true) {
     const cleanUrl = cleanStr(urlStr);
-    if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return '';
+    if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return { name: '', userinfo: null };
     const hashName = extractSubTitleFromHeaders(cleanUrl, null);
-    if (hashName) return hashName;
+    if (hashName && !fetchUserinfo) return { name: hashName, userinfo: null };
     try {
         const resp = await fetchWithTimeout(cleanUrl, 3000);
-        if (!resp.ok) return '';
-        const detected = extractSubTitleFromHeaders(cleanUrl, resp.headers);
+        if (!resp.ok) return { name: hashName, userinfo: null };
+        const name = hashName || extractSubTitleFromHeaders(cleanUrl, resp.headers);
+        const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
         if (env?.KV && ctx) {
             const cacheKey = `sub_cache:${Base64.encode(cleanUrl)}`;
             const body = await resp.text().catch(() => '');
             if (body) ctx.waitUntil(env.KV.put(cacheKey, body, { expirationTtl: 900 }));
+            if (userinfo || name) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
         }
-        return detected;
-    } catch { return ''; }
+        return { name, userinfo };
+    } catch { return { name: hashName, userinfo: null }; }
+}
+
+async function detectSubLinkTitle(urlStr, env = null, ctx = null) {
+    const res = await detectSubLinkMeta(urlStr, env, ctx, true);
+    return res.name || '';
 }
 
 // @edgerelay-module: src/crypto.js
@@ -1102,6 +1164,23 @@ async function verifyTelegramInitData(initData, botToken, allowedChatIds) {
 }
 
 // @edgerelay-module: src/parsers.js
+function normalizeTransportType(raw) {
+    const t = cleanStr(raw).toLowerCase();
+    if (t === 'splithttp') return 'xhttp';
+    if (['ws', 'httpupgrade', 'xhttp', 'grpc'].includes(t)) return t;
+    return '';
+}
+
+function parsePipeHeaders(raw) {
+    const h = {};
+    const parts = cleanStr(raw).split('|');
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+        const k = cleanStr(parts[i]), v = cleanStr(parts[i + 1]);
+        if (k && k.toLowerCase() !== 'host' && v) h[k] = v;
+    }
+    return h;
+}
+
 function cleanParsedServer(obj) {
     if (!obj) return obj;
     ['host', 'add', 'sni', 'path', 'ps', 'address', 'password', 'name'].forEach(k => {
@@ -1131,23 +1210,42 @@ function decodeUriConfig(conf) {
 
     if (queryPart) {
         new URLSearchParams(queryPart).forEach((val, key) => {
-            result[key] = key === 'path' ? decodeURIComponent(val) : val;
+            result[key] = ['path', 'serviceName', 'extra'].includes(key) ? decodeURIComponent(val) : val;
             if (key === 'security' || key === 'tls') result.tls = (val === 'tls' || val === '1');
+            if (key === 'allowInsecure' || key === 'insecure') result.allowInsecure = (val === '1' || val === 'true');
+            if (key === 'headers') result.origHeaders = parsePipeHeaders(val);
+            if (key === 'ed' || key === 'max_early_data' || key === 'early_data_length') result.earlyDataLength = val;
+            if (key === 'early_data_header_name') result.earlyDataName = val;
         });
     }
+    result.transport = normalizeTransportType(result.type);
     result.address = result.add;
     return cleanParsedServer(result);
 }
 
-function extractOutboundFromJson(out) {
+function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
     if (!out || typeof out !== 'object') return { status: 'ignore' };
     if (out.type) {
         if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws' && !out.tls?.reality?.enabled) {
+        const tr = normalizeTransportType(out.transport?.type);
+        if (['vless', 'vmess', 'trojan'].includes(out.type) && tr && allowedSet.has(tr) && !out.tls?.reality?.enabled) {
+            const rawH = out.transport?.headers || {};
+            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
             const parsed = {
                 add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
-                path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
-                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
+                path: out.transport?.path || '',
+                host: out.transport?.host || rawH.Host || rawH.host || '',
+                serviceName: out.transport?.service_name || '',
+                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '',
+                fp: out.tls?.utls?.fingerprint || '',
+                alpn: Array.isArray(out.tls?.alpn) ? out.tls.alpn.join(',') : '',
+                allowInsecure: !!out.tls?.insecure,
+                ech: out.tls?.ech?.query_server_name || (Array.isArray(out.tls?.ech?.config) ? out.tls.ech.config.join('\n') : ''),
+                packetEncoding: out.packet_encoding || '',
+                earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
+                earlyDataName: out.transport?.early_data_header_name || '',
+                origHeaders,
+                net: tr, type: tr, transport: tr
             };
             if (out.type === 'vmess') parsed.ps = out.tag || '';
             else parsed.name = out.tag || '';
@@ -1158,8 +1256,9 @@ function extractOutboundFromJson(out) {
     if (out.protocol) {
         if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
         const stream = out.streamSettings || {};
-        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
-            const ws = stream.wsSettings || {};
+        const tr = normalizeTransportType(stream.network);
+        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && tr && allowedSet.has(tr) && stream.security !== 'reality') {
+            const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
             const tlsSet = stream.tlsSettings || {};
             const flat = out.settings?.address ? out.settings : null;
             const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
@@ -1167,10 +1266,23 @@ function extractOutboundFromJson(out) {
                 ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
                 : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
             if (!target?.address || !target?.port || !cred) return { status: 'skip' };
-            const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
+            const rawH = trSet.headers || {};
+            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
+            const host = trSet.host || trSet.authority || rawH.Host || rawH.host || '';
             const parsed = {
                 add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
-                path: ws.path || '', host, tls: stream.security === 'tls', sni: tlsSet.serverName || host || '', net: 'ws', type: 'ws'
+                path: trSet.path || '', host,
+                serviceName: trSet.serviceName || '',
+                mode: trSet.mode || (trSet.multiMode ? 'multi' : ''),
+                authority: trSet.authority || '',
+                extra: trSet.extra ? (typeof trSet.extra === 'string' ? trSet.extra : JSON.stringify(trSet.extra)) : '',
+                tls: stream.security === 'tls', sni: tlsSet.serverName || host || '',
+                fp: tlsSet.fingerprint || '',
+                alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
+                allowInsecure: !!tlsSet.allowInsecure,
+                ech: tlsSet.echConfigList || '',
+                origHeaders,
+                net: tr, type: tr, transport: tr
             };
             if (out.protocol === 'vmess') parsed.ps = out.tag || '';
             else parsed.name = out.tag || '';
@@ -1181,7 +1293,9 @@ function extractOutboundFromJson(out) {
     return { status: 'ignore' };
 }
 
-function parseConfigSource(rawText, depth = 0) {
+function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
+    const allowedSet = new Set((Array.isArray(allowedTransports) ? allowedTransports : ['ws']).map(normalizeTransportType).filter(Boolean));
+    if (!allowedSet.size) allowedSet.add('ws');
     let text = String(rawText || '').trim();
     if (text && /^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
         try {
@@ -1202,7 +1316,7 @@ function parseConfigSource(rawText, depth = 0) {
             if (list) {
                 isJsonInput = true;
                 for (const out of list) {
-                    const res = extractOutboundFromJson(out);
+                    const res = extractOutboundFromJson(out, allowedSet);
                     if (res.status === 'ok') tunnelable.push(res.item);
                     else if (res.status === 'skip') skippedCount++;
                 }
@@ -1224,11 +1338,16 @@ function parseConfigSource(rawText, depth = 0) {
                     if (link.toLowerCase().startsWith('vmess://')) {
                         parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
                         type = 'vmess';
+                        parsed.transport = normalizeTransportType(parsed.net);
+                        if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
+                        if (parsed.headers && typeof parsed.headers === 'object') parsed.origHeaders = parsed.headers;
                     } else {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
                     }
-                    if (((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) && parsed.security !== 'reality') {
+                    const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                    if (tr && allowedSet.has(tr) && parsed.security !== 'reality') {
+                        parsed.transport = tr;
                         tunnelable.push({ parsed, type });
                     } else skippedCount++;
                 } catch { skippedCount++; }
@@ -1238,7 +1357,7 @@ function parseConfigSource(rawText, depth = 0) {
                 try {
                     const decoded = Base64.decode(rawLine);
                     if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
-                        const subRes = parseConfigSource(decoded, depth + 1);
+                        const subRes = parseConfigSource(decoded, depth + 1, allowedTransports);
                         tunnelable.push(...subRes.tunnelable);
                         subLinks.push(...subRes.subLinks);
                         skippedCount += subRes.skippedCount;
@@ -1600,7 +1719,8 @@ function generateDpiBypassHeaders() {
     return headers;
 }
 
-function resolveFingerprint(sub, config) {
+function resolveFingerprint(sub, config, origFp = '') {
+    if (sub.fpMode === 'original') return cleanStr(origFp);
     if (sub.fpMode === 'unsafe') return 'unsafe';
     if (sub.fpMode === 'none') return 'none';
     if (sub.fpMode === 'omit') return '';
@@ -1610,7 +1730,8 @@ function resolveFingerprint(sub, config) {
     return pool[Math.floor(Math.random() * pool.length)];
 }
 
-function resolveAlpn(sub, config) {
+function resolveAlpn(sub, config, origAlpn = '') {
+    if (sub.alpnMode === 'original') return cleanStr(origAlpn);
     if (sub.alpnMode === 'none') return '';
     if (sub.alpnMode === 'custom') return cleanStr(sub.alpnCustom);
     if (sub.alpnMode && sub.alpnMode !== 'random_list') return sub.alpnMode;
@@ -1619,20 +1740,26 @@ function resolveAlpn(sub, config) {
 }
 
 function buildServerDescriptor({
-    serverType, tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
+    serverType, transport = 'ws', tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
+    serviceName = '', transportMode = '', xhttpExtra = '', grpcAuthority = '',
     fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
     insecure, packetEncoding, earlyDataLength, earlyDataName,
-    randomizeHeaders, headerKey, headerValue, echDomain, echDns, echSingboxMode
+    headersMode = 'random', origHeaders = null, headerKey, headerValue, echDomain, echDns, echSingboxMode
 }) {
     const headers = {};
     if (cleanStr(host)) headers["Host"] = host.trim();
-    if (randomizeHeaders) {
+    if (headersMode === 'random') {
         Object.assign(headers, generateDpiBypassHeaders());
-    } else if (headerKey?.trim() && headerValue?.trim()) {
+    } else if (headersMode === 'custom' && headerKey?.trim() && headerValue?.trim()) {
         headers[headerKey.trim()] = headerValue.trim();
+    } else if (headersMode === 'original' && origHeaders && typeof origHeaders === 'object') {
+        Object.entries(origHeaders).forEach(([k, val]) => {
+            if (k && k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '') headers[k] = String(val);
+        });
     }
     return {
-        serverType, tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
+        serverType, transport: transport || 'ws', tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
+        serviceName: cleanStr(serviceName), transportMode: cleanStr(transportMode), xhttpExtra: cleanStr(xhttpExtra), grpcAuthority: cleanStr(grpcAuthority),
         fingerprint, alpn, fragmentMode, fragmentFallbackDelay,
         fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
         insecure: !!insecure, packetEncoding,
@@ -1692,12 +1819,23 @@ function toSingboxOutbound(v, hasDnsBlock = false) {
         }
     }
 
-    outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
-    if (v.earlyDataLength) {
-        const ed = parseInt(v.earlyDataLength, 10);
-        if (ed > 0) outbound.transport.max_early_data = ed;
+    const tr = v.transport || 'ws';
+    if (tr === 'grpc') {
+        outbound.transport = { type: 'grpc', service_name: v.serviceName || '' };
+    } else if (tr === 'httpupgrade') {
+        outbound.transport = { type: 'httpupgrade', host: v.host || '', path: v.path || '/', headers: { ...v.headers } };
+        delete outbound.transport.headers.Host;
+    } else if (tr === 'xhttp') {
+        outbound.transport = { type: 'xhttp', host: v.host || '', path: v.path || '/' };
+        if (v.transportMode) outbound.transport.mode = v.transportMode;
+    } else {
+        outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
+        if (v.earlyDataLength) {
+            const ed = parseInt(v.earlyDataLength, 10);
+            if (ed > 0) outbound.transport.max_early_data = ed;
+        }
+        if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
     }
-    if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
     return outbound;
 }
 
@@ -1716,9 +1854,20 @@ function buildXrayUriParams(v) {
     const params = [];
     params.push(`security=${v.tlsEnabled ? 'tls' : 'none'}`);
     if (v.serverType === 'vless') params.push('encryption=none');
-    params.push('type=ws');
-    if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
-    params.push(`path=${encodeURIComponent(v.path)}`);
+    const tr = v.transport || 'ws';
+    params.push(`type=${encodeURIComponent(tr)}`);
+    if (tr === 'grpc') {
+        if (v.serviceName) params.push(`serviceName=${encodeURIComponent(v.serviceName)}`);
+        if (v.grpcAuthority || v.host) params.push(`authority=${encodeURIComponent(v.grpcAuthority || v.host)}`);
+        if (v.transportMode) params.push(`mode=${encodeURIComponent(v.transportMode)}`);
+    } else {
+        if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
+        params.push(`path=${encodeURIComponent(v.path)}`);
+        if (tr === 'xhttp') {
+            if (v.transportMode) params.push(`mode=${encodeURIComponent(v.transportMode)}`);
+            if (v.xhttpExtra) params.push(`extra=${encodeURIComponent(v.xhttpExtra)}`);
+        }
+    }
 
     if (v.tlsEnabled) {
         if (v.sni) params.push(`sni=${encodeURIComponent(v.sni)}`);
@@ -1764,9 +1913,13 @@ function toStandardUri(v) {
         return `${v.serverType}://${encodeURIComponent(v.uuidOrPassword)}@${formattedHost}:${v.port}?${buildXrayUriParams(v).join('&')}#${encodeURIComponent(v.tag)}`;
     }
     if (v.serverType === 'vmess') {
+        const tr = v.transport || 'ws';
         const vmessObj = {
             v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
-            aid: 0, scy: "auto", net: "ws", type: "none", host: v.host || "", path: v.path || "/", tls: v.tlsEnabled ? "tls" : ""
+            aid: 0, scy: "auto", net: tr, type: tr === 'grpc' ? (v.transportMode || "gun") : "none",
+            host: tr === 'grpc' ? (v.grpcAuthority || v.host || "") : (v.host || ""),
+            path: tr === 'grpc' ? (v.serviceName || "") : (v.path || "/"),
+            tls: v.tlsEnabled ? "tls" : ""
         };
         if (v.tlsEnabled) {
             if (v.sni) vmessObj.sni = v.sni;
@@ -1810,6 +1963,8 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const isDirectIp = sub.ipPoolMode === 'direct';
     const isDirectDomain = sub.domainsMode === 'direct';
     const isDirectPort = sub.portsMode === 'direct';
+    const transport = parsedServer.transport || normalizeTransportType(serverType === 'vmess' ? parsedServer.net : parsedServer.type) || 'ws';
+    if (!isDirectDomain && transport !== 'ws') return variants;
 
     const origServer = cleanStr(parsedServer.add) || cleanStr(parsedServer.host);
     const origTls = ['tls', true, '1', 1].includes(parsedServer.tls) || cleanStr(parsedServer.security).toLowerCase() === 'tls';
@@ -1868,12 +2023,22 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
         domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
     };
 
+    const effInsecure = sub.allowInsecure === 'original' ? !!parsedServer.allowInsecure : !!sub.allowInsecure;
+    const effPacketEnc = sub.packetEncoding === 'original' ? cleanStr(parsedServer.packetEncoding) : sub.packetEncoding;
+    const effEdLen = sub.earlyDataLength === 'original' ? cleanStr(parsedServer.earlyDataLength) : sub.earlyDataLength;
+    const effEdName = sub.earlyDataName === 'original' ? cleanStr(parsedServer.earlyDataName) : sub.earlyDataName;
+    const origEchSplit = (sub.echKeepOriginal && parsedServer.ech) ? splitEchInput(parsedServer.ech, '') : null;
+    const effEchDom = origEchSplit ? origEchSplit.domain : sub.echConfig;
+    const effEchDns = origEchSplit ? origEchSplit.dns : sub.echDns;
+    const effHeadersMode = sub.headersMode || (sub.randomizeHeaders ? 'random' : (cleanStr(sub.headerKey) ? 'custom' : 'none'));
+
     const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled) => {
         const route = pickRouting(tlsEnabled);
         if (!route || !serverAddr) return;
-        const dirPrefix = isDirectDomain ? 'Direct-' : '';
+        const dirPrefix = isDirectDomain ? (transport !== 'ws' ? `Direct-${transport.toUpperCase()}-` : 'Direct-') : '';
         variants.push(buildServerDescriptor({
             serverType,
+            transport,
             tag: getFullName(`[${dirPrefix}${tagSuffix}]`),
             server: serverAddr,
             port: portNum,
@@ -1882,21 +2047,26 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
             sni: tlsEnabled ? (route.rawSni ? route.sni : randomizeCase(route.sni)) : '',
             host: route.host,
             path: finalPath,
-            fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
-            alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
+            serviceName: parsedServer.serviceName || '',
+            transportMode: parsedServer.mode || '',
+            xhttpExtra: parsedServer.extra || '',
+            grpcAuthority: parsedServer.authority || '',
+            fingerprint: tlsEnabled ? resolveFingerprint(sub, config, parsedServer.fp) : '',
+            alpn: tlsEnabled ? resolveAlpn(sub, config, parsedServer.alpn) : '',
             fragmentMode: sub.fragmentMode,
             fragmentFallbackDelay: sub.fragmentFallbackDelay,
             fnfCsValue: tlsEnabled ? fnfCsValue : '',
             fnfFmValue: tlsEnabled ? fnfFmValue : '',
-            insecure: sub.allowInsecure,
-            packetEncoding: sub.packetEncoding,
-            earlyDataLength: sub.earlyDataLength,
-            earlyDataName: sub.earlyDataName,
-            randomizeHeaders: sub.randomizeHeaders,
+            insecure: effInsecure,
+            packetEncoding: effPacketEnc,
+            earlyDataLength: effEdLen,
+            earlyDataName: effEdName,
+            headersMode: effHeadersMode,
+            origHeaders: parsedServer.origHeaders || null,
             headerKey: sub.headerKey,
             headerValue: sub.headerValue,
-            echDomain: tlsEnabled ? sub.echConfig : '',
-            echDns: tlsEnabled ? sub.echDns : '',
+            echDomain: tlsEnabled ? effEchDom : '',
+            echDns: tlsEnabled ? effEchDns : '',
             echSingboxMode: sub.echSingboxMode
         }));
     };
@@ -1963,8 +2133,9 @@ function makeServerDupKey(parsed, type) {
     const uuid = type === 'trojan' ? parsed.password : parsed.id;
     const addr = parsed.host || parsed.add || '';
     const port = cleanStr(parsed.port);
-    const path = parsed.path || '';
-    return `${type}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
+    const path = parsed.serviceName || parsed.path || '';
+    const tr = parsed.transport || 'ws';
+    return `${type}|${tr}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
 }
 
 async function buildSubscriptionContent(request, env, ctx, config, sub) {
@@ -1972,6 +2143,8 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
     const url = new URL(request.url);
     const customSublink = url.searchParams.get('sublink');
     const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
+    const effTransports = sub.domainsMode === 'direct' ? normalizeTransports(sub.allowedTransports) : ['ws'];
+    const effTrSet = new Set(effTransports);
 
     if (sub.includeCustomServers && config.customServers?.length) {
         const selSet = sub.customServerMode === 'selected' ? new Set((sub.selectedCustomServers || []).map(x => x.trim())) : null;
@@ -1983,12 +2156,16 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (serverLink.startsWith('vmess://')) {
                     parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
                     type = 'vmess';
+                    parsed.transport = normalizeTransportType(parsed.net);
+                    if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                 } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
                     parsed = decodeUriConfig(serverLink);
                     type = parsed.protocol;
                 } else continue;
 
-                if (!((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws'))) continue;
+                const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                if (!tr || !effTrSet.has(tr)) continue;
+                parsed.transport = tr;
 
                 if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
                 else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
@@ -2016,8 +2193,11 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
             try {
                 const resp = await fetchWithTimeout(subLink, 2500);
                 if (!resp.ok) return null;
+                const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
+                const detectedName = extractSubTitleFromHeaders(subLink, resp.headers);
                 const text = await resp.text();
                 ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
+                if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
                 return { subLink, text };
             } catch { return null; }
         }));
@@ -2029,7 +2209,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
         for (const result of fetchedResults) {
             if (!result) { subCounter++; continue; }
-            const { tunnelable } = parseConfigSource(result.text);
+            const { tunnelable } = parseConfigSource(result.text, 0, effTransports);
             const linkDedupeOn = subDedupeOn && (config.sublinkDedupe?.[result.subLink] !== false);
             const subTag = (useSubName && cleanStr(config.sublinkNames?.[result.subLink]))
                 ? cleanStr(config.sublinkNames[result.subLink])
@@ -2103,7 +2283,8 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
 
 async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlHostname) {
     const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
-    const parsedDirect = parseConfigSource(rawInput);
+    const effTransports = optSub.domainsMode === 'direct' ? normalizeTransports(optSub.allowedTransports) : ['ws'];
+    const parsedDirect = parseConfigSource(rawInput, 0, effTransports);
     const rawTunnelable = [...parsedDirect.tunnelable];
     let skippedCount = parsedDirect.skippedCount;
     let fetchedSubsCount = 0;
@@ -2128,7 +2309,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
         for (const body of fetched) {
             if (!body) { failedSubsCount++; continue; }
             fetchedSubsCount++;
-            const subRes = parseConfigSource(body);
+            const subRes = parseConfigSource(body, 0, effTransports);
             rawTunnelable.push(...subRes.tunnelable);
             skippedCount += subRes.skippedCount;
         }
@@ -2601,6 +2782,24 @@ function tgConfirmView(text, confirmLabel, okCallback, cancelCallback) {
     };
 }
 
+const TG_GEN_MODE_ITEMS = [
+    ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
+    ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
+    ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
+];
+const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC']];
+
+function tgBuildToggleRows(items, activeSet, cbPrefix, cols = 2) {
+    const rows = [];
+    for (let i = 0; i < items.length; i += cols) {
+        rows.push(items.slice(i, i + cols).map(([key, label]) => ({
+            text: `${activeSet.has(key) ? '✅' : '⬜'} ${label}`,
+            callback_data: `${cbPrefix}${key}`
+        })));
+    }
+    return rows;
+}
+
 async function tgClearPromptMode(env, chatId) {
     const st = await tgGetState(env, chatId);
     if (st.mode) {
@@ -2834,6 +3033,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
             fpMode: isFnf ? 'unsafe' : 'random_list',
             genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
+            allowedTransports: normalizeTransports(prefs.allowedTransports),
             ipPoolMode: prefs.ipPoolMode || 'global',
             domainsMode: prefs.domainsMode || 'global',
             portsMode: prefs.portsMode || 'global',
@@ -2925,7 +3125,8 @@ function tgBuildConvertSettingsView(config) {
             { text: `Method: ${fragLabel}`, callback_data: 'conv_t:fragmentMode' }
         ],
         [
-            { text: `🎛 Gen Modes (${(p.genModes || []).length})`, callback_data: 'conv_modes' },
+            { text: `🎛 Modes (${(p.genModes || []).length})`, callback_data: 'conv_modes' },
+            { text: `🔌 Tr (${normalizeTransports(p.allowedTransports).length})`, callback_data: 'conv_trs' },
             { text: `📦 ${p.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }
         ],
         [
@@ -2946,22 +3147,17 @@ function tgBuildConvertSettingsView(config) {
 }
 
 function tgBuildConvertModesView(config) {
-    const p = tgGetConvertPrefs(config);
-    const active = new Set(p.genModes || []);
-    const modes = [
-        ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
-        ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
-        ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
-    ];
-    const rows = [];
-    for (let i = 0; i < modes.length; i += 2) {
-        rows.push(modes.slice(i, i + 2).map(([key, label]) => ({
-            text: `${active.has(key) ? '✅' : '⬜'} ${label}`,
-            callback_data: `conv_m:${key}`
-        })));
-    }
+    const active = new Set(tgGetConvertPrefs(config).genModes || []);
+    const rows = tgBuildToggleRows(TG_GEN_MODE_ITEMS, active, 'conv_m:', 2);
     rows.push([{ text: '« Settings', callback_data: 'conv_cfg' }, { text: '« Quick Convert', callback_data: 'conv' }]);
     return { text: '<b>🎛 Quick Convert — Generation Modes</b>\nTap to toggle output variants:', kb: { inline_keyboard: rows } };
+}
+
+function tgBuildConvertTransportsView(config) {
+    const active = new Set(normalizeTransports(tgGetConvertPrefs(config).allowedTransports));
+    const rows = tgBuildToggleRows(TG_TRANSPORT_ITEMS, active, 'conv_tr:', 2);
+    rows.push([{ text: '« Settings', callback_data: 'conv_cfg' }, { text: '« Quick Convert', callback_data: 'conv' }]);
+    return { text: '<b>🔌 Quick Convert — Allowed Transports</b>\n<i>Non-WS transports require Domains = Direct.</i>', kb: { inline_keyboard: rows } };
 }
 
 function tgBuildAuthView(config) {
@@ -3311,6 +3507,27 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const v = tgBuildConvertModesView(config);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_trs') {
+        const v = tgBuildConvertTransportsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('conv_tr:')) {
+        const tr = data.slice(8);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.presetSubId = '';
+        const set = new Set(normalizeTransports(prefs.allowedTransports));
+        if (set.has(tr)) {
+            if (set.size <= 1) return tgAnswer(token, cb.id, 'Keep at least 1 transport active', true);
+            set.delete(tr);
+        } else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
+        prefs.allowedTransports = [...set];
+        config.telegramConvertPrefs = prefs;
+        config = await saveConfig(env, config);
+        const v = tgBuildConvertTransportsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Transports updated!');
     }
     if (data === 'conv_tok') {
         const v = tgBuildConvertTokenView(config);
@@ -3774,7 +3991,7 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
         const existing = new Set((config.customServers || []).map(x => x.trim()));
         let added = 0, skipped = 0;
         for (const line of lines) {
-            const parsed = parseConfigSource(line);
+            const parsed = parseConfigSource(line, 0, ALL_TRANSPORTS);
             if (parsed.tunnelable.length && /^(vmess|vless|trojan):\/\//i.test(line)) {
                 if (!existing.has(line)) { config.customServers.push(line); existing.add(line); added++; }
                 else skipped++;
@@ -4073,21 +4290,37 @@ function tgBuildSubLinksView(config, page = 0) {
     };
 }
 
-function tgBuildSubLinkDetail(config, idx) {
+function tgFormatBytes(bytes) {
+    const b = Number(bytes) || 0;
+    if (b <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+    return (b / Math.pow(1024, i)).toFixed(i >= 3 ? 2 : 1).replace(/\.0+$/, '') + ' ' + units[i];
+}
+
+function tgBuildSubLinkDetail(config, idx, meta = null) {
     const urlStr = (config.defaultSublink || [])[idx];
     if (!urlStr) return tgBuildSubLinksView(config, 0);
     const label = (config.sublinkNames || {})[urlStr] || '';
     const dedupeOn = config.sublinkDedupe?.[urlStr] !== false;
     const page = Math.floor(idx / TG_PAGE_SIZE);
+    let infoLines = '';
+    const ui = meta?.userinfo;
+    if (ui) {
+        const used = (ui.upload || 0) + (ui.download || 0);
+        if (ui.total > 0) infoLines += `Traffic: <b>${tgFormatBytes(used)} / ${tgFormatBytes(ui.total)}</b>\n`;
+        else if (used > 0) infoLines += `Used Traffic: <b>${tgFormatBytes(used)}</b>\n`;
+        if (ui.expire > 0) infoLines += `Expiry: <b>${tgFormatExpiryShort(ui.expire * 1000)}</b>\n`;
+    }
     return {
         text:
             `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
             `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n` +
-            `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n\n` +
-            `URL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
+            `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n` +
+            infoLines + `\nURL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
         kb: {
             inline_keyboard: [
-                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Name', callback_data: `sl_det:${idx}` }],
+                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Info', callback_data: `sl_det:${idx}` }],
                 [{ text: `🧹 Dedupe: ${dedupeOn ? 'ON' : 'OFF'}`, callback_data: `sl_dedup:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
                 [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
             ]
@@ -4214,27 +4447,14 @@ function tgBuildDomainListView(config, kind, page = 0) {
 }
 
 function tgBuildPortsView(config) {
-    const tlsSet = new Set(config.portListTLS || []);
-    const noTlsSet = new Set(config.portListNoTLS || []);
-    const rows = [[{ text: '── TLS Ports ──', callback_data: 'noop' }]];
-    for (let i = 0; i < ALL_TLS_PORTS.length; i += 3) {
-        rows.push(ALL_TLS_PORTS.slice(i, i + 3).map(p => ({
-            text: `${tlsSet.has(p) ? '✅' : '⬜'} ${p}`,
-            callback_data: `pt:t:${p}`
-        })));
-    }
-    rows.push([{ text: '── No-TLS Ports ──', callback_data: 'noop' }]);
-    for (let i = 0; i < ALL_NOTLS_PORTS.length; i += 3) {
-        rows.push(ALL_NOTLS_PORTS.slice(i, i + 3).map(p => ({
-            text: `${noTlsSet.has(p) ? '✅' : '⬜'} ${p}`,
-            callback_data: `pt:n:${p}`
-        })));
-    }
-    rows.push([{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]);
-    return {
-        text: '<b>🔌 Global Ports</b>\nTap any port to toggle it on/off:',
-        kb: { inline_keyboard: rows }
-    };
+    const rows = [
+        [{ text: '── TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_TLS_PORTS.map(p => [p, String(p)]), new Set(config.portListTLS || []), 'pt:t:', 3),
+        [{ text: '── No-TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_NOTLS_PORTS.map(p => [p, String(p)]), new Set(config.portListNoTLS || []), 'pt:n:', 3),
+        [{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]
+    ];
+    return { text: '<b>🔌 Global Ports</b>\nTap any port to toggle it on/off:', kb: { inline_keyboard: rows } };
 }
 
 async function handleManageCallback(cb, env, ctx, config) {
@@ -4393,7 +4613,10 @@ async function handleManageCallback(cb, env, ctx, config) {
         return true;
     }
     if (data.startsWith('sl_v:')) {
-        const v = tgBuildSubLinkDetail(config, parseInt(data.slice(5), 10));
+        const idx = parseInt(data.slice(5), 10);
+        const urlStr = (config.defaultSublink || [])[idx] || '';
+        const metaMap = urlStr ? await readSubMetaMap(env) : {};
+        const v = tgBuildSubLinkDetail(config, idx, metaMap[urlStr] || null);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         await tgAnswer(token, cb.id);
         return true;
@@ -4415,15 +4638,16 @@ async function handleManageCallback(cb, env, ctx, config) {
         const idx = parseInt(data.slice(7), 10);
         const urlStr = (config.defaultSublink || [])[idx];
         if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
-        await tgAnswer(token, cb.id, 'Detecting subscription name...');
-        const found = await detectSubLinkTitle(urlStr, env, ctx);
-        if (found) {
+        await tgAnswer(token, cb.id, 'Fetching title & traffic info...');
+        const meta = await detectSubLinkMeta(urlStr, env, ctx, true);
+        if (meta.name) {
             if (!config.sublinkNames || typeof config.sublinkNames !== 'object') config.sublinkNames = {};
-            config.sublinkNames[urlStr] = found;
+            config.sublinkNames[urlStr] = meta.name;
             config = await saveConfig(env, config);
         }
-        const v = tgBuildSubLinkDetail(config, idx);
-        await tgEdit(token, chatId, msgId, (found ? `✅ Detected: <b>${tgEscapeHtml(found)}</b>\n\n` : 'ℹ️ No title header found.\n\n') + v.text, v.kb);
+        const v = tgBuildSubLinkDetail(config, idx, meta);
+        const note = (meta.name || meta.userinfo) ? '✅ Updated subscription info!\n\n' : 'ℹ️ No title or traffic headers found.\n\n';
+        await tgEdit(token, chatId, msgId, note + v.text, v.kb);
         return true;
     }
     if (data === 'sl_add' || data.startsWith('sl_ren:')) {
@@ -4742,7 +4966,7 @@ function tgBuildSubEditHub(config, idx) {
         kb: {
             inline_keyboard: [
                 [{ text: '🏷 Rename', callback_data: `se_ren:${idx}` }, { text: '🔗 Edit Path', callback_data: `se_path:${idx}` }],
-                [{ text: '🎲 Random Path', callback_data: `se_rpath:${idx}` }, { text: `🎛 Gen Modes (${(sub.genModes || []).length})`, callback_data: `se_modes:${idx}` }],
+                [{ text: '🎲 Random Path', callback_data: `se_rpath:${idx}` }, { text: `🎛 Modes (${(sub.genModes || []).length})`, callback_data: `se_modes:${idx}` }, { text: `🔌 Tr (${(sub.allowedTransports || ['ws']).length})`, callback_data: `se_trs:${idx}` }],
                 [
                     { text: `📝 Custom: ${sub.includeCustomServers ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeCustomServers` },
                     { text: `🔗 SubLinks: ${sub.includeSubLinks ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeSubLinks` }
@@ -4762,21 +4986,21 @@ function tgBuildSubEditHub(config, idx) {
 function tgBuildSubModesView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
-    const active = new Set(sub.genModes || []);
-    const modes = [
-        ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
-        ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
-        ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
-    ];
-    const rows = [];
-    for (let i = 0; i < modes.length; i += 2) {
-        rows.push(modes.slice(i, i + 2).map(([key, label]) => ({
-            text: `${active.has(key) ? '✅' : '⬜'} ${label}`,
-            callback_data: `se_m:${idx}:${key}`
-        })));
-    }
+    const rows = tgBuildToggleRows(TG_GEN_MODE_ITEMS, new Set(sub.genModes || []), `se_m:${idx}:`, 2);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: `<b>🎛 Generation Modes — ${tgEscapeHtml(sub.name)}</b>\nTap to toggle output variants:`, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubTransportsView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const rows = tgBuildToggleRows(TG_TRANSPORT_ITEMS, new Set(normalizeTransports(sub.allowedTransports)), `se_tr:${idx}:`, 2);
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return {
+        text: `<b>🔌 Allowed Transports — ${tgEscapeHtml(sub.name)}</b>\n` +
+            (sub.domainsMode === 'direct' ? 'CF Domains = <code>direct</code> (all 4 transports active).' : '<i>Note: Non-WS transports only activate when CF Domains = <code>direct</code>.</i>'),
+        kb: { inline_keyboard: rows }
+    };
 }
 
 function tgBuildSubFragView(config, idx) {
@@ -4809,8 +5033,8 @@ function tgBuildSubEchView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
     const rows = Object.entries(TG_ECH_PRESETS).map(([k, p]) => [{ text: `🔒 ${p.label}`, callback_data: `se_echp:${idx}:${k}` }]);
-    const bottom = [{ text: '✏️ Custom ECH+DNS', callback_data: `se_echc:${idx}` }, { text: '✖ Disable ECH', callback_data: `se_echp:${idx}:off` }];
-    rows.push(bottom);
+    rows.push([{ text: `🧬 Keep Original ECH: ${sub.echKeepOriginal ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:echKeepOriginal` }]);
+    rows.push([{ text: '✏️ Custom ECH+DNS', callback_data: `se_echc:${idx}` }, { text: '✖ Disable ECH', callback_data: `se_echp:${idx}:off` }]);
     if (sub.coreType === 'singbox') {
         rows.push([{ text: `📐 Sing-box Schema: ${sub.echSingboxMode || 'modern'}`, callback_data: `se_echs:${idx}` }]);
     }
@@ -4830,20 +5054,22 @@ function tgBuildSubTlsView(config, idx) {
     if (!sub) return tgBuildSubsListView(config, 0);
     const fpLabel = sub.fpMode === 'custom' ? (sub.fpCustom || 'custom') : (sub.fpMode || 'random_list');
     const alpnLabel = sub.alpnMode === 'custom' ? (sub.alpnCustom || 'custom') : (sub.alpnMode || 'random_list');
+    const insLabel = sub.allowInsecure === 'original' ? 'Original' : (sub.allowInsecure ? 'ON' : 'OFF');
+    const hdrLabel = sub.headersMode || (sub.randomizeHeaders ? 'random' : 'none');
     return {
         text:
             `<b>🧬 TLS, Fingerprint &amp; Headers — ${tgEscapeHtml(sub.name)}</b>\n` +
-            `Fingerprint: <code>${tgEscapeHtml(fpLabel)}</code> · ALPN: <code>${tgEscapeHtml(alpnLabel)}</code>\n` +
-            `Packet Encoding: <code>${tgEscapeHtml(sub.packetEncoding || 'xudp')}</code>`,
+            `FP: <code>${tgEscapeHtml(fpLabel)}</code> · ALPN: <code>${tgEscapeHtml(alpnLabel)}</code>\n` +
+            `Insecure: <b>${insLabel}</b> · Headers: <b>${tgEscapeHtml(hdrLabel)}</b> · PktEnc: <code>${tgEscapeHtml(sub.packetEncoding || 'xudp')}</code>`,
         kb: {
             inline_keyboard: [
                 [{ text: `FP: ${fpLabel}`, callback_data: `se_t:${idx}:fpMode` }, { text: `ALPN: ${alpnLabel}`, callback_data: `se_t:${idx}:alpnMode` }],
                 [
-                    { text: `Insecure: ${sub.allowInsecure ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:allowInsecure` },
+                    { text: `Insecure: ${insLabel}`, callback_data: `se_t:${idx}:allowInsecure` },
                     { text: `Rand SNI: ${sub.randomizeSniPrefix ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:randomizeSniPrefix` }
                 ],
                 [
-                    { text: `DPI Headers: ${sub.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:randomizeHeaders` },
+                    { text: `Headers: ${hdrLabel}`, callback_data: `se_t:${idx}:headersMode` },
                     { text: `PktEnc: ${sub.packetEncoding || 'xudp'}`, callback_data: `se_t:${idx}:packetEncoding` }
                 ],
                 [{ text: '« Edit Profile', callback_data: `se:${idx}` }]
@@ -4900,17 +5126,13 @@ function tgBuildSubTokenPicker(config, idx) {
 function tgBuildSubPortsView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
-    const tlsSet = new Set(sub.customPortsTLS || []);
-    const noTlsSet = new Set(sub.customPortsNoTLS || []);
-    const rows = [[{ text: '── Custom TLS Ports ──', callback_data: 'noop' }]];
-    for (let i = 0; i < ALL_TLS_PORTS.length; i += 3) {
-        rows.push(ALL_TLS_PORTS.slice(i, i + 3).map(p => ({ text: `${tlsSet.has(p) ? '✅' : '⬜'} ${p}`, callback_data: `se_ptg:${idx}:t:${p}` })));
-    }
-    rows.push([{ text: '── Custom No-TLS Ports ──', callback_data: 'noop' }]);
-    for (let i = 0; i < ALL_NOTLS_PORTS.length; i += 3) {
-        rows.push(ALL_NOTLS_PORTS.slice(i, i + 3).map(p => ({ text: `${noTlsSet.has(p) ? '✅' : '⬜'} ${p}`, callback_data: `se_ptg:${idx}:n:${p}` })));
-    }
-    rows.push([{ text: '« Auth & Overrides', callback_data: `se_adv:${idx}` }]);
+    const rows = [
+        [{ text: '── Custom TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_TLS_PORTS.map(p => [p, String(p)]), new Set(sub.customPortsTLS || []), `se_ptg:${idx}:t:`, 3),
+        [{ text: '── Custom No-TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_NOTLS_PORTS.map(p => [p, String(p)]), new Set(sub.customPortsNoTLS || []), `se_ptg:${idx}:n:`, 3),
+        [{ text: '« Auth & Overrides', callback_data: `se_adv:${idx}` }]
+    ];
     return { text: `<b>🔌 Custom Ports — ${tgEscapeHtml(sub.name)}</b>\nTap ports to toggle:`, kb: { inline_keyboard: rows } };
 }
 
@@ -4958,6 +5180,21 @@ async function handleSubEditorCallback(cb, env, config) {
 
     if (cmd === 'se') { const v = tgBuildSubEditHub(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_modes') { const v = tgBuildSubModesView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_trs') { const v = tgBuildSubTransportsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_tr') {
+        const tr = parts[2];
+        const set = new Set(normalizeTransports(sub.allowedTransports));
+        if (set.has(tr)) {
+            if (set.size <= 1) { await tgAnswer(token, cb.id, 'Keep at least 1 transport selected', true); return true; }
+            set.delete(tr);
+        } else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
+        sub.allowedTransports = [...set];
+        config = await saveConfig(env, config);
+        const v = tgBuildSubTransportsView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
     if (cmd === 'se_frag') { const v = tgBuildSubFragView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_ech') { const v = tgBuildSubEchView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_tls') { const v = tgBuildSubTlsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
@@ -5060,16 +5297,23 @@ async function handleSubEditorCallback(cb, env, config) {
     if (cmd === 'se_t') {
         const field = parts[2];
         const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
-        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
+        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'randomizeSniPrefix', 'echKeepOriginal'].includes(field)) {
             sub[field] = !sub[field];
+        } else if (field === 'allowInsecure') {
+            const cur = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure ? 'true' : 'false');
+            const nxt = cycle(['true', 'false', 'original'], cur);
+            sub.allowInsecure = nxt === 'original' ? 'original' : (nxt === 'true');
+        } else if (field === 'headersMode') {
+            sub.headersMode = cycle(['random', 'custom', 'original', 'none'], sub.headersMode || 'random');
+            sub.randomizeHeaders = sub.headersMode === 'random';
         } else if (field === 'subPrefixMode') {
             sub.subPrefixMode = sub.subPrefixMode === 'name' ? 'index' : 'name';
         } else if (field === 'fpMode') {
-            sub.fpMode = cycle(['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
+            sub.fpMode = cycle(['random_list', 'original', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
         } else if (field === 'alpnMode') {
-            sub.alpnMode = cycle(['random_list', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
+            sub.alpnMode = cycle(['random_list', 'original', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
         } else if (field === 'packetEncoding') {
-            sub.packetEncoding = cycle(['xudp', 'packet', 'none'], sub.packetEncoding || 'xudp');
+            sub.packetEncoding = cycle(['xudp', 'packet', 'original', 'none'], sub.packetEncoding || 'xudp');
         } else if (field === 'proxyAuthMode') {
             sub.proxyAuthMode = cycle(['inherit', 'disabled', 'token'], sub.proxyAuthMode || 'inherit');
         } else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
@@ -5080,9 +5324,9 @@ async function handleSubEditorCallback(cb, env, config) {
             }
         }
         config = await saveConfig(env, config);
-        const isTls = ['fpMode', 'alpnMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders', 'packetEncoding'].includes(field);
+        const isTls = ['fpMode', 'alpnMode', 'allowInsecure', 'randomizeSniPrefix', 'headersMode', 'packetEncoding'].includes(field);
         const isAdv = ['proxyAuthMode', 'ipPoolMode', 'domainsMode', 'portsMode'].includes(field);
-        const v = isTls ? tgBuildSubTlsView(config, idx) : (isAdv ? tgBuildSubAdvView(config, idx) : tgBuildSubEditHub(config, idx));
+        const v = field === 'echKeepOriginal' ? tgBuildSubEchView(config, idx) : (isTls ? tgBuildSubTlsView(config, idx) : (isAdv ? tgBuildSubAdvView(config, idx) : tgBuildSubEditHub(config, idx)));
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         await tgAnswer(token, cb.id, 'Saved');
         return true;
@@ -5498,11 +5742,21 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     if (relativePath === '/sublink-meta' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
-            const { urls } = await request.json();
-            const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 10);
-            const entries = await Promise.all(list.map(async (u) => [u, await detectSubLinkTitle(u, env, ctx)]));
-            const names = Object.fromEntries(entries.filter(([, n]) => !!n));
-            return new Response(JSON.stringify({ names }), { headers: { 'Content-Type': 'application/json' } });
+            const { urls, cacheOnly } = await request.json();
+            const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 20);
+            if (cacheOnly) {
+                const map = await readSubMetaMap(env);
+                const meta = {};
+                list.forEach(u => { if (map[u]) meta[u] = map[u]; });
+                return new Response(JSON.stringify({ meta, names: {} }), { headers: { 'Content-Type': 'application/json' } });
+            }
+            const results = await Promise.all(list.slice(0, 10).map(async (u) => [u, await detectSubLinkMeta(u, env, ctx, true)]));
+            const names = {}, meta = {};
+            results.forEach(([u, r]) => {
+                if (r.name) names[u] = r.name;
+                if (r.name || r.userinfo) meta[u] = r;
+            });
+            return new Response(JSON.stringify({ names, meta }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
@@ -5624,68 +5878,72 @@ function getAdminPanelHtml(adminPath) {
 <style>/* @edgerelay-start: src/ui/styles.css */
 :root {
     color-scheme: light;
-    --bg: #f1f5f9;
+    --bg: #fafafa;
     --surface: #ffffff;
-    --surface-alt: #f8fafc;
+    --surface-alt: #f4f4f5;
     --header-bg: rgba(255, 255, 255, 0.86);
-    --nav-bg: rgba(255, 255, 255, 0.92);
-    --border: #e2e8f0;
+    --nav-bg: rgba(255, 255, 255, 0.94);
+    --border: #e4e4e7;
+    --border-strong: #d4d4d8;
     --border-focus: #6366f1;
-    --text: #0f172a;
-    --text-muted: #64748b;
+    --text: #09090b;
+    --text-muted: #71717a;
     --primary: #4f46e5;
     --primary-hover: #4338ca;
-    --primary-soft: rgba(79, 70, 229, 0.11);
+    --primary-soft: rgba(79, 70, 229, 0.1);
     --success: #059669;
-    --success-soft: rgba(5, 150, 105, 0.12);
+    --success-soft: rgba(5, 150, 105, 0.11);
     --warning: #d97706;
-    --warning-soft: rgba(217, 119, 6, 0.13);
+    --warning-soft: rgba(217, 119, 6, 0.12);
     --danger: #dc2626;
     --danger-soft: rgba(220, 38, 38, 0.1);
     --info: #0284c7;
-    --info-soft: rgba(2, 132, 199, 0.12);
-    --shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.06);
-    --shadow-lg: 0 20px 45px -10px rgba(15, 23, 42, 0.18);
-    --radius: 16px;
-    --radius-sm: 10px;
+    --info-soft: rgba(2, 132, 199, 0.11);
+    --shadow: 0 1px 3px rgba(9, 9, 11, 0.05), 0 6px 20px -4px rgba(9, 9, 11, 0.05);
+    --shadow-lg: 0 20px 45px -10px rgba(9, 9, 11, 0.16);
+    --radius: 14px;
+    --radius-sm: 9px;
+    --sidebar-w: 248px;
 }
 html.dark {
     color-scheme: dark;
-    --bg: #080d1a;
-    --surface: #111827;
-    --surface-alt: #162033;
-    --header-bg: rgba(15, 23, 42, 0.84);
-    --nav-bg: rgba(15, 23, 42, 0.93);
-    --border: #233046;
+    --bg: #090d16;
+    --surface: #101624;
+    --surface-alt: #161f32;
+    --header-bg: rgba(16, 22, 36, 0.84);
+    --nav-bg: rgba(16, 22, 36, 0.94);
+    --border: #1e2a42;
+    --border-strong: #2e3f61;
     --border-focus: #818cf8;
-    --text: #f1f5f9;
+    --text: #f8fafc;
     --text-muted: #94a3b8;
     --primary: #6366f1;
     --primary-hover: #4f46e5;
-    --primary-soft: rgba(99, 102, 241, 0.18);
+    --primary-soft: rgba(99, 102, 241, 0.16);
     --success: #34d399;
-    --success-soft: rgba(52, 211, 153, 0.14);
+    --success-soft: rgba(52, 211, 153, 0.13);
     --warning: #fbbf24;
-    --warning-soft: rgba(251, 191, 36, 0.15);
+    --warning-soft: rgba(251, 191, 36, 0.14);
     --danger: #f87171;
-    --danger-soft: rgba(248, 113, 113, 0.14);
+    --danger-soft: rgba(248, 113, 113, 0.13);
     --info: #38bdf8;
-    --info-soft: rgba(56, 189, 248, 0.15);
-    --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.5);
-    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.78);
+    --info-soft: rgba(56, 189, 248, 0.14);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 28px -8px rgba(0, 0, 0, 0.55);
+    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.8);
 }
 html.dark.theme-black {
     --bg: #000000;
-    --surface: #0c0c0e;
-    --surface-alt: #151518;
-    --header-bg: rgba(9, 9, 11, 0.88);
-    --nav-bg: rgba(9, 9, 11, 0.94);
-    --border: #252529;
+    --surface: #0a0a0b;
+    --surface-alt: #131316;
+    --header-bg: rgba(10, 10, 11, 0.86);
+    --nav-bg: rgba(10, 10, 11, 0.94);
+    --border: #202024;
+    --border-strong: #323238;
     --border-focus: #818cf8;
-    --text: #f4f4f5;
-    --text-muted: #a1a1aa;
-    --shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.72);
-    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.92);
+    --text: #fafafa;
+    --text-muted: #8f8f99;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.65), 0 10px 28px -8px rgba(0, 0, 0, 0.78);
+    --shadow-lg: 0 24px 54px -10px rgba(0, 0, 0, 0.94);
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 button, a, label, input, select { touch-action: manipulation; }
@@ -5698,13 +5956,17 @@ html.modal-open, body.modal-open {
 }
 body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
     background: var(--bg);
     color: var(--text);
     line-height: 1.5;
-    min-height: 100vh;
-    transition: background-color 0.2s, color 0.2s;
+    min-height: 100dvh;
+    transition: background-color 0.18s, color 0.18s;
 }
+h1, h2, h3 { letter-spacing: -0.02em; }
+.tab-count, .sb-count, .bnav-badge, .mini-stat-val { font-variant-numeric: tabular-nums; }
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 
@@ -5725,6 +5987,60 @@ body {
 .auth-card h1 { margin: 0 0 6px; font-size: 22px; text-align: center; }
 .auth-card p { margin: 0 0 24px; font-size: 13px; color: var(--text-muted); text-align: center; }
 
+.app-shell { min-height: 100dvh; display: flex; }
+.desktop-sidebar {
+    position: fixed; inset: 0 auto 0 0; width: var(--sidebar-w); z-index: 42;
+    background: var(--surface); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+}
+.sb-brand {
+    height: 58px; padding: 0 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
+}
+.sb-nav { flex: 1; overflow-y: auto; padding: 14px 10px; display: flex; flex-direction: column; gap: 16px; }
+.sb-group { display: flex; flex-direction: column; gap: 2px; }
+.sb-group-lbl {
+    font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--text-muted); padding: 0 10px 6px;
+}
+.sb-item {
+    position: relative; width: 100%; border: 1px solid transparent; background: transparent;
+    color: var(--text-muted); font-size: 13.5px; font-weight: 500; font-family: inherit;
+    padding: 8px 10px; border-radius: 9px; cursor: pointer;
+    display: flex; align-items: center; justify-content: space-between; gap: 9px;
+    transition: background-color 0.14s, color 0.14s, border-color 0.14s; text-align: left;
+}
+.sb-item-left { display: inline-flex; align-items: center; gap: 9px; min-width: 0; }
+.sb-item svg { width: 16px; height: 16px; flex-shrink: 0; opacity: 0.85; }
+.sb-item:hover { color: var(--text); background: var(--surface-alt); }
+.sb-item.active {
+    color: var(--text); font-weight: 600;
+    background: var(--surface-alt); border-color: var(--border);
+}
+.sb-item.active svg { color: var(--primary); opacity: 1; }
+.sb-item.active::before {
+    content: ""; position: absolute; left: -1px; top: 7px; bottom: 7px;
+    width: 3px; border-radius: 0 3px 3px 0; background: var(--primary);
+}
+.sb-count {
+    font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
+    background: var(--bg); border: 1px solid var(--border); color: var(--text-muted);
+}
+.sb-item.active .sb-count { background: var(--primary-soft); border-color: transparent; color: var(--primary); }
+.sb-footer {
+    padding: 12px; border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 9px; flex-shrink: 0;
+}
+.sb-status {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    border-radius: 9px; background: var(--surface-alt); border: 1px solid var(--border);
+    font-size: 12px; color: var(--text-muted);
+}
+.sb-status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
+.sb-status strong { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-utils { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; }
+.app-workspace { flex: 1; min-width: 0; margin-left: var(--sidebar-w); display: flex; flex-direction: column; }
+
 .app-header {
     position: sticky; top: 0; z-index: 40; width: 100%;
     background: var(--surface); background: var(--header-bg);
@@ -5733,9 +6049,13 @@ body {
     padding-top: env(safe-area-inset-top, 0px);
 }
 .header-inner {
-    max-width: 1240px; margin: 0 auto; padding: 12px 20px;
+    max-width: 1320px; margin: 0 auto; min-height: 58px; padding: 10px 24px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
 }
+.hdr-desktop-title { display: flex; flex-direction: column; min-width: 0; }
+.hdr-page-title { font-size: 15.5px; font-weight: 700; line-height: 1.25; }
+.hdr-page-sub { font-size: 12px; color: var(--text-muted); }
+.hdr-mobile-brand { display: none; }
 .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .brand-icon {
     width: 38px; height: 38px; border-radius: 11px;
@@ -5766,7 +6086,39 @@ body {
 }
 .tab-btn.active .tab-count { background: var(--primary-soft); border-color: transparent; color: var(--primary); }
 
-.main-container { max-width: 1240px; width: 100%; margin: 0 auto; padding: 24px 20px 80px; }
+.main-container { max-width: 1320px; width: 100%; margin: 0 auto; padding: 24px 24px 80px; }
+.seg-bar-wrap { margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.seg-tabs {
+    display: inline-flex; align-items: center; gap: 3px; padding: 3px;
+    background: var(--surface-alt); border: 1px solid var(--border); border-radius: 11px;
+    max-width: 100%; overflow-x: auto; scrollbar-width: none;
+}
+.seg-tabs::-webkit-scrollbar { display: none; }
+.seg-btn {
+    border: 1px solid transparent; background: transparent; color: var(--text-muted);
+    font-family: inherit; font-size: 12.5px; font-weight: 600;
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px; transition: all 0.14s;
+}
+.seg-btn svg { width: 14px; height: 14px; flex-shrink: 0; opacity: 0.8; }
+.seg-btn:hover { color: var(--text); }
+.seg-btn.active {
+    background: var(--surface); color: var(--text); border-color: var(--border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+.seg-btn.active svg { color: var(--primary); opacity: 1; }
+.seg-cnt {
+    font-size: 10.5px; padding: 0 6px; border-radius: 999px;
+    background: var(--surface-alt); color: var(--text-muted); font-variant-numeric: tabular-nums;
+}
+.seg-btn.active .seg-cnt { background: var(--primary-soft); color: var(--primary); }
+.modal-subtabs {
+    padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--surface);
+    display: flex; align-items: center; overflow-x: auto; scrollbar-width: none; flex-shrink: 0;
+}
+.modal-subtabs::-webkit-scrollbar { display: none; }
+.modal-subtabs .seg-tabs { width: 100%; }
+.modal-subtabs .seg-btn { flex: 1; justify-content: center; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
 .section-head h2 { margin: 0; font-size: 19px; font-weight: 700; }
 .section-desc { margin: 2px 0 0; font-size: 13px; color: var(--text-muted); }
@@ -5844,7 +6196,10 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator { cursor: pointe
 }
 .btn:hover { background: var(--surface-alt); }
 .btn:active { transform: translateY(1px); }
-.btn-primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn-primary {
+    background: var(--primary); border-color: var(--primary); color: #fff;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(0, 0, 0, 0.18);
+}
 .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
 .btn-danger { background: var(--danger-soft); border-color: transparent; color: var(--danger); }
 .btn-soft { background: var(--primary-soft); border-color: transparent; color: var(--primary); }
@@ -6184,6 +6539,22 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 .fsb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex-shrink: 0; box-shadow: 0 0 0 4px var(--warning-soft); }
 .fsb-actions { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
 
+@media (min-width: 960px) {
+    .app-header .hdr-mobile-brand,
+    .app-header .hdr-mobile-only,
+    .app-header .tabs-bar { display: none !important; }
+}
+@media (max-width: 959px) {
+    .desktop-sidebar { display: none; }
+    .app-workspace { margin-left: 0; }
+    .hdr-desktop-title { display: none; }
+    .hdr-mobile-brand { display: flex; }
+    .hdr-mobile-only { display: inline-flex; }
+    .tabs-bar { display: flex; }
+    .header-inner { padding: 10px 18px; }
+    .main-container { padding: 20px 18px 80px; }
+}
+
 @media (max-width: 760px) {
     .tabs-bar { display: none; }
     .bottom-nav { display: grid; }
@@ -6221,6 +6592,10 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     #confirm-modal { align-items: center; padding: 16px; }
     .modal-dialog.confirm-dialog { max-width: calc(100% - 24px); border-radius: 18px; }
     .modal-header { padding: 12px 16px; }
+    .modal-subtabs { padding: 8px 12px; }
+    .modal-subtabs .seg-btn { padding: 6px 8px; font-size: 11.5px; gap: 4px; }
+    .modal-subtabs .seg-btn svg { width: 13px; height: 13px; }
+    .seg-btn { padding: 6px 10px; font-size: 12px; }
     .modal-body, #sub-modal .modal-body { padding: 14px 16px; }
     .modal-footer { padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
     .modal-section { padding: 12px; }
@@ -6253,9 +6628,82 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 
 <!-- Main App -->
 <div id="app-view" class="hidden">
+<div class="app-shell">
+    <aside class="desktop-sidebar" aria-label="Main Navigation">
+        <div class="sb-brand">
+            <div class="brand">
+                <div class="brand-icon" style="width:32px; height:32px; border-radius:9px;">
+                    <svg width="24" height="24" viewBox="0 0 64 64" fill="none"><path d="M16 34 C16 21, 26 16, 36 16 M48 30 C48 43, 38 48, 28 48" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.8" stroke-linecap="round"/><path d="M20 43 C32 39, 32 25, 44 21" stroke="#bae6fd" stroke-width="5" stroke-linecap="round"/><circle cx="16" cy="46" r="6" fill="#ffffff"/><circle cx="48" cy="18" r="6" fill="#ffffff"/></svg>
+                </div>
+                <div class="brand-title-row">
+                    <span class="brand-title">EdgeRelay</span>
+                    <span class="version-pill mono">${APP_VERSION}</span>
+                </div>
+            </div>
+        </div>
+        <nav class="sb-nav">
+            <div class="sb-group">
+                <div class="sb-group-lbl">Core</div>
+                <button class="sb-item active" type="button" data-tab="subscriptions">
+                    <span class="sb-item-left"><svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13.19 8.688a4.5 4.5 0 011.242 7.244l-4.5 4.5a4.5 4.5 0 01-6.364-6.364l1.757-1.757m9.86-2.54a4.5 4.5 0 00-6.364-6.364L4.5 8.25"/></svg><span>Subscriptions</span></span>
+                    <span id="sb-cnt-subs" class="sb-count">0</span>
+                </button>
+                <button class="sb-item" type="button" data-tab="convert">
+                    <span class="sb-item-left"><svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg><span>Quick Convert</span></span>
+                </button>
+            </div>
+            <div class="sb-group">
+                <div class="sb-group-lbl">Infrastructure</div>
+                <button class="sb-item" type="button" data-tab="sources">
+                    <span class="sb-item-left"><svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2"/></svg><span>Sources</span></span>
+                    <span id="sb-cnt-sources" class="sb-count">0</span>
+                </button>
+                <button class="sb-item" type="button" data-tab="network">
+                    <span class="sb-item-left"><svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg><span>Network &amp; Pools</span></span>
+                </button>
+                <button class="sb-item" type="button" data-tab="fnf">
+                    <span class="sb-item-left"><svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg><span>F&amp;F Presets</span></span>
+                    <span id="sb-cnt-fnf" class="sb-count">0</span>
+                </button>
+            </div>
+            <div class="sb-group">
+                <div class="sb-group-lbl">System</div>
+                <button class="sb-item" type="button" data-tab="settings">
+                    <span class="sb-item-left"><svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/></svg><span>Settings</span></span>
+                </button>
+            </div>
+        </nav>
+        <div class="sb-footer">
+            <button id="sb-update-btn" class="btn btn-sm update-badge hidden" style="width:100%; justify-content:center;" type="button" onclick="openUpdateModal()">
+                <span class="update-dot"></span>
+                <span>Update</span>
+                <span id="sb-update-tag" class="mono"></span>
+            </button>
+            <div class="sb-status">
+                <span class="sb-status-dot"></span>
+                <span>Auth:</span>
+                <strong id="sb-auth-status">Open</strong>
+            </div>
+            <div class="sb-utils">
+                <button id="sb-theme-btn" class="btn btn-sm" type="button">Black</button>
+                <a id="sb-github-link" class="btn btn-sm btn-icon" target="_blank" rel="noopener noreferrer" title="GitHub Repository" aria-label="GitHub Repository">
+                    <svg width="15" height="15" fill="currentColor" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+                </a>
+                <button id="sb-logout-btn" class="btn btn-danger btn-sm btn-icon" type="button" title="Logout" aria-label="Logout">
+                    <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/></svg>
+                </button>
+            </div>
+        </div>
+    </aside>
+
+    <div class="app-workspace">
     <header class="app-header">
         <div class="header-inner">
-            <div class="brand">
+            <div class="hdr-desktop-title">
+                <span id="hdr-page-title" class="hdr-page-title">Subscriptions</span>
+                <span id="hdr-page-sub" class="hdr-page-sub">Output subscription endpoints &amp; profiles</span>
+            </div>
+            <div class="brand hdr-mobile-brand">
                 <div class="brand-icon">
                     <svg width="30" height="30" viewBox="0 0 64 64" fill="none"><path d="M16 34 C16 21, 26 16, 36 16 M48 30 C48 43, 38 48, 28 48" stroke="#ffffff" stroke-opacity="0.45" stroke-width="3.8" stroke-linecap="round"/><path d="M20 43 C32 39, 32 25, 44 21" stroke="#bae6fd" stroke-width="5" stroke-linecap="round"/><circle cx="16" cy="46" r="6" fill="#ffffff"/><circle cx="48" cy="18" r="6" fill="#ffffff"/></svg>
                 </div>
@@ -6269,17 +6717,17 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             </div>
             <div class="header-actions">
                 <div id="unsaved-pill" class="unsaved-pill hidden"><span>Unsaved Changes</span><button id="discard-btn" class="unsaved-discard" type="button" onclick="discardChanges()" title="Discard unsaved changes">Discard</button></div>
-                <button id="update-badge-btn" class="btn btn-sm update-badge hidden" type="button" onclick="openUpdateModal()" title="New update available">
+                <button id="update-badge-btn" class="btn btn-sm update-badge hdr-mobile-only hidden" type="button" onclick="openUpdateModal()" title="New update available">
                     <span class="update-dot"></span>
                     <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16V8m0 0l-3.5 3.5M12 8l3.5 3.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
                     <span id="update-badge-tag" class="mono"></span>
                 </button>
-                <a id="github-link-btn" class="btn btn-sm btn-icon" target="_blank" rel="noopener noreferrer" title="GitHub Repository (EdgeRelay)" aria-label="GitHub Repository">
+                <a id="github-link-btn" class="btn btn-sm btn-icon hdr-mobile-only" target="_blank" rel="noopener noreferrer" title="GitHub Repository (EdgeRelay)" aria-label="GitHub Repository">
                     <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
                 </a>
-                <button id="theme-btn" class="btn btn-sm" type="button">Dark</button>
+                <button id="theme-btn" class="btn btn-sm hdr-mobile-only" type="button">Black</button>
                 <button id="save-all-btn" class="btn btn-primary btn-sm" type="button">Save Changes</button>
-                <button id="logout-btn" class="btn btn-danger btn-sm" type="button">Logout</button>
+                <button id="logout-btn" class="btn btn-danger btn-sm hdr-mobile-only" type="button">Logout</button>
             </div>
         </div>
         <nav class="tabs-bar">
@@ -6288,7 +6736,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <button class="tab-btn" data-tab="sources">Sources <span id="cnt-sources" class="tab-count">0</span></button>
             <button class="tab-btn" data-tab="network">Network &amp; Pools</button>
             <button class="tab-btn" data-tab="fnf">F&amp;F Presets <span id="cnt-fnf" class="tab-count">0</span></button>
-            <button class="tab-btn" data-tab="settings">General &amp; Security</button>
+            <button class="tab-btn" data-tab="settings">Settings</button>
         </nav>
     </header>
 
@@ -6344,102 +6792,125 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 </div>
 
                 <div id="qc-opts-panel" class="qc-opts-box hidden">
-                    <div class="grid-2" style="gap: 10px 14px;">
-                        <div class="field" style="margin:0;">
-                            <label class="field-label">Target Core</label>
-                            <select id="qc-coreType">
-                                <option value="singbox">Sing-box (JSON)</option>
-                                <option value="xray">Xray (URIs / PattNG / Throne)</option>
-                            </select>
+                    <div class="seg-bar-wrap" style="margin-bottom: 12px;">
+                        <div class="seg-tabs" role="tablist">
+                            <button class="seg-btn active" type="button" data-qctab="core">
+                                <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg>
+                                <span>Core &amp; Bypass</span>
+                            </button>
+                            <button class="seg-btn" type="button" data-qctab="routing">
+                                <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18"/></svg>
+                                <span>Routing &amp; Pools</span>
+                            </button>
+                            <button class="seg-btn" type="button" data-qctab="tls">
+                                <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+                                <span>TLS &amp; Headers</span>
+                            </button>
                         </div>
-                        <div class="field" style="margin:0;">
-                            <label class="field-label">Fragment / Method</label>
-                            <select id="qc-fragmentMode">
-                                <option value="none">None</option>
-                                <option value="tls_fragment">TLS Fragment</option>
-                                <option value="tls_record_fragment">TLS Record Fragment</option>
-                                <option value="fnf">F&amp;F (Patterniha)</option>
-                            </select>
-                        </div>
-                        <div id="qc-fnf-cs-wrap" class="field hidden" style="margin:0;">
-                            <label class="field-label">Cipher Suite (cs)</label>
-                            <select id="qc-fnfCsId"></select>
-                        </div>
-                        <div id="qc-fnf-fm-wrap" class="field hidden" style="margin:0;">
-                            <label class="field-label">Final Mask (fm)</label>
-                            <select id="qc-fnfFmId"></select>
-                        </div>
-                        <div class="field" style="margin:0;">
-                            <label class="field-label">TLS Fingerprint (fp)</label>
-                            <select id="qc-fpMode">
-                                <option value="random_list">Random from FP List</option>
-                                <option value="unsafe">unsafe (for F&amp;F)</option>
-                                <option value="none">none (fp=none)</option>
-                                <option value="omit">Omit fp</option>
-                                <option value="chrome">chrome</option>
-                                <option value="firefox">firefox</option>
-                                <option value="random">random</option>
-                            </select>
-                        </div>
-                        <div class="field" style="margin:0;">
-                            <label class="field-label">ALPN</label>
-                            <select id="qc-alpnMode">
-                                <option value="random_list">Random from ALPN List</option>
-                                <option value="h3">h3</option>
-                                <option value="h2">h2</option>
-                                <option value="http/1.1">http/1.1</option>
-                                <option value="none">Omit ALPN</option>
-                            </select>
-                        </div>
-                        <div class="field" style="margin:0;">
-                            <label class="field-label">ECH Domain (optional)</label>
-                            <input type="text" id="qc-echConfig" class="mono" placeholder="crypto.cloudflare.com">
-                        </div>
-                        <div class="field" style="margin:0;">
-                            <label class="field-label">ECH DNS (optional)</label>
-                            <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
-                        </div>
-                        <div id="qc-proxy-mode-field" class="field" style="margin:0;">
-                            <label class="field-label">Proxy Access Token</label>
-                            <select id="qc-proxyAuthMode">
-                                <option value="inherit">Default (★ Default Token if Global Auth ON)</option>
-                                <option value="disabled">Open (No Token)</option>
-                                <option value="token">Managed Token (Timed / Revocable)</option>
-                            </select>
-                        </div>
-                        <div id="qc-proxy-token-wrap" class="field hidden" style="margin:0;">
-                            <label class="field-label">Select Managed Token</label>
-                            <div class="input-group">
-                                <select id="qc-proxyTokenId"></select>
-                                <button id="qc-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('qc')">Edit</button>
-                                <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'qc')">+ New</button>
+                    </div>
+
+                    <div id="qctab-core">
+                        <div class="grid-2" style="gap: 10px 14px;">
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">Target Core</label>
+                                <select id="qc-coreType">
+                                    <option value="singbox">Sing-box (JSON)</option>
+                                    <option value="xray">Xray (URIs / PattNG / Throne)</option>
+                                </select>
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">Fragment / Method</label>
+                                <select id="qc-fragmentMode">
+                                    <option value="none">None</option>
+                                    <option value="tls_fragment">TLS Fragment</option>
+                                    <option value="tls_record_fragment">TLS Record Fragment</option>
+                                    <option value="fnf">F&amp;F (Patterniha)</option>
+                                </select>
+                            </div>
+                            <div id="qc-fnf-cs-wrap" class="field hidden" style="margin:0;">
+                                <label class="field-label">Cipher Suite (cs)</label>
+                                <select id="qc-fnfCsId"></select>
+                            </div>
+                            <div id="qc-fnf-fm-wrap" class="field hidden" style="margin:0;">
+                                <label class="field-label">Final Mask (fm)</label>
+                                <select id="qc-fnfFmId"></select>
+                            </div>
+                            <div id="qc-proxy-mode-field" class="field" style="margin:0;">
+                                <label class="field-label">Proxy Access Token</label>
+                                <select id="qc-proxyAuthMode">
+                                    <option value="inherit">Default (Uses Default Token if Global Auth ON)</option>
+                                    <option value="disabled">Open (No Token)</option>
+                                    <option value="token">Managed Token (Timed / Revocable)</option>
+                                </select>
+                            </div>
+                            <div id="qc-proxy-token-wrap" class="field hidden" style="margin:0;">
+                                <label class="field-label">Select Managed Token</label>
+                                <div class="input-group">
+                                    <select id="qc-proxyTokenId"></select>
+                                    <button id="qc-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('qc')">Edit</button>
+                                    <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'qc')">+ New</button>
+                                </div>
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">ECH Domain (optional)</label>
+                                <input type="text" id="qc-echConfig" class="mono" placeholder="crypto.cloudflare.com">
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">ECH DNS (optional)</label>
+                                <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
                             </div>
                         </div>
-                    </div>
-                    <div id="qc-genmodes-wrap" class="field" style="margin: 10px 0 8px;">
-                        <label class="field-label">Generation Modes</label>
-                        <div class="check-grid" id="qc-genModes">
-                            <label class="check-pill"><input type="checkbox" value="ip_tls" checked> IPv4 TLS</label>
-                            <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
-                            <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
-                            <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
-                            <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
-                            <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                        <div style="margin-top: 10px;">
+                            <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
                         </div>
                     </div>
-                    <div class="field" style="margin: 0 0 10px;">
-                        <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
-                        <textarea id="qc-extraServers" class="mono" style="min-height: 60px;" rows="2" placeholder="127.0.0.1:40443"></textarea>
-                    </div>
-                    <div style="display:flex; gap:16px; flex-wrap:wrap;">
-                        <label class="switch"><input type="checkbox" id="qc-allowInsecure" checked> <span>Allow Insecure</span></label>
-                        <label class="switch"><input type="checkbox" id="qc-randomizeSniPrefix" checked> <span>Random SNI</span></label>
-                        <label class="switch"><input type="checkbox" id="qc-randomizeHeaders" checked> <span>Random DPI Headers</span></label>
-                        <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicates</span></label>
-                    </div>
-                    <div id="qc-relay-pools-wrap" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
-                        <div class="modal-section-title" style="margin-bottom: 8px;">Network &amp; Pools Override</div>
-                        <div class="grid-2" style="gap: 10px 14px;">
+
+                    <div id="qctab-routing" class="hidden">
+                        <div class="field" style="margin-bottom: 10px;">
+                            <div class="divider-row" style="margin-bottom:4px;">
+                                <label class="field-label" style="margin:0;">Your Cloudflare Domains (Worker Relay vs Direct)</label>
+                                <button id="qc-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains', 'qc')">Copy Global</button>
+                            </div>
+                            <select id="qc-domainsMode">
+                                <option value="global">Use Global CF Domains (Worker Relay)</option>
+                                <option value="custom">Custom Domains (Worker Relay)</option>
+                                <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
+                            </select>
+                            <div id="qc-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px; gap:8px;">
+                                <div class="field" style="margin:0;">
+                                    <div class="divider-row" style="margin-bottom:4px;">
+                                        <label class="field-label" style="margin:0;">Worker Domains</label>
+                                        <div style="display:flex; gap:6px;">
+                                            <button id="dedupe-qc-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsWorker')">Dups</button>
+                                            <button id="qc-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsWorker', this)">Expand</button>
+                                        </div>
+                                    </div>
+                                    <textarea id="qc-customDomainsWorker" class="mono sub-pool-box" rows="3" placeholder="my-worker.workers.dev"></textarea>
+                                </div>
+                                <div class="field" style="margin:0;">
+                                    <div class="divider-row" style="margin-bottom:4px;">
+                                        <label class="field-label" style="margin:0;">Pages Domains</label>
+                                        <div style="display:flex; gap:6px;">
+                                            <button id="dedupe-qc-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsPages')">Dups</button>
+                                            <button id="qc-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsPages', this)">Expand</button>
+                                        </div>
+                                    </div>
+                                    <textarea id="qc-customDomainsPages" class="mono sub-pool-box" rows="3" placeholder="my-pages.pages.dev"></textarea>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="qc-transports-wrap" class="field" style="margin-bottom: 10px;">
+                            <label class="field-label">Allowed Transports <span id="qc-tr-hint" class="hint" style="display:inline; margin-left:6px;">(Non-WS unlocks when CF Domains = Direct)</span></label>
+                            <div class="check-grid" id="qc-allowedTransports">
+                                <label class="check-pill"><input type="checkbox" value="ws" checked> WS</label>
+                                <label class="check-pill"><input type="checkbox" value="httpupgrade"> HTTPUpgrade</label>
+                                <label class="check-pill"><input type="checkbox" value="xhttp"> XHTTP</label>
+                                <label class="check-pill"><input type="checkbox" value="grpc"> gRPC</label>
+                            </div>
+                        </div>
+
+                        <div class="grid-2" style="gap: 10px 14px; margin-bottom: 10px;">
                             <div class="field" style="margin:0;">
                                 <div class="divider-row" style="margin-bottom:4px;">
                                     <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
@@ -6458,60 +6929,87 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                     <textarea id="qc-customIpList" class="mono sub-pool-box" rows="3" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
                                 </div>
                             </div>
-
                             <div class="field" style="margin:0;">
-                                <div class="divider-row" style="margin-bottom:4px;">
-                                    <label class="field-label" style="margin:0;">Your Cloudflare Domains</label>
-                                    <button id="qc-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains', 'qc')">Copy Global</button>
-                                </div>
-                                <select id="qc-domainsMode">
-                                    <option value="global">Use Global CF Domains (Worker Relay)</option>
-                                    <option value="custom">Custom Domains (Worker Relay)</option>
-                                    <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
+                                <label class="field-label">Ports</label>
+                                <select id="qc-portsMode">
+                                    <option value="global">Use Global Ports (Random)</option>
+                                    <option value="custom">Custom Ports for Quick Convert</option>
+                                    <option value="direct">Original Server Port (No Port Override)</option>
                                 </select>
-                                <div id="qc-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px; gap:8px;">
+                                <div id="qc-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px; gap:8px;">
                                     <div class="field" style="margin:0;">
-                                        <div class="divider-row" style="margin-bottom:4px;">
-                                            <label class="field-label" style="margin:0;">Worker Domains</label>
-                                            <div style="display:flex; gap:6px;">
-                                                <button id="dedupe-qc-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsWorker')">Dups</button>
-                                                <button id="qc-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsWorker', this)">Expand</button>
-                                            </div>
-                                        </div>
-                                        <textarea id="qc-customDomainsWorker" class="mono sub-pool-box" rows="3" placeholder="my-worker.workers.dev"></textarea>
+                                        <label class="field-label">TLS Ports</label>
+                                        <div id="qc-customPortsTLS" class="check-grid port-grid"></div>
                                     </div>
                                     <div class="field" style="margin:0;">
-                                        <div class="divider-row" style="margin-bottom:4px;">
-                                            <label class="field-label" style="margin:0;">Pages Domains</label>
-                                            <div style="display:flex; gap:6px;">
-                                                <button id="dedupe-qc-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('qc-customDomainsPages')">Dups</button>
-                                                <button id="qc-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('qc-customDomainsPages', this)">Expand</button>
-                                            </div>
-                                        </div>
-                                        <textarea id="qc-customDomainsPages" class="mono sub-pool-box" rows="3" placeholder="my-pages.pages.dev"></textarea>
+                                        <label class="field-label">No-TLS Ports</label>
+                                        <div id="qc-customPortsNoTLS" class="check-grid port-grid"></div>
                                     </div>
                                 </div>
                             </div>
                         </div>
 
-                        <div class="field" style="margin: 10px 0 0;">
-                            <label class="field-label">Ports</label>
-                            <select id="qc-portsMode">
-                                <option value="global">Use Global Ports (Random)</option>
-                                <option value="custom">Custom Ports for Quick Convert</option>
-                                <option value="direct">Original Server Port (No Port Override)</option>
-                            </select>
-                            <div id="qc-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px; gap:10px 14px;">
-                                <div class="field" style="margin:0;">
-                                    <label class="field-label">TLS Ports (1 or multiple)</label>
-                                    <div id="qc-customPortsTLS" class="check-grid port-grid"></div>
-                                </div>
-                                <div class="field" style="margin:0;">
-                                    <label class="field-label">No-TLS Ports (1 or multiple)</label>
-                                    <div id="qc-customPortsNoTLS" class="check-grid port-grid"></div>
-                                </div>
+                        <div id="qc-genmodes-wrap" class="field" style="margin-bottom: 10px;">
+                            <label class="field-label">Generation Modes</label>
+                            <div class="check-grid" id="qc-genModes">
+                                <label class="check-pill"><input type="checkbox" value="ip_tls" checked> IPv4 TLS</label>
+                                <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
+                                <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
+                                <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
+                                <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
+                                <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
                             </div>
                         </div>
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
+                            <textarea id="qc-extraServers" class="mono" style="min-height: 56px;" rows="2" placeholder="127.0.0.1:40443"></textarea>
+                        </div>
+                    </div>
+
+                    <div id="qctab-tls" class="hidden">
+                        <div class="grid-2" style="gap: 10px 14px; margin-bottom: 10px;">
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">TLS Fingerprint (fp)</label>
+                                <select id="qc-fpMode">
+                                    <option value="random_list">Random from FP List</option>
+                                    <option value="original">Keep Original Server FP</option>
+                                    <option value="unsafe">unsafe (for F&amp;F)</option>
+                                    <option value="none">none (fp=none)</option>
+                                    <option value="omit">Omit fp</option>
+                                    <option value="chrome">chrome</option>
+                                    <option value="firefox">firefox</option>
+                                    <option value="random">random</option>
+                                </select>
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">ALPN</label>
+                                <select id="qc-alpnMode">
+                                    <option value="random_list">Random from ALPN List</option>
+                                    <option value="original">Keep Original Server ALPN</option>
+                                    <option value="h3">h3</option>
+                                    <option value="h2">h2</option>
+                                    <option value="http/1.1">http/1.1</option>
+                                    <option value="none">Omit ALPN</option>
+                                </select>
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">Allow Insecure</label>
+                                <select id="qc-allowInsecure">
+                                    <option value="true">Enable (Allow Insecure)</option>
+                                    <option value="false">Disable (Verify Cert)</option>
+                                    <option value="original">Keep Original Server</option>
+                                </select>
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label">WS / Transport Headers</label>
+                                <select id="qc-headersMode">
+                                    <option value="random">Randomize DPI Headers</option>
+                                    <option value="original">Keep Original Server Headers</option>
+                                    <option value="none">No Extra Headers</option>
+                                </select>
+                            </div>
+                        </div>
+                        <label class="switch"><input type="checkbox" id="qc-randomizeSniPrefix" checked> <span>Randomize SNI Subdomain</span></label>
                     </div>
                 </div>
             </div>
@@ -6547,8 +7045,8 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <div class="card">
                     <div class="card-header">
                         <div>
-                            <h3 class="card-title">Custom Servers (WS)</h3>
-                            <div class="card-subtitle">Supports VMess, VLESS, and Trojan WebSocket links</div>
+                            <h3 class="card-title">Custom Servers</h3>
+                            <div class="card-subtitle">VMess, VLESS, Trojan (WS for Relay; WS / HTTPUpgrade / XHTTP / gRPC for Direct)</div>
                         </div>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
                             <button id="btn-expand-custom" class="btn btn-sm hidden" type="button" onclick="toggleSourceExpand('custom')">Show All</button>
@@ -6569,6 +7067,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         </div>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
                             <button id="btn-expand-sublink" class="btn btn-sm hidden" type="button" onclick="toggleSourceExpand('sublink')">Show All</button>
+                            <button id="btn-check-submeta" class="btn btn-sm btn-soft" type="button" onclick="refreshAllSublinkMeta()" title="Fetch Traffic, Expiry &amp; Names for all sub links">Info</button>
                             <button class="btn btn-sm" type="button" onclick="openBulkModal('sublink')">Bulk</button>
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
@@ -6722,12 +7221,33 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 
         <!-- Tab 5: Settings -->
         <section id="tab-settings" class="hidden">
-            <div class="section-head">
-                <div>
-                    <h2>General &amp; Security Settings</h2>
-                    <p class="section-desc">Configure fallback masquerade website, admin panel path, password, and subscription cache.</p>
+            <div class="seg-bar-wrap">
+                <div class="seg-tabs" role="tablist" aria-label="Settings Sections">
+                    <button class="seg-btn active" type="button" data-stab="general">
+                        <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/></svg>
+                        <span>General</span>
+                    </button>
+                    <button class="seg-btn" type="button" data-stab="tokens">
+                        <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"/></svg>
+                        <span>Proxy Tokens</span>
+                        <span id="scnt-tokens" class="seg-cnt">0</span>
+                    </button>
+                    <button class="seg-btn" type="button" data-stab="telegram">
+                        <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 3L3 10.5l6.75 2.25L18 6l-5.25 8.25L19.5 21 21 3z"/></svg>
+                        <span>Telegram Bot</span>
+                    </button>
+                    <button class="seg-btn" type="button" data-stab="geoip">
+                        <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18M12 3a14 14 0 000 18"/></svg>
+                        <span>GeoIP</span>
+                        <span id="scnt-geo" class="seg-cnt">0</span>
+                    </button>
+                    <button class="seg-btn" type="button" data-stab="backups">
+                        <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+                        <span>Backups</span>
+                    </button>
                 </div>
             </div>
+            <div id="stab-general">
             <div class="grid-2">
                 <div class="card">
                     <div class="card-header"><h3 class="card-title">Worker &amp; Security</h3></div>
@@ -6783,7 +7303,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     </div>
                 </div>
             </div>
-            <div class="card" style="margin-top: 18px;">
+            </div>
+            <div id="stab-tokens" class="hidden">
+            <div class="card">
                 <div class="card-header">
                     <div>
                         <h3 class="card-title">Proxy Token Manager (Subscriptions &amp; Quick Convert)</h3>
@@ -6804,7 +7326,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <div id="tokens-list" class="list-stack"></div>
             </div>
 
-            <div class="card" style="margin-top: 18px;">
+            </div>
+            <div id="stab-telegram" class="hidden">
+            <div class="card">
                 <div class="card-header">
                     <div>
                         <h3 class="card-title">Telegram Bot &amp; Mini App (Optional)</h3>
@@ -6853,7 +7377,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 </div>
             </div>
 
-            <div class="card" style="margin-top: 18px;">
+            </div>
+            <div id="stab-geoip" class="hidden">
+            <div class="card">
                 <div class="card-header">
                     <div>
                         <h3 class="card-title">GeoIP API Providers (Priority Fallback Order)</h3>
@@ -6868,7 +7394,9 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <div id="geo-providers-list" class="list-stack"></div>
             </div>
 
-            <div class="card" style="margin-top: 18px;">
+            </div>
+            <div id="stab-backups" class="hidden">
+            <div class="card">
                 <div class="card-header">
                     <div>
                         <h3 class="card-title">Backup &amp; Restore</h3>
@@ -6884,8 +7412,11 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 </div>
                 <div id="kv-backups-list" class="list-stack"></div>
             </div>
+            </div>
         </section>
     </main>
+    </div>
+</div>
 
     <div id="floating-save-bar" class="floating-save-bar hidden">
         <div class="fsb-info">
@@ -6936,318 +7467,375 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <h3 id="sub-modal-title">Edit Subscription</h3>
             <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('sub-modal')">&#10005;</button>
         </div>
+        <div class="modal-subtabs">
+            <div class="seg-tabs" role="tablist">
+                <button class="seg-btn active" type="button" data-smtab="general">
+                    <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h10"/></svg>
+                    <span>General</span>
+                </button>
+                <button class="seg-btn" type="button" data-smtab="routing">
+                    <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 010 18"/></svg>
+                    <span>Routing &amp; Sources</span>
+                </button>
+                <button class="seg-btn" type="button" data-smtab="bypass">
+                    <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/></svg>
+                    <span>Bypass &amp; ECH</span>
+                </button>
+                <button class="seg-btn" type="button" data-smtab="tls">
+                    <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+                    <span>TLS &amp; Headers</span>
+                </button>
+            </div>
+        </div>
         <div class="modal-body">
-            <div class="modal-section">
-                <div class="modal-section-title">1. Identity, Path &amp; Core</div>
-                <div class="grid-2">
-                    <div class="field">
-                        <label class="field-label">Profile Name</label>
-                        <input type="text" id="sm-name" placeholder="e.g. Xray F&amp;F Main">
-                    </div>
-                    <div class="field">
-                        <label class="field-label">Endpoint Path</label>
-                        <div class="input-group">
-                            <input type="text" id="sm-path" class="mono" placeholder="/fnf">
-                            <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('sub')" title="Generate random endpoint path">
-                                <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-                                <span>Random</span>
-                            </button>
+            <!-- Modal Tab 1: General -->
+            <div id="smtab-general">
+                <div class="modal-section">
+                    <div class="modal-section-title">Identity, Endpoint &amp; Core</div>
+                    <div class="grid-2">
+                        <div class="field">
+                            <label class="field-label">Profile Name</label>
+                            <input type="text" id="sm-name" placeholder="e.g. Xray F&amp;F Main">
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Endpoint Path</label>
+                            <div class="input-group">
+                                <input type="text" id="sm-path" class="mono" placeholder="/fnf">
+                                <button class="btn btn-sm btn-soft" type="button" onclick="generateRandomPathFor('sub')" title="Generate random endpoint path">Random</button>
+                            </div>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Target Core</label>
+                            <select id="sm-coreType">
+                                <option value="singbox">Sing-box (JSON Outbounds)</option>
+                                <option value="xray">Xray / v2rayNG / PattNG / Throne (URIs)</option>
+                            </select>
+                            <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Locked to Xray because F&amp;F mode is selected.</div>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Output Format</label>
+                            <select id="sm-outputFormat">
+                                <option value="plain">Plain (JSON / Raw URI lines)</option>
+                                <option value="base64">Base64 Encoded</option>
+                            </select>
                         </div>
                     </div>
-                    <div class="field">
-                        <label class="field-label">Target Core</label>
-                        <select id="sm-coreType">
-                            <option value="singbox">Sing-box (JSON Outbounds)</option>
-                            <option value="xray">Xray / v2rayNG / PattNG / Throne (URIs)</option>
-                        </select>
-                        <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Locked to Xray because F&amp;F mode is selected.</div>
-                    </div>
-                    <div class="field">
-                        <label class="field-label">Output Format</label>
-                        <select id="sm-outputFormat">
-                            <option value="plain">Plain (JSON / Raw URI lines)</option>
-                            <option value="base64">Base64 Encoded</option>
-                        </select>
-                    </div>
-                </div>
-                <div id="sm-proxy-auth-row" class="grid-2" style="margin-top: 8px; align-items: end;">
-                    <div id="sm-proxy-mode-field" class="field">
-                        <label class="field-label">Proxy Access Token</label>
-                        <select id="sm-proxyAuthMode">
-                            <option value="inherit">Default (★ Default Token if Global Auth ON)</option>
-                            <option value="disabled">Open (No Token — when Global Auth is OFF)</option>
-                            <option value="token">Managed Token (Token Manager — Expiry &amp; IP Limit)</option>
-                        </select>
-                    </div>
-                    <div id="sm-proxy-token-wrap" class="field hidden">
-                        <label class="field-label">Select Managed Token</label>
-                        <div class="input-group">
-                            <select id="sm-proxyTokenId"></select>
-                            <button id="sm-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('sm')">Edit</button>
-                            <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'sm')">+ New</button>
+                    <div id="sm-proxy-auth-row" class="grid-2" style="margin-top: 10px; align-items: end;">
+                        <div id="sm-proxy-mode-field" class="field">
+                            <label class="field-label">Proxy Access Token</label>
+                            <select id="sm-proxyAuthMode">
+                                <option value="inherit">Default (Uses Default Token if Global Auth ON)</option>
+                                <option value="disabled">Open (No Token — when Global Auth is OFF)</option>
+                                <option value="token">Managed Token (Token Manager — Expiry &amp; IP Limit)</option>
+                            </select>
+                        </div>
+                        <div id="sm-proxy-token-wrap" class="field hidden">
+                            <label class="field-label">Select Managed Token</label>
+                            <div class="input-group">
+                                <select id="sm-proxyTokenId"></select>
+                                <button id="sm-edit-tok-btn" class="btn btn-sm" type="button" onclick="editSelectedToken('sm')">Edit</button>
+                                <button class="btn btn-sm btn-soft" type="button" onclick="openTokenModal(-1, 'sm')">+ New</button>
+                            </div>
                         </div>
                     </div>
-                </div>
-                <div class="grid-2" style="margin-top: 8px;">
-                    <div class="field">
-                        <label class="field-label">Website URL Override (optional)</label>
-                        <input type="text" id="sm-profileWebPageUrl" placeholder="Leave blank for global default">
-                    </div>
-                    <div class="field">
-                        <label class="field-label">Support URL Override (optional)</label>
-                        <input type="text" id="sm-supportUrl" placeholder="Leave blank for global default">
-                    </div>
-                </div>
-                <div style="margin-top: 8px;">
-                    <label class="switch"><input type="checkbox" id="sm-enabled"> <span>Subscription Enabled</span></label>
-                </div>
-            </div>
-
-            <div class="modal-section">
-                <div class="modal-section-title">2. Input Sources &amp; Generation Modes</div>
-                <div class="grid-2" style="margin-bottom:10px;">
-                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
-                        <label class="switch"><input type="checkbox" id="sm-includeCustom"> <span>Custom Servers</span></label>
-                        <div id="sm-custom-pick-wrap" style="display:flex; align-items:center; gap:6px;">
-                            <span id="sm-custom-pick-label" class="badge badge-neutral">All</span>
-                            <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('custom')">Select...</button>
+                    <div class="grid-2" style="margin-top: 10px;">
+                        <div class="field">
+                            <label class="field-label">Website URL Override (optional)</label>
+                            <input type="text" id="sm-profileWebPageUrl" placeholder="Leave blank for global default">
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Support URL Override (optional)</label>
+                            <input type="text" id="sm-supportUrl" placeholder="Leave blank for global default">
                         </div>
                     </div>
-                    <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
-                        <label class="switch"><input type="checkbox" id="sm-includeSubLinks"> <span>External Sub Links</span></label>
-                        <div id="sm-sublink-pick-wrap" style="display:flex; align-items:center; gap:6px;">
-                            <span id="sm-sublink-pick-label" class="badge badge-neutral">All</span>
-                            <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('sublink')">Select...</button>
-                        </div>
-                    </div>
-                </div>
-                <div class="grid-2" style="margin-bottom: 10px; align-items: end;">
-                    <div class="field" style="margin:0;">
-                        <label class="field-label">External Sub Prefix</label>
-                        <select id="sm-subPrefixMode">
-                            <option value="index">Sub Number (&#128279; [1/1])</option>
-                            <option value="name">Sub Link Name (&#128279; [SubName/1])</option>
-                        </select>
-                    </div>
-                    <div class="field" style="margin:0; padding-bottom: 6px;">
-                        <label class="switch"><input type="checkbox" id="sm-dedupeServers" checked> <span>Smart Remove Duplicates</span></label>
-                    </div>
-                </div>
-                <div id="sm-genmodes-wrap">
-                <label class="field-label">Generation Modes</label>
-                <div class="check-grid" id="sm-genModes" style="margin-bottom: 10px;">
-                    <label class="check-pill"><input type="checkbox" value="ip_tls"> IPv4 TLS</label>
-                    <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
-                    <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
-                    <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
-                    <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
-                    <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
-                </div>
-                </div>
-                <div class="field">
-                    <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
-                    <textarea id="sm-extraServers" class="mono" style="min-height: 64px;" rows="2" placeholder="127.0.0.1:40443"></textarea>
-                </div>
-            </div>
-
-            <div class="modal-section">
-                <div class="modal-section-title">3. Fragment &amp; F&amp;F Method</div>
-                <div class="method-grid" id="sm-method-grid">
-                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="none"><div><div class="method-title">None</div><div class="method-desc">Standard TLS without fragmentation</div></div></label>
-                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="tls_fragment"><div><div class="method-title">TLS Fragment</div><div class="method-desc">Standard TLS ClientHello fragment</div></div></label>
-                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="tls_record_fragment"><div><div class="method-title">TLS Record Fragment</div><div class="method-desc">Split TLS record layer packets</div></div></label>
-                    <label class="method-card"><input type="radio" name="sm-fragmentMode" value="fnf"><div><div class="method-title">F&amp;F (Patterniha)</div><div class="method-desc">Xray-only Cipher Suite (cs) &amp; Final Mask (fm)</div></div></label>
-                </div>
-
-                <div id="sm-frag-delay-wrap" class="field hidden" style="margin-top: 10px;">
-                    <label class="field-label">Fragment Fallback Delay</label>
-                    <input type="text" id="sm-fragmentFallbackDelay" class="mono" placeholder="450ms">
-                </div>
-
-                <div id="sm-fnf-wrap" class="grid-2 hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
-                    <div class="field">
-                        <label class="field-label">Cipher Suite Preset (cs)</label>
-                        <select id="sm-fnfCsId"></select>
-                    </div>
-                    <div class="field">
-                        <label class="field-label">Final Mask Preset (fm)</label>
-                        <select id="sm-fnfFmId"></select>
+                    <div style="margin-top: 10px;">
+                        <label class="switch"><input type="checkbox" id="sm-enabled"> <span>Subscription Enabled</span></label>
                     </div>
                 </div>
             </div>
 
-            <div class="modal-section">
-                <div class="modal-section-title">4. ECH (Encrypted Client Hello) &amp; DNS</div>
-                <div class="grid-2">
+            <!-- Modal Tab 2: Routing & Sources -->
+            <div id="smtab-routing" class="hidden">
+                <div id="sm-section-pools" class="modal-section">
+                    <div class="modal-section-title">Routing, Transports &amp; Pools Override</div>
                     <div class="field">
-                        <label class="field-label">Quick ECH Preset</label>
-                        <select id="sm-echPreset">
-                            <option value="">-- Select a preset or customize below --</option>
-                            <option value="cf_udp">crypto.cloudflare.com + udp://1.1.1.1</option>
-                            <option value="cf_doh">cloudflare-ech.com + https://1.1.1.1/dns-query</option>
-                            <option value="cf_dot">crypto.cloudflare.com + tls://1.1.1.1</option>
-                            <option value="cf_google_udp">cloudflare-ech.com + udp://8.8.8.8</option>
-                            <option value="cf_h3">cloudflare-ech.com + h3://1.1.1.1/dns-query</option>
-                            <option value="clear">Clear ECH (Disabled)</option>
+                        <div class="divider-row" style="margin-bottom:4px;">
+                            <label class="field-label" style="margin:0;">Your Cloudflare Domains (Worker Relay vs Direct)</label>
+                            <button id="sm-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains')">Copy Global</button>
+                        </div>
+                        <select id="sm-domainsMode">
+                            <option value="global">Use Global Cloudflare Domains (Worker Relay)</option>
+                            <option value="custom">Custom Domains (Worker Relay)</option>
+                            <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
                         </select>
-                    </div>
-                    <div id="sm-ech-sb-wrap" class="field">
-                        <label class="field-label">Sing-box ECH / DNS Schema</label>
-                        <select id="sm-echSingboxMode">
-                            <option value="modern">Sing-box 1.12+ / 1.13+ / 1.14+ (Typed DNS + domain_resolver)</option>
-                            <option value="legacy">Sing-box 1.10–1.11 Legacy (DNS address + detour)</option>
-                            <option value="outbound_only">Outbound Only (No root dns block)</option>
-                        </select>
-                    </div>
-                    <div class="field">
-                        <label class="field-label">ECH Query Domain (or Static Base64/PEM)</label>
-                        <input type="text" id="sm-echConfig" class="mono" placeholder="crypto.cloudflare.com">
-                        <div class="hint">Also accepts shorthand like <span class="mono">crypto.cloudflare.com+udp://1.1.1.1</span></div>
-                    </div>
-                    <div class="field">
-                        <label class="field-label">ECH DNS Server (udp://, tcp://, tls://, https://, h3://, quic://, local)</label>
-                        <input type="text" id="sm-echDns" class="mono" placeholder="udp://1.1.1.1 or https://1.1.1.1/dns-query">
-                        <div class="hint">Xray: <span class="mono">ech=domain+dns</span> · Sing-box: <span class="mono">dns.servers</span> + <span class="mono">tls.ech</span></div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="modal-section">
-                <div class="modal-section-title">5. TLS, Fingerprint, Headers &amp; Transport</div>
-                <div class="grid-2">
-                    <div class="field">
-                        <label class="field-label">TLS Fingerprint (fp)</label>
-                        <select id="sm-fpMode">
-                            <option value="random_list">Random from Global FP List</option>
-                            <option value="unsafe">unsafe (Recommended for F&amp;F)</option>
-                            <option value="none">none (fp=none)</option>
-                            <option value="omit">Omit fp parameter</option>
-                            <option value="chrome">chrome</option>
-                            <option value="firefox">firefox</option>
-                            <option value="safari">safari</option>
-                            <option value="edge">edge</option>
-                            <option value="ios">ios</option>
-                            <option value="android">android</option>
-                            <option value="random">random</option>
-                            <option value="custom">Custom value...</option>
-                        </select>
-                        <input type="text" id="sm-fpCustom" class="mono hidden" style="margin-top:5px;" placeholder="Enter custom fp">
-                    </div>
-                    <div class="field">
-                        <label class="field-label">ALPN</label>
-                        <select id="sm-alpnMode">
-                            <option value="random_list">Random from Global ALPN List</option>
-                            <option value="h3">h3</option>
-                            <option value="h2">h2</option>
-                            <option value="http/1.1">http/1.1</option>
-                            <option value="none">Omit ALPN</option>
-                            <option value="custom">Custom value...</option>
-                        </select>
-                        <input type="text" id="sm-alpnCustom" class="mono hidden" style="margin-top:5px;" placeholder="Enter custom alpn">
-                    </div>
-                    <div class="field">
-                        <label class="field-label">Packet Encoding</label>
-                        <input type="text" id="sm-packetEncoding" class="mono" placeholder="xudp, packet, or none">
-                    </div>
-                    <div class="field">
-                        <label class="field-label">EarlyData Length</label>
-                        <input type="text" id="sm-earlyDataLength" class="mono" placeholder="2560">
-                    </div>
-                    <div class="field" style="grid-column: 1 / -1;">
-                        <label class="field-label">EarlyData Header Name</label>
-                        <input type="text" id="sm-earlyDataName" class="mono" placeholder="Sec-WebSocket-Protocol">
-                    </div>
-                </div>
-
-                <div style="display:flex; gap:16px; flex-wrap:wrap; margin: 10px 0 6px;">
-                    <label class="switch"><input type="checkbox" id="sm-allowInsecure"> <span>Allow Insecure</span></label>
-                    <label class="switch"><input type="checkbox" id="sm-randomizeSniPrefix"> <span>Randomize SNI Subdomain</span></label>
-                    <label class="switch"><input type="checkbox" id="sm-randomizeHeaders"> <span>Randomize DPI Headers</span></label>
-                </div>
-
-                <div id="sm-custom-header-wrap" class="grid-2 hidden" style="margin-top: 8px;">
-                    <div class="field">
-                        <label class="field-label">Custom Header Key</label>
-                        <input type="text" id="sm-headerKey" class="mono" placeholder="X-Real-IP">
-                    </div>
-                    <div class="field">
-                        <label class="field-label">Custom Header Value</label>
-                        <input type="text" id="sm-headerValue" class="mono" placeholder="1.1.1.1">
-                    </div>
-                </div>
-            </div>
-
-            <div id="sm-section-pools" class="modal-section">
-                <div class="modal-section-title">6. Network &amp; Pools Override</div>
-                <div class="field">
-                    <div class="divider-row" style="margin-bottom:4px;">
-                        <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
-                        <div style="display:flex; gap:6px;">
-                            <button id="dedupe-sm-customIpList" class="btn btn-sm btn-dups hidden" type="button" onclick="openDedupeModal('sm-customIpList')">Dups</button>
-                            <button id="sm-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('sm-customIpList', this)">Expand</button>
-                            <button id="sm-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip')">Copy Global</button>
+                        <div id="sm-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px;">
+                            <div class="field">
+                                <div class="divider-row" style="margin-bottom:4px;">
+                                    <label class="field-label" style="margin:0;">Worker Domains (TLS &amp; No-TLS)</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <button id="dedupe-sm-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsWorker')">Dups</button>
+                                        <button id="sm-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsWorker', this)">Expand</button>
+                                    </div>
+                                </div>
+                                <textarea id="sm-customDomainsWorker" class="mono sub-pool-box" rows="4" placeholder="my-worker.workers.dev"></textarea>
+                            </div>
+                            <div class="field">
+                                <div class="divider-row" style="margin-bottom:4px;">
+                                    <label class="field-label" style="margin:0;">Pages Domains (TLS Only)</label>
+                                    <div style="display:flex; gap:6px;">
+                                        <button id="dedupe-sm-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsPages')">Dups</button>
+                                        <button id="sm-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsPages', this)">Expand</button>
+                                    </div>
+                                </div>
+                                <textarea id="sm-customDomainsPages" class="mono sub-pool-box" rows="4" placeholder="my-pages.pages.dev"></textarea>
+                            </div>
                         </div>
                     </div>
-                    <select id="sm-ipPoolMode">
-                        <option value="global">Use Global IP / CIDR / Domain Pool (Random)</option>
-                        <option value="custom">Custom List for this Subscription</option>
-                        <option value="direct">Original Server Address (No IP Override)</option>
-                    </select>
-                    <div id="sm-custom-ip-wrap" class="hidden" style="margin-top:6px;">
-                        <textarea id="sm-customIpList" class="mono sub-pool-box" rows="4" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
-                        <div class="hint">Single or multiple IPv4, IPv6, CIDR, or domains (comma or newline separated).</div>
-                    </div>
-                </div>
 
-                <div class="field">
-                    <div class="divider-row" style="margin-bottom:4px;">
-                        <label class="field-label" style="margin:0;">Your Cloudflare Domains</label>
-                        <button id="sm-copy-global-domains" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('domains')">Copy Global</button>
+                    <div id="sm-transports-wrap" class="field">
+                        <label class="field-label">Allowed Transports <span id="sm-tr-hint" class="hint" style="display:inline; margin-left:6px;">(Non-WS unlocks when Cloudflare Domains = Direct)</span></label>
+                        <div class="check-grid" id="sm-allowedTransports">
+                            <label class="check-pill"><input type="checkbox" value="ws" checked> WS</label>
+                            <label class="check-pill"><input type="checkbox" value="httpupgrade"> HTTPUpgrade</label>
+                            <label class="check-pill"><input type="checkbox" value="xhttp"> XHTTP</label>
+                            <label class="check-pill"><input type="checkbox" value="grpc"> gRPC</label>
+                        </div>
                     </div>
-                    <select id="sm-domainsMode">
-                        <option value="global">Use Global Cloudflare Domains (Worker Relay)</option>
-                        <option value="custom">Custom Domains (Worker Relay)</option>
-                        <option value="direct">Direct / No Worker Relay (Keep Original Host, SNI &amp; Path)</option>
-                    </select>
-                    <div id="sm-custom-domains-wrap" class="grid-2 hidden" style="margin-top:6px;">
+
+                    <div class="grid-2">
                         <div class="field">
                             <div class="divider-row" style="margin-bottom:4px;">
-                                <label class="field-label" style="margin:0;">Worker Domains (TLS &amp; No-TLS)</label>
+                                <label class="field-label" style="margin:0;">IP / CIDR / Domain Pool</label>
                                 <div style="display:flex; gap:6px;">
-                                    <button id="dedupe-sm-customDomainsWorker" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsWorker')">Dups</button>
-                                    <button id="sm-expand-worker" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsWorker', this)">Expand</button>
+                                    <button id="dedupe-sm-customIpList" class="btn btn-sm btn-dups hidden" type="button" onclick="openDedupeModal('sm-customIpList')">Dups</button>
+                                    <button id="sm-expand-ip" class="btn btn-sm hidden" type="button" onclick="toggleSubPoolExpand('sm-customIpList', this)">Expand</button>
+                                    <button id="sm-copy-global-ip" class="btn btn-sm hidden" type="button" onclick="copyGlobalPoolToSub('ip')">Copy Global</button>
                                 </div>
                             </div>
-                            <textarea id="sm-customDomainsWorker" class="mono sub-pool-box" rows="4" placeholder="my-worker.workers.dev"></textarea>
+                            <select id="sm-ipPoolMode">
+                                <option value="global">Use Global IP Pool (Random)</option>
+                                <option value="custom">Custom List for this Subscription</option>
+                                <option value="direct">Original Server Address (No IP Override)</option>
+                            </select>
+                            <div id="sm-custom-ip-wrap" class="hidden" style="margin-top:6px;">
+                                <textarea id="sm-customIpList" class="mono sub-pool-box" rows="3" placeholder="104.21.32.1, 172.66.210.0/24, www.speedtest.net"></textarea>
+                            </div>
+                        </div>
+
+                        <div class="field">
+                            <label class="field-label">Ports</label>
+                            <select id="sm-portsMode">
+                                <option value="global">Use Global Ports (Random)</option>
+                                <option value="custom">Custom Ports for this Subscription</option>
+                                <option value="direct">Original Server Port (No Port Override)</option>
+                            </select>
+                            <div id="sm-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px;">
+                                <div class="field">
+                                    <label class="field-label">TLS Ports</label>
+                                    <div id="sm-customPortsTLS" class="check-grid"></div>
+                                </div>
+                                <div class="field">
+                                    <label class="field-label">No-TLS Ports</label>
+                                    <div id="sm-customPortsNoTLS" class="check-grid"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="sm-genmodes-wrap" class="field" style="margin-top: 8px;">
+                        <label class="field-label">Generation Modes</label>
+                        <div class="check-grid" id="sm-genModes">
+                            <label class="check-pill"><input type="checkbox" value="ip_tls"> IPv4 TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ip_notls"> IPv4 No-TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ipv6_tls"> IPv6 TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="ipv6_notls"> IPv6 No-TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="domain_tls"> Domain TLS</label>
+                            <label class="check-pill"><input type="checkbox" value="domain_notls"> Domain No-TLS</label>
+                        </div>
+                    </div>
+                    <div class="field" style="margin-top: 8px;">
+                        <label class="field-label">Profile Extra Servers (optional, one per line: IP:Port or [IPv6]:Port)</label>
+                        <textarea id="sm-extraServers" class="mono" style="min-height: 58px;" rows="2" placeholder="127.0.0.1:40443"></textarea>
+                    </div>
+                </div>
+
+                <div class="modal-section">
+                    <div class="modal-section-title">Input Sources &amp; Deduplication</div>
+                    <div class="grid-2" style="margin-bottom:10px;">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
+                            <label class="switch"><input type="checkbox" id="sm-includeCustom"> <span>Custom Servers</span></label>
+                            <div id="sm-custom-pick-wrap" style="display:flex; align-items:center; gap:6px;">
+                                <span id="sm-custom-pick-label" class="badge badge-neutral">All</span>
+                                <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('custom')">Select...</button>
+                            </div>
+                        </div>
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--surface-alt);">
+                            <label class="switch"><input type="checkbox" id="sm-includeSubLinks"> <span>External Sub Links</span></label>
+                            <div id="sm-sublink-pick-wrap" style="display:flex; align-items:center; gap:6px;">
+                                <span id="sm-sublink-pick-label" class="badge badge-neutral">All</span>
+                                <button class="btn btn-sm btn-soft" type="button" onclick="openSourcePicker('sublink')">Select...</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="grid-2" style="align-items: end;">
+                        <div class="field" style="margin:0;">
+                            <label class="field-label">External Sub Prefix</label>
+                            <select id="sm-subPrefixMode">
+                                <option value="index">Sub Number ([1/1])</option>
+                                <option value="name">Sub Link Name ([SubName/1])</option>
+                            </select>
+                        </div>
+                        <div class="field" style="margin:0; padding-bottom: 6px;">
+                            <label class="switch"><input type="checkbox" id="sm-dedupeServers" checked> <span>Smart Remove Duplicates</span></label>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Modal Tab 3: Bypass & ECH -->
+            <div id="smtab-bypass" class="hidden">
+                <div class="modal-section">
+                    <div class="modal-section-title">Fragment &amp; F&amp;F Method</div>
+                    <div class="method-grid" id="sm-method-grid">
+                        <label class="method-card"><input type="radio" name="sm-fragmentMode" value="none"><div><div class="method-title">None</div><div class="method-desc">Standard TLS without fragmentation</div></div></label>
+                        <label class="method-card"><input type="radio" name="sm-fragmentMode" value="tls_fragment"><div><div class="method-title">TLS Fragment</div><div class="method-desc">Standard TLS ClientHello fragment</div></div></label>
+                        <label class="method-card"><input type="radio" name="sm-fragmentMode" value="tls_record_fragment"><div><div class="method-title">TLS Record Fragment</div><div class="method-desc">Split TLS record layer packets</div></div></label>
+                        <label class="method-card"><input type="radio" name="sm-fragmentMode" value="fnf"><div><div class="method-title">F&amp;F (Patterniha)</div><div class="method-desc">Xray-only Cipher Suite (cs) &amp; Final Mask (fm)</div></div></label>
+                    </div>
+                    <div id="sm-frag-delay-wrap" class="field hidden" style="margin-top: 10px;">
+                        <label class="field-label">Fragment Fallback Delay</label>
+                        <input type="text" id="sm-fragmentFallbackDelay" class="mono" placeholder="450ms">
+                    </div>
+                    <div id="sm-fnf-wrap" class="grid-2 hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="field">
+                            <label class="field-label">Cipher Suite Preset (cs)</label>
+                            <select id="sm-fnfCsId"></select>
                         </div>
                         <div class="field">
-                            <div class="divider-row" style="margin-bottom:4px;">
-                                <label class="field-label" style="margin:0;">Pages Domains (TLS Only)</label>
-                                <div style="display:flex; gap:6px;">
-                                    <button id="dedupe-sm-customDomainsPages" class="btn btn-sm btn-dups" type="button" onclick="openDedupeModal('sm-customDomainsPages')">Dups</button>
-                                    <button id="sm-expand-pages" class="btn btn-sm" type="button" onclick="toggleSubPoolExpand('sm-customDomainsPages', this)">Expand</button>
-                                </div>
-                            </div>
-                            <textarea id="sm-customDomainsPages" class="mono sub-pool-box" rows="4" placeholder="my-pages.pages.dev"></textarea>
+                            <label class="field-label">Final Mask Preset (fm)</label>
+                            <select id="sm-fnfFmId"></select>
                         </div>
                     </div>
                 </div>
 
-                <div class="field">
-                    <label class="field-label">Ports</label>
-                    <select id="sm-portsMode">
-                        <option value="global">Use Global Ports (Random)</option>
-                        <option value="custom">Custom Ports for this Subscription</option>
-                        <option value="direct">Original Server Port (No Port Override)</option>
-                    </select>
-                    <div id="sm-custom-ports-wrap" class="grid-2 hidden" style="margin-top:8px;">
+                <div class="modal-section">
+                    <div class="modal-section-title">ECH (Encrypted Client Hello) &amp; DNS</div>
+                    <div class="grid-2">
                         <div class="field">
-                            <label class="field-label">TLS Ports (1 or multiple)</label>
-                            <div id="sm-customPortsTLS" class="check-grid"></div>
+                            <label class="field-label">Quick ECH Preset</label>
+                            <select id="sm-echPreset">
+                                <option value="">-- Select a preset or customize below --</option>
+                                <option value="cf_udp">crypto.cloudflare.com + udp://1.1.1.1</option>
+                                <option value="cf_doh">cloudflare-ech.com + https://1.1.1.1/dns-query</option>
+                                <option value="cf_dot">crypto.cloudflare.com + tls://1.1.1.1</option>
+                                <option value="cf_google_udp">cloudflare-ech.com + udp://8.8.8.8</option>
+                                <option value="cf_h3">cloudflare-ech.com + h3://1.1.1.1/dns-query</option>
+                                <option value="clear">Clear ECH (Disabled)</option>
+                            </select>
+                        </div>
+                        <div id="sm-ech-sb-wrap" class="field">
+                            <label class="field-label">Sing-box ECH / DNS Schema</label>
+                            <select id="sm-echSingboxMode">
+                                <option value="modern">Sing-box 1.12+ / 1.13+ / 1.14+ (Typed DNS + domain_resolver)</option>
+                                <option value="legacy">Sing-box 1.10–1.11 Legacy (DNS address + detour)</option>
+                                <option value="outbound_only">Outbound Only (No root dns block)</option>
+                            </select>
                         </div>
                         <div class="field">
-                            <label class="field-label">No-TLS Ports (1 or multiple)</label>
-                            <div id="sm-customPortsNoTLS" class="check-grid"></div>
+                            <label class="field-label">ECH Query Domain (or Static Base64/PEM)</label>
+                            <input type="text" id="sm-echConfig" class="mono" placeholder="crypto.cloudflare.com">
+                            <div class="hint">Also accepts shorthand like <span class="mono">crypto.cloudflare.com+udp://1.1.1.1</span></div>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">ECH DNS Server (udp://, tcp://, tls://, https://, h3://, quic://, local)</label>
+                            <input type="text" id="sm-echDns" class="mono" placeholder="udp://1.1.1.1 or https://1.1.1.1/dns-query">
+                            <div class="hint">Xray: <span class="mono">ech=domain+dns</span> · Sing-box: <span class="mono">dns.servers</span> + <span class="mono">tls.ech</span></div>
+                        </div>
+                    </div>
+                    <div style="margin-top: 8px;">
+                        <label class="switch"><input type="checkbox" id="sm-echKeepOriginal"> <span>Keep Original Server ECH (if present in input config)</span></label>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Modal Tab 4: TLS & Headers -->
+            <div id="smtab-tls" class="hidden">
+                <div class="modal-section">
+                    <div class="modal-section-title">TLS, Fingerprint, Headers &amp; Transport</div>
+                    <div class="grid-2">
+                        <div class="field">
+                            <label class="field-label">TLS Fingerprint (fp)</label>
+                            <select id="sm-fpMode">
+                                <option value="random_list">Random from Global FP List</option>
+                                <option value="original">Keep Original Server FP</option>
+                                <option value="unsafe">unsafe (Recommended for F&amp;F)</option>
+                                <option value="none">none (fp=none)</option>
+                                <option value="omit">Omit fp parameter</option>
+                                <option value="chrome">chrome</option>
+                                <option value="firefox">firefox</option>
+                                <option value="safari">safari</option>
+                                <option value="edge">edge</option>
+                                <option value="ios">ios</option>
+                                <option value="android">android</option>
+                                <option value="random">random</option>
+                                <option value="custom">Custom value...</option>
+                            </select>
+                            <input type="text" id="sm-fpCustom" class="mono hidden" style="margin-top:5px;" placeholder="Enter custom fp">
+                        </div>
+                        <div class="field">
+                            <label class="field-label">ALPN</label>
+                            <select id="sm-alpnMode">
+                                <option value="random_list">Random from Global ALPN List</option>
+                                <option value="original">Keep Original Server ALPN</option>
+                                <option value="h3">h3</option>
+                                <option value="h2">h2</option>
+                                <option value="http/1.1">http/1.1</option>
+                                <option value="none">Omit ALPN</option>
+                                <option value="custom">Custom value...</option>
+                            </select>
+                            <input type="text" id="sm-alpnCustom" class="mono hidden" style="margin-top:5px;" placeholder="Enter custom alpn">
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Allow Insecure</label>
+                            <select id="sm-allowInsecure">
+                                <option value="true">Enable (Allow Insecure)</option>
+                                <option value="false">Disable (Verify Cert)</option>
+                                <option value="original">Keep Original Server</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">WS / Transport Headers</label>
+                            <select id="sm-headersMode">
+                                <option value="random">Randomize DPI Headers</option>
+                                <option value="custom">Custom Header Key/Value</option>
+                                <option value="original">Keep Original Server Headers</option>
+                                <option value="none">No Extra Headers</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Packet Encoding</label>
+                            <input type="text" id="sm-packetEncoding" class="mono" placeholder="xudp, packet, original, or none">
+                        </div>
+                        <div class="field">
+                            <label class="field-label">EarlyData Length</label>
+                            <input type="text" id="sm-earlyDataLength" class="mono" placeholder="2560 or original">
+                        </div>
+                        <div class="field" style="grid-column: 1 / -1;">
+                            <label class="field-label">EarlyData Header Name</label>
+                            <input type="text" id="sm-earlyDataName" class="mono" placeholder="Sec-WebSocket-Protocol or original">
+                        </div>
+                    </div>
+                    <div style="margin: 10px 0 6px;">
+                        <label class="switch"><input type="checkbox" id="sm-randomizeSniPrefix"> <span>Randomize SNI Subdomain</span></label>
+                    </div>
+                    <div id="sm-custom-header-wrap" class="grid-2 hidden" style="margin-top: 8px;">
+                        <div class="field">
+                            <label class="field-label">Custom Header Key</label>
+                            <input type="text" id="sm-headerKey" class="mono" placeholder="X-Real-IP">
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Custom Header Value</label>
+                            <input type="text" id="sm-headerValue" class="mono" placeholder="1.1.1.1">
                         </div>
                     </div>
                 </div>
@@ -7299,7 +7887,11 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 </div>
                 <div class="field" style="grid-column: 1 / -1;">
                     <label class="field-label">Remarks / Name</label>
-                    <input type="text" id="srv-name" placeholder="My Server">
+                    <div class="input-group">
+                        <input type="text" id="srv-name" placeholder="My Server">
+                        <button id="srv-geo-btn" class="btn btn-sm btn-soft" type="button" onclick="detectGeoInServerModal()">GeoIP &amp; Flag</button>
+                    </div>
+                    <div id="srv-geo-info" class="hint hidden"></div>
                 </div>
                 <div class="field"><label class="field-label">Address</label><input type="text" id="srv-address" class="mono"></div>
                 <div class="field"><label class="field-label">Port</label><input type="text" id="srv-port" class="mono"></div>
@@ -7547,6 +8139,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <label class="switch"><input type="checkbox" id="sln-dedupe" checked> <span>Remove Duplicate Servers from this Sub Link</span></label>
                 <div class="hint">Disable to keep duplicate servers from this specific source even when output dedupe is on.</div>
             </div>
+            <div id="sln-userinfo-box" class="hint hidden" style="margin-bottom: 10px;"></div>
             <div class="field">
                 <label class="field-label">Subscription URL</label>
                 <div id="sln-url" class="confirm-target mono"></div>
@@ -7977,7 +8570,22 @@ const ALL_NOTLS_PORTS = ${noTlsPortsJson};
 const SOURCE_PREVIEW_LIMIT = 6;
 const PRESET_PREVIEW_LIMIT = 4;
 
-document.getElementById('github-link-btn').href = GITHUB_REPO_URL;
+['github-link-btn', 'sb-github-link'].forEach(id => { const el = document.getElementById(id); if (el) el.href = GITHUB_REPO_URL; });
+
+const CFG_STR_FIELDS = [
+    ['defaultWebsite', 'cfg-defaultWebsite', ''],
+    ['profileWebPageUrl', 'cfg-profileWebPageUrl', GITHUB_REPO_URL],
+    ['supportUrl', 'cfg-supportUrl', GITHUB_REPO_URL],
+    ['adminPath', 'cfg-adminPath', '/panel'],
+    ['telegramBotToken', 'cfg-telegramBotToken', ''],
+    ['telegramWebhookPath', 'cfg-telegramWebhookPath', '/tg-webhook'],
+    ['telegramWebhookSecret', 'cfg-telegramWebhookSecret', '']
+];
+const CFG_BOOL_FIELDS = [
+    ['enableProxyAuth', 'cfg-enableProxyAuth', false],
+    ['telegramEnabled', 'cfg-telegramEnabled', false],
+    ['telegramMiniAppAutoLogin', 'cfg-telegramMiniAppAutoLogin', true]
+];
 
 const Base64 = {
     encode: (s) => btoa(encodeURIComponent(s).replace(/%([0-9A-F]{2})/g, (_, p) => String.fromCharCode('0x' + p))),
@@ -8231,18 +8839,15 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let fpList = src.fpList || [];
     let portListTLS = src.portListTLS || [];
     let portListNoTLS = src.portListNoTLS || [];
-    let defaultWebsite = src.defaultWebsite || '';
-    let adminPath = src.adminPath || '/panel';
-    let profileWebPageUrl = src.profileWebPageUrl || GITHUB_REPO_URL;
-    let supportUrl = src.supportUrl || GITHUB_REPO_URL;
-    let enableProxyAuth = !!src.enableProxyAuth;
-    let defaultProxyTokenId = src.defaultProxyTokenId || '';
-    let telegramEnabled = !!src.telegramEnabled;
-    let telegramBotToken = src.telegramBotToken || '';
     let telegramAllowedChatIds = src.telegramAllowedChatIds || [];
-    let telegramWebhookPath = src.telegramWebhookPath || '/tg-webhook';
-    let telegramWebhookSecret = src.telegramWebhookSecret || '';
-    let telegramMiniAppAutoLogin = src.telegramMiniAppAutoLogin !== false;
+
+    const flat = {};
+    CFG_STR_FIELDS.forEach(([k, domId, def]) => {
+        flat[k] = readFromDom ? (document.getElementById(domId).value.trim() || def) : (String(src[k] ?? def).trim() || def);
+    });
+    CFG_BOOL_FIELDS.forEach(([k, domId, def]) => {
+        flat[k] = readFromDom ? document.getElementById(domId).checked : (src[k] !== undefined ? !!src[k] : def);
+    });
 
     if (readFromDom) {
         const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
@@ -8260,48 +8865,25 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
         portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
         portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
-        defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
-        adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
-        profileWebPageUrl = document.getElementById('cfg-profileWebPageUrl').value.trim() || GITHUB_REPO_URL;
-        supportUrl = document.getElementById('cfg-supportUrl').value.trim() || GITHUB_REPO_URL;
-        enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
-        telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
-        telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
         telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
-        telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
-        telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
-        telegramMiniAppAutoLogin = document.getElementById('cfg-telegramMiniAppAutoLogin').checked;
     }
 
     return JSON.stringify({
-        ipList,
-        domainsWorker,
-        domainsPages,
+        ipList, domainsWorker, domainsPages, alpnList, fpList,
         defaultSublink: (src.defaultSublink || []).map(x => String(x).trim()).filter(Boolean),
         customServers: (src.customServers || []).map(x => String(x).trim()).filter(Boolean),
-        alpnList,
-        fpList,
         portListTLS: portListTLS.slice().sort((a, b) => a - b),
         portListNoTLS: portListNoTLS.slice().sort((a, b) => a - b),
-        defaultWebsite: String(defaultWebsite).trim(),
-        adminPath: String(adminPath).trim() || '/panel',
-        profileWebPageUrl: String(profileWebPageUrl).trim() || GITHUB_REPO_URL,
-        supportUrl: String(supportUrl).trim() || GITHUB_REPO_URL,
-        enableProxyAuth: !!enableProxyAuth,
-        defaultProxyTokenId: String(defaultProxyTokenId).trim(),
-        telegramEnabled: !!telegramEnabled,
-        telegramBotToken: String(telegramBotToken).trim(),
         telegramAllowedChatIds: (telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean),
-        telegramWebhookPath: String(telegramWebhookPath).trim() || '/tg-webhook',
-        telegramWebhookSecret: String(telegramWebhookSecret).trim(),
-        telegramMiniAppAutoLogin: !!telegramMiniAppAutoLogin,
+        defaultProxyTokenId: String(src.defaultProxyTokenId || '').trim(),
+        ...flat,
         proxyTokens: src.proxyTokens || [],
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
         geoProviders: src.geoProviders || [],
-        sublinkNames: src.sublinkNames || {}
-        , sublinkDedupe: src.sublinkDedupe || {}
+        sublinkNames: src.sublinkNames || {},
+        sublinkDedupe: src.sublinkDedupe || {}
     });
 }
 
@@ -8345,9 +8927,17 @@ function tgPostEvent(eventType, eventData) {
 
 const THEME_ORDER = ['black', 'midnight', 'light'];
 const THEME_PALETTES = {
-    black: { dark: true, black: true, label: 'Black', bg: '#000000', hdr: '#09090b' },
-    midnight: { dark: true, black: false, label: 'Midnight', bg: '#080d1a', hdr: '#0f172a' },
-    light: { dark: false, black: false, label: 'Light', bg: '#f1f5f9', hdr: '#ffffff' }
+    black: { dark: true, black: true, label: 'Black', bg: '#000000', hdr: '#0a0a0b' },
+    midnight: { dark: true, black: false, label: 'Midnight', bg: '#090d16', hdr: '#101624' },
+    light: { dark: false, black: false, label: 'Light', bg: '#fafafa', hdr: '#ffffff' }
+};
+const TAB_META = {
+    subscriptions: ['Subscriptions', 'Output subscription endpoints & multi-core profiles'],
+    convert: ['Quick Convert', 'Filter & convert links, subscriptions, or JSON instantly'],
+    sources: ['Input Sources', 'Custom servers & upstream external subscription links'],
+    network: ['Network & Pools', 'Cloudflare IPs, CIDR ranges, domains, ports & TLS pools'],
+    fnf: ['F&F Presets', 'Cipher Suites (cs) & Final Masks (fm) preset library'],
+    settings: ['Settings', 'Security, Proxy Tokens, Telegram Bot, GeoIP & Backups']
 };
 let currentTheme = localStorage.getItem('themeMode') || (localStorage.getItem('darkMode') === 'false' ? 'light' : 'black');
 if (!THEME_PALETTES[currentTheme]) currentTheme = 'black';
@@ -8357,9 +8947,12 @@ function applyTheme(mode) {
     currentTheme = THEME_PALETTES[mode] ? mode : 'black';
     document.documentElement.classList.toggle('dark', t.dark);
     document.documentElement.classList.toggle('theme-black', t.black);
-    const btn = document.getElementById('theme-btn');
-    btn.textContent = t.label;
-    btn.title = 'Theme: ' + t.label + ' (click to cycle Black / Midnight / Light)';
+    ['theme-btn', 'sb-theme-btn'].forEach(id => {
+        const b = document.getElementById(id);
+        if (!b) return;
+        b.textContent = t.label;
+        b.title = 'Theme: ' + t.label + ' (click to cycle Black / Midnight / Light)';
+    });
     const metaTheme = document.getElementById('meta-theme-color');
     if (metaTheme) metaTheme.setAttribute('content', t.bg);
     tgPostEvent('web_app_set_header_color', { color: t.hdr });
@@ -8371,28 +8964,50 @@ function applyTheme(mode) {
 tgPostEvent('web_app_ready');
 tgPostEvent('web_app_expand');
 applyTheme(currentTheme);
-document.getElementById('theme-btn').onclick = () => {
-    const next = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
-    applyTheme(next);
-};
+const cycleTheme = () => applyTheme(THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length]);
+['theme-btn', 'sb-theme-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.onclick = cycleTheme; });
 
 function switchTab(target) {
-    document.querySelectorAll('.tab-btn, .bnav-btn').forEach(b => {
+    document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === target);
     });
     ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
     });
+    const meta = TAB_META[target];
+    if (meta) {
+        const tEl = document.getElementById('hdr-page-title'), sEl = document.getElementById('hdr-page-sub');
+        if (tEl) tEl.textContent = meta[0];
+        if (sEl) sEl.textContent = meta[1];
+    }
     if (target === 'network') {
         ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
     } else if (target === 'convert') {
         populateQcSelects();
     }
-    if (window.innerWidth <= 760) window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (window.innerWidth <= 959) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-
-document.querySelectorAll('.tab-btn, .bnav-btn').forEach(btn => {
+document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+function bindSegTabs(attr, prefix, ids, onSwitch) {
+    const switcher = (target) => {
+        document.querySelectorAll('[data-' + attr + ']').forEach(b => b.classList.toggle('active', b.dataset[attr] === target));
+        ids.forEach(t => { const el = document.getElementById(prefix + t); if (el) el.classList.toggle('hidden', t !== target); });
+        if (onSwitch) onSwitch(target);
+    };
+    document.querySelectorAll('[data-' + attr + ']').forEach(btn => btn.addEventListener('click', () => switcher(btn.dataset[attr])));
+    return switcher;
+}
+const switchSettingsTab = bindSegTabs('stab', 'stab-', ['general', 'tokens', 'telegram', 'geoip', 'backups']);
+const switchSubModalTab = bindSegTabs('smtab', 'smtab-', ['general', 'routing', 'bypass', 'tls'], (t) => {
+    const body = document.querySelector('#sub-modal .modal-body');
+    if (body) body.scrollTop = 0;
+    if (t === 'routing') ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(resizeSubPoolBox);
+});
+const switchQcTab = bindSegTabs('qctab', 'qctab-', ['core', 'routing', 'tls'], (t) => {
+    if (t === 'routing') ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(resizeSubPoolBox);
 });
 
 function syncBodyScrollLock() {
@@ -8401,9 +9016,18 @@ function syncBodyScrollLock() {
     document.body.classList.toggle('modal-open', hasOpen);
 }
 
+const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 760;
+
+function focusDesktopOnly(el) {
+    if (el && !isTouchDevice()) setTimeout(() => el.focus(), 40);
+}
+
 function openModal(id) {
     const el = document.getElementById(id);
     if (!el) return;
+    if (isTouchDevice() && document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+    }
     el.classList.remove('hidden');
     const body = el.querySelector('.modal-body');
     if (body) body.scrollTop = 0;
@@ -8461,13 +9085,24 @@ window.resolveConfirm = (result) => {
     }
 };
 
-document.getElementById('confirm-modal').addEventListener('click', (e) => {
-    if (e.target.id === 'confirm-modal') resolveConfirm(false);
+document.querySelectorAll('.modal-backdrop').forEach(bd => {
+    bd.addEventListener('mousedown', (e) => { bd._mdOnBackdrop = (e.target === bd); });
+    bd.addEventListener('click', (e) => {
+        if (e.target === bd && bd._mdOnBackdrop !== false) {
+            if (bd.id === 'confirm-modal') resolveConfirm(false);
+            else closeModal(bd.id);
+        }
+        bd._mdOnBackdrop = false;
+    });
 });
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !document.getElementById('confirm-modal').classList.contains('hidden')) {
+    if (e.key !== 'Escape') return;
+    if (!document.getElementById('confirm-modal').classList.contains('hidden')) {
         resolveConfirm(false);
+        return;
     }
+    const openModals = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)'));
+    if (openModals.length) closeModal(openModals[openModals.length - 1].id);
 });
 
 let currentQrText = '', currentQrSvg = '', currentQrName = 'edgerelay-qr';
@@ -8625,7 +9260,7 @@ window.openPoolAddModal = (targetId, title) => {
     const area = document.getElementById('pool-add-textarea');
     area.value = '';
     openModal('pool-add-modal');
-    setTimeout(() => area.focus(), 40);
+    focusDesktopOnly(area);
 };
 
 window.confirmPoolAdd = () => {
@@ -8740,7 +9375,8 @@ function composeServerLink(o) {
 function isWebSocketLink(l) {
     const p = parseServerLink(l);
     if (!p) return false;
-    return p.protocol === 'vmess' ? p.net === 'ws' : p.type === 'ws';
+    const tr = String(p.protocol === 'vmess' ? p.net : p.type).toLowerCase();
+    return ['ws', 'httpupgrade', 'xhttp', 'splithttp', 'grpc'].includes(tr);
 }
 
 function updateCounts() {
@@ -8749,9 +9385,12 @@ function updateCounts() {
     const activeSubs = subs.filter(s => s.enabled !== false).length;
     const srcTotal = (state.customServers || []).length + (state.defaultSublink || []).length;
     const fnfTotal = (state.csPresets || []).length + (state.fmPresets || []).length;
-    document.getElementById('cnt-subs').textContent = subs.length;
-    document.getElementById('cnt-sources').textContent = srcTotal;
-    document.getElementById('cnt-fnf').textContent = fnfTotal;
+    const tokTotal = (state.proxyTokens || []).length;
+    const geoTotal = (state.geoProviders || []).length;
+    [['cnt-subs', subs.length], ['sb-cnt-subs', subs.length], ['cnt-sources', srcTotal], ['sb-cnt-sources', srcTotal], ['cnt-fnf', fnfTotal], ['sb-cnt-fnf', fnfTotal], ['scnt-tokens', tokTotal], ['scnt-geo', geoTotal]].forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+    });
     [['bcnt-subs', subs.length], ['bcnt-sources', srcTotal], ['bcnt-fnf', fnfTotal]].forEach(([id, val]) => {
         const el = document.getElementById(id);
         if (!el) return;
@@ -8762,12 +9401,13 @@ function updateCounts() {
     const fmLen = (state.fmPresets || []).length;
     const activeTokens = (state.proxyTokens || []).filter(t => t.enabled !== false && !(t.expiresAt > 0 && Date.now() > t.expiresAt)).length;
     const globalAuthOn = document.getElementById('cfg-enableProxyAuth') ? document.getElementById('cfg-enableProxyAuth').checked : !!state.enableProxyAuth;
+    const authLabel = globalAuthOn ? ('Required (' + activeTokens + ' Active)') : (activeTokens ? ('Optional (' + activeTokens + ' Active)') : 'Open');
     document.getElementById('stat-subs').textContent = activeSubs + ' / ' + subs.length;
     document.getElementById('stat-sources').textContent = srcTotal;
     document.getElementById('stat-pool').textContent = (state.ipList || []).length;
-    document.getElementById('stat-proxy-auth').textContent = globalAuthOn
-        ? ('Required (' + activeTokens + ' Active)')
-        : (activeTokens ? ('Optional (' + activeTokens + ' Active)') : 'Open');
+    document.getElementById('stat-proxy-auth').textContent = authLabel;
+    const sbAuth = document.getElementById('sb-auth-status');
+    if (sbAuth) sbAuth.textContent = authLabel;
     document.getElementById('stat-presets').textContent = csLen + ' CS · ' + fmLen + ' FM';
 }
 
@@ -9016,6 +9656,89 @@ function extractHashTitle(urlStr) {
     } catch { return ''; }
 }
 
+let subMetaCache = {};
+
+function formatBytesShort(bytes) {
+    const b = Number(bytes) || 0;
+    if (b <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+    return (b / Math.pow(1024, i)).toFixed(i >= 3 ? 2 : 1).replace(/\\.0+$/, '') + ' ' + units[i];
+}
+
+function formatSubUserinfoBadges(ui) {
+    if (!ui) return '';
+    const badges = [];
+    const used = (ui.upload || 0) + (ui.download || 0);
+    if (ui.total > 0) {
+        const pct = Math.min(100, Math.round((used / ui.total) * 100));
+        const cls = pct >= 90 ? 'badge-danger' : (pct >= 75 ? 'badge-warning' : 'badge-info');
+        badges.push('<span class="badge ' + cls + '" style="font-size:10px; padding:0 6px;">' + formatBytesShort(used) + ' / ' + formatBytesShort(ui.total) + '</span>');
+    } else if (used > 0) {
+        badges.push('<span class="badge badge-info" style="font-size:10px; padding:0 6px;">' + formatBytesShort(used) + '</span>');
+    }
+    if (ui.expire > 0) {
+        const expInfo = formatExpiryMeta(ui.expire * 1000);
+        badges.push('<span class="badge ' + expInfo.cls + '" style="font-size:10px; padding:0 6px;">' + expInfo.short + '</span>');
+    }
+    return badges.join('');
+}
+
+async function hydrateSubMetaFromCache() {
+    const urls = [...new Set((state?.defaultSublink || []).map(x => (x || '').trim()).filter(u => /^https?:\\/\\/\\S+$/i.test(u)))];
+    if (!urls.length) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls, cacheOnly: true })
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        Object.assign(subMetaCache, data.meta || {});
+        if (Object.keys(data.meta || {}).length) renderSources();
+    } catch {}
+}
+
+window.refreshAllSublinkMeta = async () => {
+    const urls = [...new Set((state?.defaultSublink || []).map(x => (x || '').trim()).filter(u => /^https?:\\/\\/\\S+$/i.test(u)))];
+    if (!urls.length) return toast('No external subscription links to check', 'info');
+    const btn = document.getElementById('btn-check-submeta');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    let foundInfo = 0, foundNames = 0;
+    try {
+        for (let i = 0; i < urls.length; i += 8) {
+            btn.textContent = Math.min(i + 8, urls.length) + '/' + urls.length + '...';
+            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls: urls.slice(i, i + 8) })
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            Object.entries(data.meta || {}).forEach(([u, rec]) => {
+                subMetaCache[u] = rec;
+                if (rec?.userinfo) foundInfo++;
+            });
+            Object.entries(data.names || {}).forEach(([u, name]) => {
+                if (name && !(state.sublinkNames || {})[u]) {
+                    if (!state.sublinkNames) state.sublinkNames = {};
+                    state.sublinkNames[u] = name;
+                    foundNames++;
+                }
+            });
+        }
+        if (foundNames > 0) markDirty(true);
+        renderSources();
+        toast('Checked ' + urls.length + ' link(s) · ' + foundInfo + ' with traffic/expiry' + (foundNames ? ' · ' + foundNames + ' name(s)' : ''), 'info');
+    } catch (e) {
+        toast('Check Info failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = prev;
+    }
+};
+
 async function autoDetectSublinkNames(urls, showToast = false) {
     if (!state) return;
     if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
@@ -9041,12 +9764,14 @@ async function autoDetectSublinkNames(urls, showToast = false) {
             });
             if (res.ok) {
                 const data = await res.json();
+                Object.assign(subMetaCache, data.meta || {});
                 Object.entries(data.names || {}).forEach(([u, name]) => {
                     if (name && !state.sublinkNames[u] && (state.defaultSublink || []).includes(u)) {
                         state.sublinkNames[u] = name;
                         detected++;
                     }
                 });
+                if (!detected && Object.keys(data.meta || {}).length) renderSources();
             }
         } catch {}
     }
@@ -9105,15 +9830,19 @@ function renderSourceList(containerId, items, kind) {
             if (p) {
                 const cleanAddr = (p.address || '').replace(/[\\[\\]]/g, '').toLowerCase();
                 geo = cleanAddr ? hostGeoCache[cleanAddr] : null;
+                const trRaw = String(p.protocol === 'vmess' ? p.net : p.type || 'ws').toUpperCase();
+                const trTag = trRaw && trRaw !== 'WS' ? ('/' + trRaw) : '';
                 const countryTxt = geo?.countryCode ? (' · ' + (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')') : '';
-                meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
+                meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + trTag + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
             }
         } else if (kind === 'sublink' && val) {
             const slName = (state.sublinkNames || {})[val] || '';
             const noDedupe = state.sublinkDedupe?.[val] === false;
-            if (slName || noDedupe) {
-                meta = '<div class="item-meta" style="display:flex; align-items:center; gap:6px;">' +
+            const uiHtml = formatSubUserinfoBadges(subMetaCache[val]?.userinfo);
+            if (slName || noDedupe || uiHtml) {
+                meta = '<div class="item-meta" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
                     (slName ? '<span style="color:var(--primary); font-weight:600; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(slName) + '</span>' : '') +
+                    uiHtml +
                     (noDedupe ? '<span class="badge badge-warning" style="font-size:10px; padding:0 6px;">No-Dedupe</span>' : '') +
                 '</div>';
             }
@@ -9212,14 +9941,6 @@ window.deleteSourceItem = async (kind, idx) => {
     renderSources();
 };
 
-window.moveSourceItem = (kind, idx, dir) => {
-    const arr = kind === 'custom' ? state.customServers : state.defaultSublink;
-    const target = idx + dir;
-    if (target < 0 || target >= arr.length) return;
-    [arr[idx], arr[target]] = [arr[target], arr[idx]];
-    markDirty(true);
-    renderSources();
-};
 
 let editingSublinkNameIdx = -1;
 window.openSublinkNameModal = (idx) => {
@@ -9230,8 +9951,21 @@ window.openSublinkNameModal = (idx) => {
     const inp = document.getElementById('sln-name');
     inp.value = (state.sublinkNames || {})[url] || '';
     document.getElementById('sln-dedupe').checked = state.sublinkDedupe?.[url] !== false;
+    const uiBox = document.getElementById('sln-userinfo-box');
+    const ui = subMetaCache[url]?.userinfo;
+    if (ui) {
+        const used = (ui.upload || 0) + (ui.download || 0);
+        const parts = [];
+        if (ui.total > 0) parts.push('Traffic: ' + formatBytesShort(used) + ' / ' + formatBytesShort(ui.total));
+        else if (used > 0) parts.push('Used: ' + formatBytesShort(used));
+        if (ui.expire > 0) parts.push('Expiry: ' + formatExpiryMeta(ui.expire * 1000).short + ' (' + tsToDatetimeLocal(ui.expire * 1000).replace('T', ' ') + ')');
+        uiBox.textContent = parts.join(' · ');
+        uiBox.classList.remove('hidden');
+    } else {
+        uiBox.classList.add('hidden');
+    }
     openModal('sublink-name-modal');
-    setTimeout(() => inp.focus(), 40);
+    focusDesktopOnly(inp);
 };
 
 window.detectSublinkNameInModal = async () => {
@@ -9251,12 +9985,15 @@ window.detectSublinkNameInModal = async () => {
             body: JSON.stringify({ urls: [url] })
         });
         const data = await res.json();
+        if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
         const found = data.names?.[url] || '';
         if (found) {
             document.getElementById('sln-name').value = found;
             toast('Detected name: ' + found);
+        } else if (data.meta?.[url]?.userinfo) {
+            toast('Updated traffic/expiry info (no title header found)', 'info');
         } else {
-            toast('No subscription title header found', 'info');
+            toast('No subscription title or traffic header found', 'info');
         }
     } catch (e) {
         toast('Detect failed: ' + e.message, 'error');
@@ -9360,14 +10097,6 @@ window.toggleGeoProvider = (idx, val) => {
     renderGeoProviders();
 };
 
-window.moveGeoProvider = (idx, dir) => {
-    const target = idx + dir;
-    const list = state.geoProviders;
-    if (target < 0 || target >= list.length) return;
-    [list[idx], list[target]] = [list[target], list[idx]];
-    markDirty(true);
-    renderGeoProviders();
-};
 
 window.deleteGeoProvider = async (idx) => {
     const p = state.geoProviders[idx];
@@ -9650,7 +10379,48 @@ window.openServerModal = (idx) => {
     document.getElementById('srv-host').value = p.host || '';
     document.getElementById('srv-sni').value = p.sni || '';
     document.getElementById('srv-tls').checked = !!p.tls;
+    const gInfo = document.getElementById('srv-geo-info');
+    if (gInfo) { gInfo.textContent = ''; gInfo.classList.add('hidden'); }
     openModal('server-modal');
+};
+
+window.detectGeoInServerModal = async () => {
+    const addr = document.getElementById('srv-address').value.trim();
+    if (!addr) return toast('Enter Server Address first', 'error');
+    const btn = document.getElementById('srv-geo-btn');
+    const info = document.getElementById('srv-geo-info');
+    const prev = btn.textContent;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts: [addr], draftProviders: state?.geoProviders })
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        mergeGeoCache(data.results);
+        const geo = data.results?.[addr.replace(/[\\[\\]]/g, '')] || null;
+        if (!geo?.countryCode) {
+            info.textContent = 'Could not resolve country for ' + addr;
+            info.classList.remove('hidden');
+            return toast('Could not resolve country', 'info');
+        }
+        info.textContent = (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')' + (geo.ip ? ' · IP: ' + geo.ip : '');
+        info.classList.remove('hidden');
+        if (geo.flag) {
+            const nameInp = document.getElementById('srv-name');
+            const cur = nameInp.value.trim();
+            const cp = cur.codePointAt(0) || 0;
+            const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.replace(/^[\\u{1F1E6}-\\u{1F1FF}]{2}\\s*/u, '') : cur;
+            nameInp.value = geo.flag + (cleaned ? ' ' + cleaned : '');
+            toast('Added ' + geo.flag + ' (' + (geo.countryName || geo.countryCode) + ')');
+        }
+    } catch (e) {
+        toast('GeoIP error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = prev;
+    }
 };
 
 window.saveServerModal = () => {
@@ -9881,9 +10651,15 @@ function syncSubModalVisibility() {
     document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
     document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
-    document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-randomizeHeaders').checked);
+    document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-headersMode').value !== 'custom');
 
     const directDom = document.getElementById('sm-domainsMode').value === 'direct';
+    document.querySelectorAll('#sm-allowedTransports input').forEach(cb => {
+        if (cb.value !== 'ws') {
+            cb.disabled = !directDom;
+            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
+        }
+    });
     const directIp = document.getElementById('sm-ipPoolMode').value === 'direct';
     const showTokenPick = !directDom && document.getElementById('sm-proxyAuthMode').value === 'token';
     document.getElementById('sm-proxy-auth-row').classList.toggle('hidden', directDom);
@@ -10060,7 +10836,7 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
-document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-headersMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-proxyAuthMode').addEventListener('change', syncSubModalVisibility);
@@ -10086,12 +10862,12 @@ const SUB_VAL_DEFAULTS = {
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
-    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index'
+    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index',
+    allowInsecure: 'true', headersMode: 'random'
 };
 const SUB_BOOL_MAP = [
     ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'], ['dedupeServers', 'dedupeServers'],
-    ['includeSubLinks', 'includeSubLinks'], ['allowInsecure', 'allowInsecure'],
-    ['randomizeSniPrefix', 'randomizeSniPrefix'], ['randomizeHeaders', 'randomizeHeaders']
+    ['includeSubLinks', 'includeSubLinks'], ['randomizeSniPrefix', 'randomizeSniPrefix'], ['echKeepOriginal', 'echKeepOriginal']
 ];
 const SUB_POOL_KEYS = ['customIpList', 'customDomainsWorker', 'customDomainsPages'];
 
@@ -10127,6 +10903,10 @@ window.openSubModal = (idx = -1) => {
         document.getElementById('sm-' + k).value = (sub[k] || []).join(', ');
     });
     document.querySelectorAll('#sm-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
+    const trList = Array.isArray(sub.allowedTransports) && sub.allowedTransports.length ? sub.allowedTransports : ['ws'];
+    document.querySelectorAll('#sm-allowedTransports input').forEach(c => { c.checked = trList.includes(c.value); });
+    document.getElementById('sm-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
+    document.getElementById('sm-headersMode').value = sub.headersMode || (sub.randomizeHeaders !== false ? 'random' : (sub.headerKey ? 'custom' : 'none'));
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
@@ -10142,12 +10922,14 @@ window.openSubModal = (idx = -1) => {
 
     syncSubModalVisibility();
     openModal('sub-modal');
+    switchSubModalTab('general');
 };
 
 function collectSubFromModal() {
     const out = {
         id: editingSubIdx >= 0 ? state.subscriptions[editingSubIdx].id : ('sub_' + Math.random().toString(36).slice(2, 9)),
         genModes: Array.from(document.querySelectorAll('#sm-genModes input:checked')).map(c => c.value),
+        allowedTransports: Array.from(document.querySelectorAll('#sm-allowedTransports input:checked')).map(c => c.value),
         fragmentMode: document.querySelector('input[name="sm-fragmentMode"]:checked')?.value || 'none',
         customPortsTLS: Array.from(document.querySelectorAll('#sm-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
         customPortsNoTLS: Array.from(document.querySelectorAll('#sm-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
@@ -10168,6 +10950,10 @@ function collectSubFromModal() {
     SUB_BOOL_MAP.forEach(([domKey, prop]) => {
         out[prop] = document.getElementById('sm-' + domKey).checked;
     });
+    const rawIns = document.getElementById('sm-allowInsecure').value;
+    out.allowInsecure = rawIns === 'original' ? 'original' : (rawIns === 'true');
+    out.randomizeHeaders = out.headersMode === 'random';
+    if (!out.allowedTransports.length) out.allowedTransports = ['ws'];
     SUB_POOL_KEYS.forEach(k => {
         out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
     });
@@ -10210,17 +10996,9 @@ function syncNetworkAndSettingsToState() {
     state.fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
     state.portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
     state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
-    state.defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
-    state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
-    state.profileWebPageUrl = document.getElementById('cfg-profileWebPageUrl').value.trim() || GITHUB_REPO_URL;
-    state.supportUrl = document.getElementById('cfg-supportUrl').value.trim() || GITHUB_REPO_URL;
-    state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
-    state.telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
-    state.telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
     state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
-    state.telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
-    state.telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
-    state.telegramMiniAppAutoLogin = document.getElementById('cfg-telegramMiniAppAutoLogin').checked;
+    CFG_STR_FIELDS.forEach(([k, domId, def]) => { state[k] = document.getElementById(domId).value.trim() || def; });
+    CFG_BOOL_FIELDS.forEach(([k, domId]) => { state[k] = document.getElementById(domId).checked; });
 
     renderIpPoolTextarea();
     document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\\n' : ', ');
@@ -10265,17 +11043,9 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-domainsPages').value = (state.domainsPages || []).join(poolDisplayMode['cfg-domainsPages'] === 'lines' ? '\\n' : ', ');
     document.getElementById('cfg-alpnList').value = (state.alpnList || []).join('; ');
     document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
-    document.getElementById('cfg-defaultWebsite').value = state.defaultWebsite || '';
-    document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
-    document.getElementById('cfg-profileWebPageUrl').value = state.profileWebPageUrl || GITHUB_REPO_URL;
-    document.getElementById('cfg-supportUrl').value = state.supportUrl || GITHUB_REPO_URL;
-    document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
-    document.getElementById('cfg-telegramEnabled').checked = !!state.telegramEnabled;
-    document.getElementById('cfg-telegramBotToken').value = state.telegramBotToken || '';
     document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
-    document.getElementById('cfg-telegramWebhookPath').value = state.telegramWebhookPath || '/tg-webhook';
-    document.getElementById('cfg-telegramWebhookSecret').value = state.telegramWebhookSecret || '';
-    document.getElementById('cfg-telegramMiniAppAutoLogin').checked = state.telegramMiniAppAutoLogin !== false;
+    CFG_STR_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).value = state[k] || def; });
+    CFG_BOOL_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).checked = state[k] !== undefined ? !!state[k] : def; });
 
     renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
@@ -10466,6 +11236,7 @@ async function loadConfig() {
     checkForUpdates(false);
     loadBackups();
     hydrateCustomServerGeoFromCache();
+    hydrateSubMetaFromCache();
 }
 
 function applyStateToUi() {
@@ -10621,11 +11392,11 @@ function renderTokens() {
             : '<span class="badge ' + expMeta.cls + '">' + expMeta.short + '</span>';
         const ipBadge = t.maxIps > 0 ? '<span class="badge badge-info">Max ' + t.maxIps + ' IP (Soft)</span>' : '';
         const isDef = state.defaultProxyTokenId === t.id;
-        const defBadge = isDef ? '<span class="badge badge-warning">&#9733; Default</span>' : '';
+        const defBadge = isDef ? '<span class="badge badge-warning">Default</span>' : '';
         const usedSubs = (state.subscriptions || []).filter(s => s.proxyAuthMode === 'token' && s.proxyTokenId === t.id);
         const subBadge = usedSubs.length ? '<span class="badge badge-primary">' + usedSubs.length + ' Sub(s)</span>' : '<span class="badge badge-neutral">Quick Convert / Free</span>';
         const noteHtml = t.note ? '<span style="color:var(--text-muted);">· ' + escapeHtml(t.note) + '</span>' : '';
-        const defBtn = isDef ? '' : '<button class="btn btn-sm" type="button" onclick="setDefaultManagedToken(' + idx + ')" title="Use as Default Global Token">&#9734; Default</button>';
+        const defBtn = isDef ? '' : '<button class="btn btn-sm" type="button" onclick="setDefaultManagedToken(' + idx + ')" title="Use as Default Global Token">Set Default</button>';
 
         row.innerHTML =
             '<div class="backup-info">' +
@@ -10662,7 +11433,7 @@ window.openTokenModal = (idx = -1, bindTarget = '') => {
     document.getElementById('tm-enabled').checked = t.enabled !== false;
     document.getElementById('tm-note').value = t.note || '';
     openModal('token-modal');
-    setTimeout(() => document.getElementById('tm-name').focus(), 40);
+    focusDesktopOnly(document.getElementById('tm-name'));
 };
 
 window.saveTokenModal = () => {
@@ -10803,7 +11574,14 @@ function syncQcOptionsVisibility() {
     const showQcTok = !directDom && document.getElementById('qc-proxyAuthMode').value === 'token';
     document.getElementById('qc-proxy-mode-field').classList.toggle('hidden', directDom);
     document.getElementById('qc-proxy-token-wrap').classList.toggle('hidden', !showQcTok);
+    document.getElementById('qc-proxy-mode-field').classList.toggle('span-full', !showQcTok);
     document.getElementById('qc-genmodes-wrap').classList.toggle('hidden', directIp && directDom);
+    document.querySelectorAll('#qc-allowedTransports input').forEach(cb => {
+        if (cb.value !== 'ws') {
+            cb.disabled = !directDom;
+            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
+        }
+    });
     const { customIp, customDom, customPorts } = syncPoolOverrideVisibility('qc');
 
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;
@@ -10854,9 +11632,10 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-echDns').value = '';
         document.getElementById('qc-extraServers').value = '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
-        document.getElementById('qc-allowInsecure').checked = true;
+        document.getElementById('qc-allowInsecure').value = 'true';
         document.getElementById('qc-randomizeSniPrefix').checked = true;
-        document.getElementById('qc-randomizeHeaders').checked = true;
+        document.getElementById('qc-headersMode').value = 'random';
+        document.querySelectorAll('#qc-allowedTransports input').forEach(c => { c.checked = c.value === 'ws'; });
         document.getElementById('qc-autoFlag').checked = true;
         document.getElementById('qc-dedupe').checked = true;
         document.getElementById('qc-ipPoolMode').value = 'global';
@@ -10883,9 +11662,11 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-echDns').value = sub.echDns || '';
         document.getElementById('qc-extraServers').value = sub.extraServers || '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
-        document.getElementById('qc-allowInsecure').checked = sub.allowInsecure !== false;
+        document.getElementById('qc-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
         document.getElementById('qc-randomizeSniPrefix').checked = sub.randomizeSniPrefix !== false;
-        document.getElementById('qc-randomizeHeaders').checked = sub.randomizeHeaders !== false;
+        document.getElementById('qc-headersMode').value = ['random', 'original', 'none'].includes(sub.headersMode) ? sub.headersMode : (sub.randomizeHeaders !== false ? 'random' : 'none');
+        const subTr = Array.isArray(sub.allowedTransports) && sub.allowedTransports.length ? sub.allowedTransports : ['ws'];
+        document.querySelectorAll('#qc-allowedTransports input').forEach(c => { c.checked = subTr.includes(c.value); });
         document.getElementById('qc-ipPoolMode').value = sub.ipPoolMode || 'global';
         document.getElementById('qc-customIpList').value = (sub.customIpList || []).join(', ');
         document.getElementById('qc-domainsMode').value = sub.domainsMode || 'global';
@@ -10934,9 +11715,11 @@ window.runQuickConvert = async () => {
         echConfig: document.getElementById('qc-echConfig').value.trim(),
         echDns: document.getElementById('qc-echDns').value.trim(),
         genModes,
-        allowInsecure: document.getElementById('qc-allowInsecure').checked,
+        allowedTransports: Array.from(document.querySelectorAll('#qc-allowedTransports input:checked')).map(c => c.value),
+        allowInsecure: (() => { const v = document.getElementById('qc-allowInsecure').value; return v === 'original' ? 'original' : v === 'true'; })(),
         randomizeSniPrefix: document.getElementById('qc-randomizeSniPrefix').checked,
-        randomizeHeaders: document.getElementById('qc-randomizeHeaders').checked,
+        headersMode: document.getElementById('qc-headersMode').value,
+        randomizeHeaders: document.getElementById('qc-headersMode').value === 'random',
         autoFlag: document.getElementById('qc-autoFlag').checked,
         dedupe: document.getElementById('qc-dedupe').checked,
         ipPoolMode: document.getElementById('qc-ipPoolMode').value,
@@ -11127,13 +11910,18 @@ window.checkForUpdates = async (manual = false) => {
         if (data.tagName) latestUpdateInfo = data;
 
         const badge = document.getElementById('update-badge-btn');
+        const sbBadge = document.getElementById('sb-update-btn');
         if (data.updateAvailable) {
             document.getElementById('update-badge-tag').textContent = data.tagName;
+            const sbTag = document.getElementById('sb-update-tag');
+            if (sbTag) sbTag.textContent = data.tagName;
             badge.classList.remove('hidden');
+            if (sbBadge) sbBadge.classList.remove('hidden');
             if (!document.getElementById('update-modal').classList.contains('hidden')) openUpdateModal();
             else if (manual) openUpdateModal();
         } else {
             badge.classList.add('hidden');
+            if (sbBadge) sbBadge.classList.add('hidden');
             if (manual) {
                 if (data.rateLimited) toast('GitHub rate limit reached; try again later', 'info');
                 else if (data.error) toast('Update check failed: ' + data.error, 'error');
@@ -11406,11 +12194,12 @@ async function doLogin() {
 document.getElementById('login-btn').onclick = doLogin;
 document.getElementById('login-password').addEventListener('keypress', e => { if (e.key === 'Enter') doLogin(); });
 
-document.getElementById('logout-btn').onclick = async () => {
+const doLogout = async () => {
     await fetch(ADMIN_PATH + '/logout', { method: 'POST' });
     state = null;
     showLogin();
 };
+['logout-btn', 'sb-logout-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.onclick = doLogout; });
 
 window.addEventListener('beforeunload', (e) => {
     if (dirty) { e.preventDefault(); e.returnValue = ''; }

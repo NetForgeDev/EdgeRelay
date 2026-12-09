@@ -72,7 +72,8 @@ function generateDpiBypassHeaders() {
     return headers;
 }
 
-function resolveFingerprint(sub, config) {
+function resolveFingerprint(sub, config, origFp = '') {
+    if (sub.fpMode === 'original') return cleanStr(origFp);
     if (sub.fpMode === 'unsafe') return 'unsafe';
     if (sub.fpMode === 'none') return 'none';
     if (sub.fpMode === 'omit') return '';
@@ -82,7 +83,8 @@ function resolveFingerprint(sub, config) {
     return pool[Math.floor(Math.random() * pool.length)];
 }
 
-function resolveAlpn(sub, config) {
+function resolveAlpn(sub, config, origAlpn = '') {
+    if (sub.alpnMode === 'original') return cleanStr(origAlpn);
     if (sub.alpnMode === 'none') return '';
     if (sub.alpnMode === 'custom') return cleanStr(sub.alpnCustom);
     if (sub.alpnMode && sub.alpnMode !== 'random_list') return sub.alpnMode;
@@ -91,20 +93,26 @@ function resolveAlpn(sub, config) {
 }
 
 function buildServerDescriptor({
-    serverType, tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
+    serverType, transport = 'ws', tag, server, port, uuidOrPassword, tlsEnabled, sni, host, path,
+    serviceName = '', transportMode = '', xhttpExtra = '', grpcAuthority = '',
     fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
     insecure, packetEncoding, earlyDataLength, earlyDataName,
-    randomizeHeaders, headerKey, headerValue, echDomain, echDns, echSingboxMode
+    headersMode = 'random', origHeaders = null, headerKey, headerValue, echDomain, echDns, echSingboxMode
 }) {
     const headers = {};
     if (cleanStr(host)) headers["Host"] = host.trim();
-    if (randomizeHeaders) {
+    if (headersMode === 'random') {
         Object.assign(headers, generateDpiBypassHeaders());
-    } else if (headerKey?.trim() && headerValue?.trim()) {
+    } else if (headersMode === 'custom' && headerKey?.trim() && headerValue?.trim()) {
         headers[headerKey.trim()] = headerValue.trim();
+    } else if (headersMode === 'original' && origHeaders && typeof origHeaders === 'object') {
+        Object.entries(origHeaders).forEach(([k, val]) => {
+            if (k && k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '') headers[k] = String(val);
+        });
     }
     return {
-        serverType, tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
+        serverType, transport: transport || 'ws', tag, server, port: parseInt(port, 10), uuidOrPassword, tlsEnabled, sni, host, path,
+        serviceName: cleanStr(serviceName), transportMode: cleanStr(transportMode), xhttpExtra: cleanStr(xhttpExtra), grpcAuthority: cleanStr(grpcAuthority),
         fingerprint, alpn, fragmentMode, fragmentFallbackDelay,
         fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
         insecure: !!insecure, packetEncoding,
@@ -164,12 +172,23 @@ function toSingboxOutbound(v, hasDnsBlock = false) {
         }
     }
 
-    outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
-    if (v.earlyDataLength) {
-        const ed = parseInt(v.earlyDataLength, 10);
-        if (ed > 0) outbound.transport.max_early_data = ed;
+    const tr = v.transport || 'ws';
+    if (tr === 'grpc') {
+        outbound.transport = { type: 'grpc', service_name: v.serviceName || '' };
+    } else if (tr === 'httpupgrade') {
+        outbound.transport = { type: 'httpupgrade', host: v.host || '', path: v.path || '/', headers: { ...v.headers } };
+        delete outbound.transport.headers.Host;
+    } else if (tr === 'xhttp') {
+        outbound.transport = { type: 'xhttp', host: v.host || '', path: v.path || '/' };
+        if (v.transportMode) outbound.transport.mode = v.transportMode;
+    } else {
+        outbound.transport = { type: 'ws', path: v.path, headers: { ...v.headers } };
+        if (v.earlyDataLength) {
+            const ed = parseInt(v.earlyDataLength, 10);
+            if (ed > 0) outbound.transport.max_early_data = ed;
+        }
+        if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
     }
-    if (cleanStr(v.earlyDataName)) outbound.transport.early_data_header_name = v.earlyDataName.trim();
     return outbound;
 }
 
@@ -188,9 +207,20 @@ function buildXrayUriParams(v) {
     const params = [];
     params.push(`security=${v.tlsEnabled ? 'tls' : 'none'}`);
     if (v.serverType === 'vless') params.push('encryption=none');
-    params.push('type=ws');
-    if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
-    params.push(`path=${encodeURIComponent(v.path)}`);
+    const tr = v.transport || 'ws';
+    params.push(`type=${encodeURIComponent(tr)}`);
+    if (tr === 'grpc') {
+        if (v.serviceName) params.push(`serviceName=${encodeURIComponent(v.serviceName)}`);
+        if (v.grpcAuthority || v.host) params.push(`authority=${encodeURIComponent(v.grpcAuthority || v.host)}`);
+        if (v.transportMode) params.push(`mode=${encodeURIComponent(v.transportMode)}`);
+    } else {
+        if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
+        params.push(`path=${encodeURIComponent(v.path)}`);
+        if (tr === 'xhttp') {
+            if (v.transportMode) params.push(`mode=${encodeURIComponent(v.transportMode)}`);
+            if (v.xhttpExtra) params.push(`extra=${encodeURIComponent(v.xhttpExtra)}`);
+        }
+    }
 
     if (v.tlsEnabled) {
         if (v.sni) params.push(`sni=${encodeURIComponent(v.sni)}`);
@@ -236,9 +266,13 @@ function toStandardUri(v) {
         return `${v.serverType}://${encodeURIComponent(v.uuidOrPassword)}@${formattedHost}:${v.port}?${buildXrayUriParams(v).join('&')}#${encodeURIComponent(v.tag)}`;
     }
     if (v.serverType === 'vmess') {
+        const tr = v.transport || 'ws';
         const vmessObj = {
             v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
-            aid: 0, scy: "auto", net: "ws", type: "none", host: v.host || "", path: v.path || "/", tls: v.tlsEnabled ? "tls" : ""
+            aid: 0, scy: "auto", net: tr, type: tr === 'grpc' ? (v.transportMode || "gun") : "none",
+            host: tr === 'grpc' ? (v.grpcAuthority || v.host || "") : (v.host || ""),
+            path: tr === 'grpc' ? (v.serviceName || "") : (v.path || "/"),
+            tls: v.tlsEnabled ? "tls" : ""
         };
         if (v.tlsEnabled) {
             if (v.sni) vmessObj.sni = v.sni;
@@ -282,6 +316,8 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const isDirectIp = sub.ipPoolMode === 'direct';
     const isDirectDomain = sub.domainsMode === 'direct';
     const isDirectPort = sub.portsMode === 'direct';
+    const transport = parsedServer.transport || normalizeTransportType(serverType === 'vmess' ? parsedServer.net : parsedServer.type) || 'ws';
+    if (!isDirectDomain && transport !== 'ws') return variants;
 
     const origServer = cleanStr(parsedServer.add) || cleanStr(parsedServer.host);
     const origTls = ['tls', true, '1', 1].includes(parsedServer.tls) || cleanStr(parsedServer.security).toLowerCase() === 'tls';
@@ -340,12 +376,22 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
         domainTls: activeModes.includes('domain_tls'), domainNoTls: activeModes.includes('domain_notls')
     };
 
+    const effInsecure = sub.allowInsecure === 'original' ? !!parsedServer.allowInsecure : !!sub.allowInsecure;
+    const effPacketEnc = sub.packetEncoding === 'original' ? cleanStr(parsedServer.packetEncoding) : sub.packetEncoding;
+    const effEdLen = sub.earlyDataLength === 'original' ? cleanStr(parsedServer.earlyDataLength) : sub.earlyDataLength;
+    const effEdName = sub.earlyDataName === 'original' ? cleanStr(parsedServer.earlyDataName) : sub.earlyDataName;
+    const origEchSplit = (sub.echKeepOriginal && parsedServer.ech) ? splitEchInput(parsedServer.ech, '') : null;
+    const effEchDom = origEchSplit ? origEchSplit.domain : sub.echConfig;
+    const effEchDns = origEchSplit ? origEchSplit.dns : sub.echDns;
+    const effHeadersMode = sub.headersMode || (sub.randomizeHeaders ? 'random' : (cleanStr(sub.headerKey) ? 'custom' : 'none'));
+
     const addVariant = (tagSuffix, serverAddr, portNum, tlsEnabled) => {
         const route = pickRouting(tlsEnabled);
         if (!route || !serverAddr) return;
-        const dirPrefix = isDirectDomain ? 'Direct-' : '';
+        const dirPrefix = isDirectDomain ? (transport !== 'ws' ? `Direct-${transport.toUpperCase()}-` : 'Direct-') : '';
         variants.push(buildServerDescriptor({
             serverType,
+            transport,
             tag: getFullName(`[${dirPrefix}${tagSuffix}]`),
             server: serverAddr,
             port: portNum,
@@ -354,21 +400,26 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
             sni: tlsEnabled ? (route.rawSni ? route.sni : randomizeCase(route.sni)) : '',
             host: route.host,
             path: finalPath,
-            fingerprint: tlsEnabled ? resolveFingerprint(sub, config) : '',
-            alpn: tlsEnabled ? resolveAlpn(sub, config) : '',
+            serviceName: parsedServer.serviceName || '',
+            transportMode: parsedServer.mode || '',
+            xhttpExtra: parsedServer.extra || '',
+            grpcAuthority: parsedServer.authority || '',
+            fingerprint: tlsEnabled ? resolveFingerprint(sub, config, parsedServer.fp) : '',
+            alpn: tlsEnabled ? resolveAlpn(sub, config, parsedServer.alpn) : '',
             fragmentMode: sub.fragmentMode,
             fragmentFallbackDelay: sub.fragmentFallbackDelay,
             fnfCsValue: tlsEnabled ? fnfCsValue : '',
             fnfFmValue: tlsEnabled ? fnfFmValue : '',
-            insecure: sub.allowInsecure,
-            packetEncoding: sub.packetEncoding,
-            earlyDataLength: sub.earlyDataLength,
-            earlyDataName: sub.earlyDataName,
-            randomizeHeaders: sub.randomizeHeaders,
+            insecure: effInsecure,
+            packetEncoding: effPacketEnc,
+            earlyDataLength: effEdLen,
+            earlyDataName: effEdName,
+            headersMode: effHeadersMode,
+            origHeaders: parsedServer.origHeaders || null,
             headerKey: sub.headerKey,
             headerValue: sub.headerValue,
-            echDomain: tlsEnabled ? sub.echConfig : '',
-            echDns: tlsEnabled ? sub.echDns : '',
+            echDomain: tlsEnabled ? effEchDom : '',
+            echDns: tlsEnabled ? effEchDns : '',
             echSingboxMode: sub.echSingboxMode
         }));
     };
@@ -435,8 +486,9 @@ function makeServerDupKey(parsed, type) {
     const uuid = type === 'trojan' ? parsed.password : parsed.id;
     const addr = parsed.host || parsed.add || '';
     const port = cleanStr(parsed.port);
-    const path = parsed.path || '';
-    return `${type}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
+    const path = parsed.serviceName || parsed.path || '';
+    const tr = parsed.transport || 'ws';
+    return `${type}|${tr}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
 }
 
 async function buildSubscriptionContent(request, env, ctx, config, sub) {
@@ -444,6 +496,8 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
     const url = new URL(request.url);
     const customSublink = url.searchParams.get('sublink');
     const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
+    const effTransports = sub.domainsMode === 'direct' ? normalizeTransports(sub.allowedTransports) : ['ws'];
+    const effTrSet = new Set(effTransports);
 
     if (sub.includeCustomServers && config.customServers?.length) {
         const selSet = sub.customServerMode === 'selected' ? new Set((sub.selectedCustomServers || []).map(x => x.trim())) : null;
@@ -455,12 +509,16 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (serverLink.startsWith('vmess://')) {
                     parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
                     type = 'vmess';
+                    parsed.transport = normalizeTransportType(parsed.net);
+                    if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                 } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
                     parsed = decodeUriConfig(serverLink);
                     type = parsed.protocol;
                 } else continue;
 
-                if (!((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws'))) continue;
+                const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                if (!tr || !effTrSet.has(tr)) continue;
+                parsed.transport = tr;
 
                 if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
                 else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
@@ -488,8 +546,11 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
             try {
                 const resp = await fetchWithTimeout(subLink, 2500);
                 if (!resp.ok) return null;
+                const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
+                const detectedName = extractSubTitleFromHeaders(subLink, resp.headers);
                 const text = await resp.text();
                 ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
+                if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
                 return { subLink, text };
             } catch { return null; }
         }));
@@ -501,7 +562,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
         for (const result of fetchedResults) {
             if (!result) { subCounter++; continue; }
-            const { tunnelable } = parseConfigSource(result.text);
+            const { tunnelable } = parseConfigSource(result.text, 0, effTransports);
             const linkDedupeOn = subDedupeOn && (config.sublinkDedupe?.[result.subLink] !== false);
             const subTag = (useSubName && cleanStr(config.sublinkNames?.[result.subLink]))
                 ? cleanStr(config.sublinkNames[result.subLink])
@@ -575,7 +636,8 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
 
 async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlHostname) {
     const optSub = normalizeSubscription({ ...(options || {}), name: 'Quick Convert', path: '/convert', includeCustomServers: false, includeSubLinks: false });
-    const parsedDirect = parseConfigSource(rawInput);
+    const effTransports = optSub.domainsMode === 'direct' ? normalizeTransports(optSub.allowedTransports) : ['ws'];
+    const parsedDirect = parseConfigSource(rawInput, 0, effTransports);
     const rawTunnelable = [...parsedDirect.tunnelable];
     let skippedCount = parsedDirect.skippedCount;
     let fetchedSubsCount = 0;
@@ -600,7 +662,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
         for (const body of fetched) {
             if (!body) { failedSubsCount++; continue; }
             fetchedSubsCount++;
-            const subRes = parseConfigSource(body);
+            const subRes = parseConfigSource(body, 0, effTransports);
             rawTunnelable.push(...subRes.tunnelable);
             skippedCount += subRes.skippedCount;
         }

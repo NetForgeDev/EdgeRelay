@@ -1,3 +1,20 @@
+function normalizeTransportType(raw) {
+    const t = cleanStr(raw).toLowerCase();
+    if (t === 'splithttp') return 'xhttp';
+    if (['ws', 'httpupgrade', 'xhttp', 'grpc'].includes(t)) return t;
+    return '';
+}
+
+function parsePipeHeaders(raw) {
+    const h = {};
+    const parts = cleanStr(raw).split('|');
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+        const k = cleanStr(parts[i]), v = cleanStr(parts[i + 1]);
+        if (k && k.toLowerCase() !== 'host' && v) h[k] = v;
+    }
+    return h;
+}
+
 function cleanParsedServer(obj) {
     if (!obj) return obj;
     ['host', 'add', 'sni', 'path', 'ps', 'address', 'password', 'name'].forEach(k => {
@@ -27,23 +44,42 @@ function decodeUriConfig(conf) {
 
     if (queryPart) {
         new URLSearchParams(queryPart).forEach((val, key) => {
-            result[key] = key === 'path' ? decodeURIComponent(val) : val;
+            result[key] = ['path', 'serviceName', 'extra'].includes(key) ? decodeURIComponent(val) : val;
             if (key === 'security' || key === 'tls') result.tls = (val === 'tls' || val === '1');
+            if (key === 'allowInsecure' || key === 'insecure') result.allowInsecure = (val === '1' || val === 'true');
+            if (key === 'headers') result.origHeaders = parsePipeHeaders(val);
+            if (key === 'ed' || key === 'max_early_data' || key === 'early_data_length') result.earlyDataLength = val;
+            if (key === 'early_data_header_name') result.earlyDataName = val;
         });
     }
+    result.transport = normalizeTransportType(result.type);
     result.address = result.add;
     return cleanParsedServer(result);
 }
 
-function extractOutboundFromJson(out) {
+function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
     if (!out || typeof out !== 'object') return { status: 'ignore' };
     if (out.type) {
         if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        if (['vless', 'vmess', 'trojan'].includes(out.type) && out.transport?.type === 'ws' && !out.tls?.reality?.enabled) {
+        const tr = normalizeTransportType(out.transport?.type);
+        if (['vless', 'vmess', 'trojan'].includes(out.type) && tr && allowedSet.has(tr) && !out.tls?.reality?.enabled) {
+            const rawH = out.transport?.headers || {};
+            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
             const parsed = {
                 add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
-                path: out.transport?.path || '', host: out.transport?.headers?.Host || out.transport?.headers?.host || '',
-                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '', net: 'ws', type: 'ws'
+                path: out.transport?.path || '',
+                host: out.transport?.host || rawH.Host || rawH.host || '',
+                serviceName: out.transport?.service_name || '',
+                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '',
+                fp: out.tls?.utls?.fingerprint || '',
+                alpn: Array.isArray(out.tls?.alpn) ? out.tls.alpn.join(',') : '',
+                allowInsecure: !!out.tls?.insecure,
+                ech: out.tls?.ech?.query_server_name || (Array.isArray(out.tls?.ech?.config) ? out.tls.ech.config.join('\n') : ''),
+                packetEncoding: out.packet_encoding || '',
+                earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
+                earlyDataName: out.transport?.early_data_header_name || '',
+                origHeaders,
+                net: tr, type: tr, transport: tr
             };
             if (out.type === 'vmess') parsed.ps = out.tag || '';
             else parsed.name = out.tag || '';
@@ -54,8 +90,9 @@ function extractOutboundFromJson(out) {
     if (out.protocol) {
         if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
         const stream = out.streamSettings || {};
-        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && stream.network === 'ws' && stream.security !== 'reality') {
-            const ws = stream.wsSettings || {};
+        const tr = normalizeTransportType(stream.network);
+        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && tr && allowedSet.has(tr) && stream.security !== 'reality') {
+            const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
             const tlsSet = stream.tlsSettings || {};
             const flat = out.settings?.address ? out.settings : null;
             const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
@@ -63,10 +100,23 @@ function extractOutboundFromJson(out) {
                 ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
                 : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
             if (!target?.address || !target?.port || !cred) return { status: 'skip' };
-            const host = ws.host || ws.headers?.Host || ws.headers?.host || '';
+            const rawH = trSet.headers || {};
+            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
+            const host = trSet.host || trSet.authority || rawH.Host || rawH.host || '';
             const parsed = {
                 add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
-                path: ws.path || '', host, tls: stream.security === 'tls', sni: tlsSet.serverName || host || '', net: 'ws', type: 'ws'
+                path: trSet.path || '', host,
+                serviceName: trSet.serviceName || '',
+                mode: trSet.mode || (trSet.multiMode ? 'multi' : ''),
+                authority: trSet.authority || '',
+                extra: trSet.extra ? (typeof trSet.extra === 'string' ? trSet.extra : JSON.stringify(trSet.extra)) : '',
+                tls: stream.security === 'tls', sni: tlsSet.serverName || host || '',
+                fp: tlsSet.fingerprint || '',
+                alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
+                allowInsecure: !!tlsSet.allowInsecure,
+                ech: tlsSet.echConfigList || '',
+                origHeaders,
+                net: tr, type: tr, transport: tr
             };
             if (out.protocol === 'vmess') parsed.ps = out.tag || '';
             else parsed.name = out.tag || '';
@@ -77,7 +127,9 @@ function extractOutboundFromJson(out) {
     return { status: 'ignore' };
 }
 
-function parseConfigSource(rawText, depth = 0) {
+function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
+    const allowedSet = new Set((Array.isArray(allowedTransports) ? allowedTransports : ['ws']).map(normalizeTransportType).filter(Boolean));
+    if (!allowedSet.size) allowedSet.add('ws');
     let text = String(rawText || '').trim();
     if (text && /^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
         try {
@@ -98,7 +150,7 @@ function parseConfigSource(rawText, depth = 0) {
             if (list) {
                 isJsonInput = true;
                 for (const out of list) {
-                    const res = extractOutboundFromJson(out);
+                    const res = extractOutboundFromJson(out, allowedSet);
                     if (res.status === 'ok') tunnelable.push(res.item);
                     else if (res.status === 'skip') skippedCount++;
                 }
@@ -120,11 +172,16 @@ function parseConfigSource(rawText, depth = 0) {
                     if (link.toLowerCase().startsWith('vmess://')) {
                         parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
                         type = 'vmess';
+                        parsed.transport = normalizeTransportType(parsed.net);
+                        if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
+                        if (parsed.headers && typeof parsed.headers === 'object') parsed.origHeaders = parsed.headers;
                     } else {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
                     }
-                    if (((type === 'vmess' && parsed.net === 'ws') || (type !== 'vmess' && parsed.type === 'ws')) && parsed.security !== 'reality') {
+                    const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                    if (tr && allowedSet.has(tr) && parsed.security !== 'reality') {
+                        parsed.transport = tr;
                         tunnelable.push({ parsed, type });
                     } else skippedCount++;
                 } catch { skippedCount++; }
@@ -134,7 +191,7 @@ function parseConfigSource(rawText, depth = 0) {
                 try {
                     const decoded = Base64.decode(rawLine);
                     if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
-                        const subRes = parseConfigSource(decoded, depth + 1);
+                        const subRes = parseConfigSource(decoded, depth + 1, allowedTransports);
                         tunnelable.push(...subRes.tunnelable);
                         subLinks.push(...subRes.subLinks);
                         skippedCount += subRes.skippedCount;

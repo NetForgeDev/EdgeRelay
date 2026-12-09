@@ -288,11 +288,21 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     if (relativePath === '/sublink-meta' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
-            const { urls } = await request.json();
-            const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 10);
-            const entries = await Promise.all(list.map(async (u) => [u, await detectSubLinkTitle(u, env, ctx)]));
-            const names = Object.fromEntries(entries.filter(([, n]) => !!n));
-            return new Response(JSON.stringify({ names }), { headers: { 'Content-Type': 'application/json' } });
+            const { urls, cacheOnly } = await request.json();
+            const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 20);
+            if (cacheOnly) {
+                const map = await readSubMetaMap(env);
+                const meta = {};
+                list.forEach(u => { if (map[u]) meta[u] = map[u]; });
+                return new Response(JSON.stringify({ meta, names: {} }), { headers: { 'Content-Type': 'application/json' } });
+            }
+            const results = await Promise.all(list.slice(0, 10).map(async (u) => [u, await detectSubLinkMeta(u, env, ctx, true)]));
+            const names = {}, meta = {};
+            results.forEach(([u, r]) => {
+                if (r.name) names[u] = r.name;
+                if (r.name || r.userinfo) meta[u] = r;
+            });
+            return new Response(JSON.stringify({ names, meta }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }

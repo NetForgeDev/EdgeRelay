@@ -40,7 +40,7 @@ function tgBuildSubEditHub(config, idx) {
         kb: {
             inline_keyboard: [
                 [{ text: '🏷 Rename', callback_data: `se_ren:${idx}` }, { text: '🔗 Edit Path', callback_data: `se_path:${idx}` }],
-                [{ text: '🎲 Random Path', callback_data: `se_rpath:${idx}` }, { text: `🎛 Gen Modes (${(sub.genModes || []).length})`, callback_data: `se_modes:${idx}` }],
+                [{ text: '🎲 Random Path', callback_data: `se_rpath:${idx}` }, { text: `🎛 Modes (${(sub.genModes || []).length})`, callback_data: `se_modes:${idx}` }, { text: `🔌 Tr (${(sub.allowedTransports || ['ws']).length})`, callback_data: `se_trs:${idx}` }],
                 [
                     { text: `📝 Custom: ${sub.includeCustomServers ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeCustomServers` },
                     { text: `🔗 SubLinks: ${sub.includeSubLinks ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:includeSubLinks` }
@@ -60,21 +60,21 @@ function tgBuildSubEditHub(config, idx) {
 function tgBuildSubModesView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
-    const active = new Set(sub.genModes || []);
-    const modes = [
-        ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
-        ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
-        ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
-    ];
-    const rows = [];
-    for (let i = 0; i < modes.length; i += 2) {
-        rows.push(modes.slice(i, i + 2).map(([key, label]) => ({
-            text: `${active.has(key) ? '✅' : '⬜'} ${label}`,
-            callback_data: `se_m:${idx}:${key}`
-        })));
-    }
+    const rows = tgBuildToggleRows(TG_GEN_MODE_ITEMS, new Set(sub.genModes || []), `se_m:${idx}:`, 2);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: `<b>🎛 Generation Modes — ${tgEscapeHtml(sub.name)}</b>\nTap to toggle output variants:`, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubTransportsView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const rows = tgBuildToggleRows(TG_TRANSPORT_ITEMS, new Set(normalizeTransports(sub.allowedTransports)), `se_tr:${idx}:`, 2);
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return {
+        text: `<b>🔌 Allowed Transports — ${tgEscapeHtml(sub.name)}</b>\n` +
+            (sub.domainsMode === 'direct' ? 'CF Domains = <code>direct</code> (all 4 transports active).' : '<i>Note: Non-WS transports only activate when CF Domains = <code>direct</code>.</i>'),
+        kb: { inline_keyboard: rows }
+    };
 }
 
 function tgBuildSubFragView(config, idx) {
@@ -107,8 +107,8 @@ function tgBuildSubEchView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
     const rows = Object.entries(TG_ECH_PRESETS).map(([k, p]) => [{ text: `🔒 ${p.label}`, callback_data: `se_echp:${idx}:${k}` }]);
-    const bottom = [{ text: '✏️ Custom ECH+DNS', callback_data: `se_echc:${idx}` }, { text: '✖ Disable ECH', callback_data: `se_echp:${idx}:off` }];
-    rows.push(bottom);
+    rows.push([{ text: `🧬 Keep Original ECH: ${sub.echKeepOriginal ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:echKeepOriginal` }]);
+    rows.push([{ text: '✏️ Custom ECH+DNS', callback_data: `se_echc:${idx}` }, { text: '✖ Disable ECH', callback_data: `se_echp:${idx}:off` }]);
     if (sub.coreType === 'singbox') {
         rows.push([{ text: `📐 Sing-box Schema: ${sub.echSingboxMode || 'modern'}`, callback_data: `se_echs:${idx}` }]);
     }
@@ -128,20 +128,22 @@ function tgBuildSubTlsView(config, idx) {
     if (!sub) return tgBuildSubsListView(config, 0);
     const fpLabel = sub.fpMode === 'custom' ? (sub.fpCustom || 'custom') : (sub.fpMode || 'random_list');
     const alpnLabel = sub.alpnMode === 'custom' ? (sub.alpnCustom || 'custom') : (sub.alpnMode || 'random_list');
+    const insLabel = sub.allowInsecure === 'original' ? 'Original' : (sub.allowInsecure ? 'ON' : 'OFF');
+    const hdrLabel = sub.headersMode || (sub.randomizeHeaders ? 'random' : 'none');
     return {
         text:
             `<b>🧬 TLS, Fingerprint &amp; Headers — ${tgEscapeHtml(sub.name)}</b>\n` +
-            `Fingerprint: <code>${tgEscapeHtml(fpLabel)}</code> · ALPN: <code>${tgEscapeHtml(alpnLabel)}</code>\n` +
-            `Packet Encoding: <code>${tgEscapeHtml(sub.packetEncoding || 'xudp')}</code>`,
+            `FP: <code>${tgEscapeHtml(fpLabel)}</code> · ALPN: <code>${tgEscapeHtml(alpnLabel)}</code>\n` +
+            `Insecure: <b>${insLabel}</b> · Headers: <b>${tgEscapeHtml(hdrLabel)}</b> · PktEnc: <code>${tgEscapeHtml(sub.packetEncoding || 'xudp')}</code>`,
         kb: {
             inline_keyboard: [
                 [{ text: `FP: ${fpLabel}`, callback_data: `se_t:${idx}:fpMode` }, { text: `ALPN: ${alpnLabel}`, callback_data: `se_t:${idx}:alpnMode` }],
                 [
-                    { text: `Insecure: ${sub.allowInsecure ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:allowInsecure` },
+                    { text: `Insecure: ${insLabel}`, callback_data: `se_t:${idx}:allowInsecure` },
                     { text: `Rand SNI: ${sub.randomizeSniPrefix ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:randomizeSniPrefix` }
                 ],
                 [
-                    { text: `DPI Headers: ${sub.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:randomizeHeaders` },
+                    { text: `Headers: ${hdrLabel}`, callback_data: `se_t:${idx}:headersMode` },
                     { text: `PktEnc: ${sub.packetEncoding || 'xudp'}`, callback_data: `se_t:${idx}:packetEncoding` }
                 ],
                 [{ text: '« Edit Profile', callback_data: `se:${idx}` }]
@@ -198,17 +200,13 @@ function tgBuildSubTokenPicker(config, idx) {
 function tgBuildSubPortsView(config, idx) {
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return tgBuildSubsListView(config, 0);
-    const tlsSet = new Set(sub.customPortsTLS || []);
-    const noTlsSet = new Set(sub.customPortsNoTLS || []);
-    const rows = [[{ text: '── Custom TLS Ports ──', callback_data: 'noop' }]];
-    for (let i = 0; i < ALL_TLS_PORTS.length; i += 3) {
-        rows.push(ALL_TLS_PORTS.slice(i, i + 3).map(p => ({ text: `${tlsSet.has(p) ? '✅' : '⬜'} ${p}`, callback_data: `se_ptg:${idx}:t:${p}` })));
-    }
-    rows.push([{ text: '── Custom No-TLS Ports ──', callback_data: 'noop' }]);
-    for (let i = 0; i < ALL_NOTLS_PORTS.length; i += 3) {
-        rows.push(ALL_NOTLS_PORTS.slice(i, i + 3).map(p => ({ text: `${noTlsSet.has(p) ? '✅' : '⬜'} ${p}`, callback_data: `se_ptg:${idx}:n:${p}` })));
-    }
-    rows.push([{ text: '« Auth & Overrides', callback_data: `se_adv:${idx}` }]);
+    const rows = [
+        [{ text: '── Custom TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_TLS_PORTS.map(p => [p, String(p)]), new Set(sub.customPortsTLS || []), `se_ptg:${idx}:t:`, 3),
+        [{ text: '── Custom No-TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_NOTLS_PORTS.map(p => [p, String(p)]), new Set(sub.customPortsNoTLS || []), `se_ptg:${idx}:n:`, 3),
+        [{ text: '« Auth & Overrides', callback_data: `se_adv:${idx}` }]
+    ];
     return { text: `<b>🔌 Custom Ports — ${tgEscapeHtml(sub.name)}</b>\nTap ports to toggle:`, kb: { inline_keyboard: rows } };
 }
 
@@ -256,6 +254,21 @@ async function handleSubEditorCallback(cb, env, config) {
 
     if (cmd === 'se') { const v = tgBuildSubEditHub(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_modes') { const v = tgBuildSubModesView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_trs') { const v = tgBuildSubTransportsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    if (cmd === 'se_tr') {
+        const tr = parts[2];
+        const set = new Set(normalizeTransports(sub.allowedTransports));
+        if (set.has(tr)) {
+            if (set.size <= 1) { await tgAnswer(token, cb.id, 'Keep at least 1 transport selected', true); return true; }
+            set.delete(tr);
+        } else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
+        sub.allowedTransports = [...set];
+        config = await saveConfig(env, config);
+        const v = tgBuildSubTransportsView(config, idx);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgAnswer(token, cb.id);
+        return true;
+    }
     if (cmd === 'se_frag') { const v = tgBuildSubFragView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_ech') { const v = tgBuildSubEchView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
     if (cmd === 'se_tls') { const v = tgBuildSubTlsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
@@ -358,16 +371,23 @@ async function handleSubEditorCallback(cb, env, config) {
     if (cmd === 'se_t') {
         const field = parts[2];
         const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
-        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(field)) {
+        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'randomizeSniPrefix', 'echKeepOriginal'].includes(field)) {
             sub[field] = !sub[field];
+        } else if (field === 'allowInsecure') {
+            const cur = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure ? 'true' : 'false');
+            const nxt = cycle(['true', 'false', 'original'], cur);
+            sub.allowInsecure = nxt === 'original' ? 'original' : (nxt === 'true');
+        } else if (field === 'headersMode') {
+            sub.headersMode = cycle(['random', 'custom', 'original', 'none'], sub.headersMode || 'random');
+            sub.randomizeHeaders = sub.headersMode === 'random';
         } else if (field === 'subPrefixMode') {
             sub.subPrefixMode = sub.subPrefixMode === 'name' ? 'index' : 'name';
         } else if (field === 'fpMode') {
-            sub.fpMode = cycle(['random_list', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
+            sub.fpMode = cycle(['random_list', 'original', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
         } else if (field === 'alpnMode') {
-            sub.alpnMode = cycle(['random_list', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
+            sub.alpnMode = cycle(['random_list', 'original', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
         } else if (field === 'packetEncoding') {
-            sub.packetEncoding = cycle(['xudp', 'packet', 'none'], sub.packetEncoding || 'xudp');
+            sub.packetEncoding = cycle(['xudp', 'packet', 'original', 'none'], sub.packetEncoding || 'xudp');
         } else if (field === 'proxyAuthMode') {
             sub.proxyAuthMode = cycle(['inherit', 'disabled', 'token'], sub.proxyAuthMode || 'inherit');
         } else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
@@ -378,9 +398,9 @@ async function handleSubEditorCallback(cb, env, config) {
             }
         }
         config = await saveConfig(env, config);
-        const isTls = ['fpMode', 'alpnMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders', 'packetEncoding'].includes(field);
+        const isTls = ['fpMode', 'alpnMode', 'allowInsecure', 'randomizeSniPrefix', 'headersMode', 'packetEncoding'].includes(field);
         const isAdv = ['proxyAuthMode', 'ipPoolMode', 'domainsMode', 'portsMode'].includes(field);
-        const v = isTls ? tgBuildSubTlsView(config, idx) : (isAdv ? tgBuildSubAdvView(config, idx) : tgBuildSubEditHub(config, idx));
+        const v = field === 'echKeepOriginal' ? tgBuildSubEchView(config, idx) : (isTls ? tgBuildSubTlsView(config, idx) : (isAdv ? tgBuildSubAdvView(config, idx) : tgBuildSubEditHub(config, idx)));
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         await tgAnswer(token, cb.id, 'Saved');
         return true;

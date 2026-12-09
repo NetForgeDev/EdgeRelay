@@ -6,7 +6,22 @@ const ALL_NOTLS_PORTS = __ALL_NOTLS_PORTS__;
 const SOURCE_PREVIEW_LIMIT = 6;
 const PRESET_PREVIEW_LIMIT = 4;
 
-document.getElementById('github-link-btn').href = GITHUB_REPO_URL;
+['github-link-btn', 'sb-github-link'].forEach(id => { const el = document.getElementById(id); if (el) el.href = GITHUB_REPO_URL; });
+
+const CFG_STR_FIELDS = [
+    ['defaultWebsite', 'cfg-defaultWebsite', ''],
+    ['profileWebPageUrl', 'cfg-profileWebPageUrl', GITHUB_REPO_URL],
+    ['supportUrl', 'cfg-supportUrl', GITHUB_REPO_URL],
+    ['adminPath', 'cfg-adminPath', '/panel'],
+    ['telegramBotToken', 'cfg-telegramBotToken', ''],
+    ['telegramWebhookPath', 'cfg-telegramWebhookPath', '/tg-webhook'],
+    ['telegramWebhookSecret', 'cfg-telegramWebhookSecret', '']
+];
+const CFG_BOOL_FIELDS = [
+    ['enableProxyAuth', 'cfg-enableProxyAuth', false],
+    ['telegramEnabled', 'cfg-telegramEnabled', false],
+    ['telegramMiniAppAutoLogin', 'cfg-telegramMiniAppAutoLogin', true]
+];
 
 const Base64 = {
     encode: (s) => btoa(encodeURIComponent(s).replace(/%([0-9A-F]{2})/g, (_, p) => String.fromCharCode('0x' + p))),
@@ -260,18 +275,15 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
     let fpList = src.fpList || [];
     let portListTLS = src.portListTLS || [];
     let portListNoTLS = src.portListNoTLS || [];
-    let defaultWebsite = src.defaultWebsite || '';
-    let adminPath = src.adminPath || '/panel';
-    let profileWebPageUrl = src.profileWebPageUrl || GITHUB_REPO_URL;
-    let supportUrl = src.supportUrl || GITHUB_REPO_URL;
-    let enableProxyAuth = !!src.enableProxyAuth;
-    let defaultProxyTokenId = src.defaultProxyTokenId || '';
-    let telegramEnabled = !!src.telegramEnabled;
-    let telegramBotToken = src.telegramBotToken || '';
     let telegramAllowedChatIds = src.telegramAllowedChatIds || [];
-    let telegramWebhookPath = src.telegramWebhookPath || '/tg-webhook';
-    let telegramWebhookSecret = src.telegramWebhookSecret || '';
-    let telegramMiniAppAutoLogin = src.telegramMiniAppAutoLogin !== false;
+
+    const flat = {};
+    CFG_STR_FIELDS.forEach(([k, domId, def]) => {
+        flat[k] = readFromDom ? (document.getElementById(domId).value.trim() || def) : (String(src[k] ?? def).trim() || def);
+    });
+    CFG_BOOL_FIELDS.forEach(([k, domId, def]) => {
+        flat[k] = readFromDom ? document.getElementById(domId).checked : (src[k] !== undefined ? !!src[k] : def);
+    });
 
     if (readFromDom) {
         const ipParsed = splitPoolEntries(document.getElementById('cfg-ipList').value);
@@ -289,48 +301,25 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
         portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
         portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
-        defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
-        adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
-        profileWebPageUrl = document.getElementById('cfg-profileWebPageUrl').value.trim() || GITHUB_REPO_URL;
-        supportUrl = document.getElementById('cfg-supportUrl').value.trim() || GITHUB_REPO_URL;
-        enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
-        telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
-        telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
         telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
-        telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
-        telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
-        telegramMiniAppAutoLogin = document.getElementById('cfg-telegramMiniAppAutoLogin').checked;
     }
 
     return JSON.stringify({
-        ipList,
-        domainsWorker,
-        domainsPages,
+        ipList, domainsWorker, domainsPages, alpnList, fpList,
         defaultSublink: (src.defaultSublink || []).map(x => String(x).trim()).filter(Boolean),
         customServers: (src.customServers || []).map(x => String(x).trim()).filter(Boolean),
-        alpnList,
-        fpList,
         portListTLS: portListTLS.slice().sort((a, b) => a - b),
         portListNoTLS: portListNoTLS.slice().sort((a, b) => a - b),
-        defaultWebsite: String(defaultWebsite).trim(),
-        adminPath: String(adminPath).trim() || '/panel',
-        profileWebPageUrl: String(profileWebPageUrl).trim() || GITHUB_REPO_URL,
-        supportUrl: String(supportUrl).trim() || GITHUB_REPO_URL,
-        enableProxyAuth: !!enableProxyAuth,
-        defaultProxyTokenId: String(defaultProxyTokenId).trim(),
-        telegramEnabled: !!telegramEnabled,
-        telegramBotToken: String(telegramBotToken).trim(),
         telegramAllowedChatIds: (telegramAllowedChatIds || []).map(x => String(x).trim()).filter(Boolean),
-        telegramWebhookPath: String(telegramWebhookPath).trim() || '/tg-webhook',
-        telegramWebhookSecret: String(telegramWebhookSecret).trim(),
-        telegramMiniAppAutoLogin: !!telegramMiniAppAutoLogin,
+        defaultProxyTokenId: String(src.defaultProxyTokenId || '').trim(),
+        ...flat,
         proxyTokens: src.proxyTokens || [],
         csPresets: src.csPresets || [],
         fmPresets: src.fmPresets || [],
         subscriptions: src.subscriptions || [],
         geoProviders: src.geoProviders || [],
-        sublinkNames: src.sublinkNames || {}
-        , sublinkDedupe: src.sublinkDedupe || {}
+        sublinkNames: src.sublinkNames || {},
+        sublinkDedupe: src.sublinkDedupe || {}
     });
 }
 
@@ -374,9 +363,17 @@ function tgPostEvent(eventType, eventData) {
 
 const THEME_ORDER = ['black', 'midnight', 'light'];
 const THEME_PALETTES = {
-    black: { dark: true, black: true, label: 'Black', bg: '#000000', hdr: '#09090b' },
-    midnight: { dark: true, black: false, label: 'Midnight', bg: '#080d1a', hdr: '#0f172a' },
-    light: { dark: false, black: false, label: 'Light', bg: '#f1f5f9', hdr: '#ffffff' }
+    black: { dark: true, black: true, label: 'Black', bg: '#000000', hdr: '#0a0a0b' },
+    midnight: { dark: true, black: false, label: 'Midnight', bg: '#090d16', hdr: '#101624' },
+    light: { dark: false, black: false, label: 'Light', bg: '#fafafa', hdr: '#ffffff' }
+};
+const TAB_META = {
+    subscriptions: ['Subscriptions', 'Output subscription endpoints & multi-core profiles'],
+    convert: ['Quick Convert', 'Filter & convert links, subscriptions, or JSON instantly'],
+    sources: ['Input Sources', 'Custom servers & upstream external subscription links'],
+    network: ['Network & Pools', 'Cloudflare IPs, CIDR ranges, domains, ports & TLS pools'],
+    fnf: ['F&F Presets', 'Cipher Suites (cs) & Final Masks (fm) preset library'],
+    settings: ['Settings', 'Security, Proxy Tokens, Telegram Bot, GeoIP & Backups']
 };
 let currentTheme = localStorage.getItem('themeMode') || (localStorage.getItem('darkMode') === 'false' ? 'light' : 'black');
 if (!THEME_PALETTES[currentTheme]) currentTheme = 'black';
@@ -386,9 +383,12 @@ function applyTheme(mode) {
     currentTheme = THEME_PALETTES[mode] ? mode : 'black';
     document.documentElement.classList.toggle('dark', t.dark);
     document.documentElement.classList.toggle('theme-black', t.black);
-    const btn = document.getElementById('theme-btn');
-    btn.textContent = t.label;
-    btn.title = 'Theme: ' + t.label + ' (click to cycle Black / Midnight / Light)';
+    ['theme-btn', 'sb-theme-btn'].forEach(id => {
+        const b = document.getElementById(id);
+        if (!b) return;
+        b.textContent = t.label;
+        b.title = 'Theme: ' + t.label + ' (click to cycle Black / Midnight / Light)';
+    });
     const metaTheme = document.getElementById('meta-theme-color');
     if (metaTheme) metaTheme.setAttribute('content', t.bg);
     tgPostEvent('web_app_set_header_color', { color: t.hdr });
@@ -400,28 +400,50 @@ function applyTheme(mode) {
 tgPostEvent('web_app_ready');
 tgPostEvent('web_app_expand');
 applyTheme(currentTheme);
-document.getElementById('theme-btn').onclick = () => {
-    const next = THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length];
-    applyTheme(next);
-};
+const cycleTheme = () => applyTheme(THEME_ORDER[(THEME_ORDER.indexOf(currentTheme) + 1) % THEME_ORDER.length]);
+['theme-btn', 'sb-theme-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.onclick = cycleTheme; });
 
 function switchTab(target) {
-    document.querySelectorAll('.tab-btn, .bnav-btn').forEach(b => {
+    document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === target);
     });
     ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
         document.getElementById('tab-' + t).classList.toggle('hidden', t !== target);
     });
+    const meta = TAB_META[target];
+    if (meta) {
+        const tEl = document.getElementById('hdr-page-title'), sEl = document.getElementById('hdr-page-sub');
+        if (tEl) tEl.textContent = meta[0];
+        if (sEl) sEl.textContent = meta[1];
+    }
     if (target === 'network') {
         ['cfg-ipList', 'cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
     } else if (target === 'convert') {
         populateQcSelects();
     }
-    if (window.innerWidth <= 760) window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (window.innerWidth <= 959) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-
-document.querySelectorAll('.tab-btn, .bnav-btn').forEach(btn => {
+document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+function bindSegTabs(attr, prefix, ids, onSwitch) {
+    const switcher = (target) => {
+        document.querySelectorAll('[data-' + attr + ']').forEach(b => b.classList.toggle('active', b.dataset[attr] === target));
+        ids.forEach(t => { const el = document.getElementById(prefix + t); if (el) el.classList.toggle('hidden', t !== target); });
+        if (onSwitch) onSwitch(target);
+    };
+    document.querySelectorAll('[data-' + attr + ']').forEach(btn => btn.addEventListener('click', () => switcher(btn.dataset[attr])));
+    return switcher;
+}
+const switchSettingsTab = bindSegTabs('stab', 'stab-', ['general', 'tokens', 'telegram', 'geoip', 'backups']);
+const switchSubModalTab = bindSegTabs('smtab', 'smtab-', ['general', 'routing', 'bypass', 'tls'], (t) => {
+    const body = document.querySelector('#sub-modal .modal-body');
+    if (body) body.scrollTop = 0;
+    if (t === 'routing') ['sm-customIpList', 'sm-customDomainsWorker', 'sm-customDomainsPages'].forEach(resizeSubPoolBox);
+});
+const switchQcTab = bindSegTabs('qctab', 'qctab-', ['core', 'routing', 'tls'], (t) => {
+    if (t === 'routing') ['qc-customIpList', 'qc-customDomainsWorker', 'qc-customDomainsPages'].forEach(resizeSubPoolBox);
 });
 
 function syncBodyScrollLock() {
@@ -430,9 +452,18 @@ function syncBodyScrollLock() {
     document.body.classList.toggle('modal-open', hasOpen);
 }
 
+const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches || window.innerWidth <= 760;
+
+function focusDesktopOnly(el) {
+    if (el && !isTouchDevice()) setTimeout(() => el.focus(), 40);
+}
+
 function openModal(id) {
     const el = document.getElementById(id);
     if (!el) return;
+    if (isTouchDevice() && document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+    }
     el.classList.remove('hidden');
     const body = el.querySelector('.modal-body');
     if (body) body.scrollTop = 0;
@@ -490,13 +521,24 @@ window.resolveConfirm = (result) => {
     }
 };
 
-document.getElementById('confirm-modal').addEventListener('click', (e) => {
-    if (e.target.id === 'confirm-modal') resolveConfirm(false);
+document.querySelectorAll('.modal-backdrop').forEach(bd => {
+    bd.addEventListener('mousedown', (e) => { bd._mdOnBackdrop = (e.target === bd); });
+    bd.addEventListener('click', (e) => {
+        if (e.target === bd && bd._mdOnBackdrop !== false) {
+            if (bd.id === 'confirm-modal') resolveConfirm(false);
+            else closeModal(bd.id);
+        }
+        bd._mdOnBackdrop = false;
+    });
 });
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !document.getElementById('confirm-modal').classList.contains('hidden')) {
+    if (e.key !== 'Escape') return;
+    if (!document.getElementById('confirm-modal').classList.contains('hidden')) {
         resolveConfirm(false);
+        return;
     }
+    const openModals = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)'));
+    if (openModals.length) closeModal(openModals[openModals.length - 1].id);
 });
 
 let currentQrText = '', currentQrSvg = '', currentQrName = 'edgerelay-qr';
@@ -654,7 +696,7 @@ window.openPoolAddModal = (targetId, title) => {
     const area = document.getElementById('pool-add-textarea');
     area.value = '';
     openModal('pool-add-modal');
-    setTimeout(() => area.focus(), 40);
+    focusDesktopOnly(area);
 };
 
 window.confirmPoolAdd = () => {
@@ -769,7 +811,8 @@ function composeServerLink(o) {
 function isWebSocketLink(l) {
     const p = parseServerLink(l);
     if (!p) return false;
-    return p.protocol === 'vmess' ? p.net === 'ws' : p.type === 'ws';
+    const tr = String(p.protocol === 'vmess' ? p.net : p.type).toLowerCase();
+    return ['ws', 'httpupgrade', 'xhttp', 'splithttp', 'grpc'].includes(tr);
 }
 
 function updateCounts() {
@@ -778,9 +821,12 @@ function updateCounts() {
     const activeSubs = subs.filter(s => s.enabled !== false).length;
     const srcTotal = (state.customServers || []).length + (state.defaultSublink || []).length;
     const fnfTotal = (state.csPresets || []).length + (state.fmPresets || []).length;
-    document.getElementById('cnt-subs').textContent = subs.length;
-    document.getElementById('cnt-sources').textContent = srcTotal;
-    document.getElementById('cnt-fnf').textContent = fnfTotal;
+    const tokTotal = (state.proxyTokens || []).length;
+    const geoTotal = (state.geoProviders || []).length;
+    [['cnt-subs', subs.length], ['sb-cnt-subs', subs.length], ['cnt-sources', srcTotal], ['sb-cnt-sources', srcTotal], ['cnt-fnf', fnfTotal], ['sb-cnt-fnf', fnfTotal], ['scnt-tokens', tokTotal], ['scnt-geo', geoTotal]].forEach(([id, val]) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+    });
     [['bcnt-subs', subs.length], ['bcnt-sources', srcTotal], ['bcnt-fnf', fnfTotal]].forEach(([id, val]) => {
         const el = document.getElementById(id);
         if (!el) return;
@@ -791,12 +837,13 @@ function updateCounts() {
     const fmLen = (state.fmPresets || []).length;
     const activeTokens = (state.proxyTokens || []).filter(t => t.enabled !== false && !(t.expiresAt > 0 && Date.now() > t.expiresAt)).length;
     const globalAuthOn = document.getElementById('cfg-enableProxyAuth') ? document.getElementById('cfg-enableProxyAuth').checked : !!state.enableProxyAuth;
+    const authLabel = globalAuthOn ? ('Required (' + activeTokens + ' Active)') : (activeTokens ? ('Optional (' + activeTokens + ' Active)') : 'Open');
     document.getElementById('stat-subs').textContent = activeSubs + ' / ' + subs.length;
     document.getElementById('stat-sources').textContent = srcTotal;
     document.getElementById('stat-pool').textContent = (state.ipList || []).length;
-    document.getElementById('stat-proxy-auth').textContent = globalAuthOn
-        ? ('Required (' + activeTokens + ' Active)')
-        : (activeTokens ? ('Optional (' + activeTokens + ' Active)') : 'Open');
+    document.getElementById('stat-proxy-auth').textContent = authLabel;
+    const sbAuth = document.getElementById('sb-auth-status');
+    if (sbAuth) sbAuth.textContent = authLabel;
     document.getElementById('stat-presets').textContent = csLen + ' CS · ' + fmLen + ' FM';
 }
 
@@ -1045,6 +1092,89 @@ function extractHashTitle(urlStr) {
     } catch { return ''; }
 }
 
+let subMetaCache = {};
+
+function formatBytesShort(bytes) {
+    const b = Number(bytes) || 0;
+    if (b <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+    return (b / Math.pow(1024, i)).toFixed(i >= 3 ? 2 : 1).replace(/\.0+$/, '') + ' ' + units[i];
+}
+
+function formatSubUserinfoBadges(ui) {
+    if (!ui) return '';
+    const badges = [];
+    const used = (ui.upload || 0) + (ui.download || 0);
+    if (ui.total > 0) {
+        const pct = Math.min(100, Math.round((used / ui.total) * 100));
+        const cls = pct >= 90 ? 'badge-danger' : (pct >= 75 ? 'badge-warning' : 'badge-info');
+        badges.push('<span class="badge ' + cls + '" style="font-size:10px; padding:0 6px;">' + formatBytesShort(used) + ' / ' + formatBytesShort(ui.total) + '</span>');
+    } else if (used > 0) {
+        badges.push('<span class="badge badge-info" style="font-size:10px; padding:0 6px;">' + formatBytesShort(used) + '</span>');
+    }
+    if (ui.expire > 0) {
+        const expInfo = formatExpiryMeta(ui.expire * 1000);
+        badges.push('<span class="badge ' + expInfo.cls + '" style="font-size:10px; padding:0 6px;">' + expInfo.short + '</span>');
+    }
+    return badges.join('');
+}
+
+async function hydrateSubMetaFromCache() {
+    const urls = [...new Set((state?.defaultSublink || []).map(x => (x || '').trim()).filter(u => /^https?:\/\/\S+$/i.test(u)))];
+    if (!urls.length) return;
+    try {
+        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls, cacheOnly: true })
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        Object.assign(subMetaCache, data.meta || {});
+        if (Object.keys(data.meta || {}).length) renderSources();
+    } catch {}
+}
+
+window.refreshAllSublinkMeta = async () => {
+    const urls = [...new Set((state?.defaultSublink || []).map(x => (x || '').trim()).filter(u => /^https?:\/\/\S+$/i.test(u)))];
+    if (!urls.length) return toast('No external subscription links to check', 'info');
+    const btn = document.getElementById('btn-check-submeta');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    let foundInfo = 0, foundNames = 0;
+    try {
+        for (let i = 0; i < urls.length; i += 8) {
+            btn.textContent = Math.min(i + 8, urls.length) + '/' + urls.length + '...';
+            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ urls: urls.slice(i, i + 8) })
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            Object.entries(data.meta || {}).forEach(([u, rec]) => {
+                subMetaCache[u] = rec;
+                if (rec?.userinfo) foundInfo++;
+            });
+            Object.entries(data.names || {}).forEach(([u, name]) => {
+                if (name && !(state.sublinkNames || {})[u]) {
+                    if (!state.sublinkNames) state.sublinkNames = {};
+                    state.sublinkNames[u] = name;
+                    foundNames++;
+                }
+            });
+        }
+        if (foundNames > 0) markDirty(true);
+        renderSources();
+        toast('Checked ' + urls.length + ' link(s) · ' + foundInfo + ' with traffic/expiry' + (foundNames ? ' · ' + foundNames + ' name(s)' : ''), 'info');
+    } catch (e) {
+        toast('Check Info failed: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = prev;
+    }
+};
+
 async function autoDetectSublinkNames(urls, showToast = false) {
     if (!state) return;
     if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
@@ -1070,12 +1200,14 @@ async function autoDetectSublinkNames(urls, showToast = false) {
             });
             if (res.ok) {
                 const data = await res.json();
+                Object.assign(subMetaCache, data.meta || {});
                 Object.entries(data.names || {}).forEach(([u, name]) => {
                     if (name && !state.sublinkNames[u] && (state.defaultSublink || []).includes(u)) {
                         state.sublinkNames[u] = name;
                         detected++;
                     }
                 });
+                if (!detected && Object.keys(data.meta || {}).length) renderSources();
             }
         } catch {}
     }
@@ -1134,15 +1266,19 @@ function renderSourceList(containerId, items, kind) {
             if (p) {
                 const cleanAddr = (p.address || '').replace(/[\[\]]/g, '').toLowerCase();
                 geo = cleanAddr ? hostGeoCache[cleanAddr] : null;
+                const trRaw = String(p.protocol === 'vmess' ? p.net : p.type || 'ws').toUpperCase();
+                const trTag = trRaw && trRaw !== 'WS' ? ('/' + trRaw) : '';
                 const countryTxt = geo?.countryCode ? (' · ' + (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')') : '';
-                meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
+                meta = '<div class="item-meta mono">' + escapeHtml(p.protocol.toUpperCase() + trTag + (p.name ? ' · ' + p.name : '') + (p.host ? ' · Host: ' + p.host : ' · ' + p.address) + countryTxt) + '</div>';
             }
         } else if (kind === 'sublink' && val) {
             const slName = (state.sublinkNames || {})[val] || '';
             const noDedupe = state.sublinkDedupe?.[val] === false;
-            if (slName || noDedupe) {
-                meta = '<div class="item-meta" style="display:flex; align-items:center; gap:6px;">' +
+            const uiHtml = formatSubUserinfoBadges(subMetaCache[val]?.userinfo);
+            if (slName || noDedupe || uiHtml) {
+                meta = '<div class="item-meta" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
                     (slName ? '<span style="color:var(--primary); font-weight:600; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(slName) + '</span>' : '') +
+                    uiHtml +
                     (noDedupe ? '<span class="badge badge-warning" style="font-size:10px; padding:0 6px;">No-Dedupe</span>' : '') +
                 '</div>';
             }
@@ -1241,14 +1377,6 @@ window.deleteSourceItem = async (kind, idx) => {
     renderSources();
 };
 
-window.moveSourceItem = (kind, idx, dir) => {
-    const arr = kind === 'custom' ? state.customServers : state.defaultSublink;
-    const target = idx + dir;
-    if (target < 0 || target >= arr.length) return;
-    [arr[idx], arr[target]] = [arr[target], arr[idx]];
-    markDirty(true);
-    renderSources();
-};
 
 let editingSublinkNameIdx = -1;
 window.openSublinkNameModal = (idx) => {
@@ -1259,8 +1387,21 @@ window.openSublinkNameModal = (idx) => {
     const inp = document.getElementById('sln-name');
     inp.value = (state.sublinkNames || {})[url] || '';
     document.getElementById('sln-dedupe').checked = state.sublinkDedupe?.[url] !== false;
+    const uiBox = document.getElementById('sln-userinfo-box');
+    const ui = subMetaCache[url]?.userinfo;
+    if (ui) {
+        const used = (ui.upload || 0) + (ui.download || 0);
+        const parts = [];
+        if (ui.total > 0) parts.push('Traffic: ' + formatBytesShort(used) + ' / ' + formatBytesShort(ui.total));
+        else if (used > 0) parts.push('Used: ' + formatBytesShort(used));
+        if (ui.expire > 0) parts.push('Expiry: ' + formatExpiryMeta(ui.expire * 1000).short + ' (' + tsToDatetimeLocal(ui.expire * 1000).replace('T', ' ') + ')');
+        uiBox.textContent = parts.join(' · ');
+        uiBox.classList.remove('hidden');
+    } else {
+        uiBox.classList.add('hidden');
+    }
     openModal('sublink-name-modal');
-    setTimeout(() => inp.focus(), 40);
+    focusDesktopOnly(inp);
 };
 
 window.detectSublinkNameInModal = async () => {
@@ -1280,12 +1421,15 @@ window.detectSublinkNameInModal = async () => {
             body: JSON.stringify({ urls: [url] })
         });
         const data = await res.json();
+        if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
         const found = data.names?.[url] || '';
         if (found) {
             document.getElementById('sln-name').value = found;
             toast('Detected name: ' + found);
+        } else if (data.meta?.[url]?.userinfo) {
+            toast('Updated traffic/expiry info (no title header found)', 'info');
         } else {
-            toast('No subscription title header found', 'info');
+            toast('No subscription title or traffic header found', 'info');
         }
     } catch (e) {
         toast('Detect failed: ' + e.message, 'error');
@@ -1389,14 +1533,6 @@ window.toggleGeoProvider = (idx, val) => {
     renderGeoProviders();
 };
 
-window.moveGeoProvider = (idx, dir) => {
-    const target = idx + dir;
-    const list = state.geoProviders;
-    if (target < 0 || target >= list.length) return;
-    [list[idx], list[target]] = [list[target], list[idx]];
-    markDirty(true);
-    renderGeoProviders();
-};
 
 window.deleteGeoProvider = async (idx) => {
     const p = state.geoProviders[idx];
@@ -1679,7 +1815,48 @@ window.openServerModal = (idx) => {
     document.getElementById('srv-host').value = p.host || '';
     document.getElementById('srv-sni').value = p.sni || '';
     document.getElementById('srv-tls').checked = !!p.tls;
+    const gInfo = document.getElementById('srv-geo-info');
+    if (gInfo) { gInfo.textContent = ''; gInfo.classList.add('hidden'); }
     openModal('server-modal');
+};
+
+window.detectGeoInServerModal = async () => {
+    const addr = document.getElementById('srv-address').value.trim();
+    if (!addr) return toast('Enter Server Address first', 'error');
+    const btn = document.getElementById('srv-geo-btn');
+    const info = document.getElementById('srv-geo-info');
+    const prev = btn.textContent;
+    btn.disabled = true; btn.textContent = '...';
+    try {
+        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hosts: [addr], draftProviders: state?.geoProviders })
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        mergeGeoCache(data.results);
+        const geo = data.results?.[addr.replace(/[\[\]]/g, '')] || null;
+        if (!geo?.countryCode) {
+            info.textContent = 'Could not resolve country for ' + addr;
+            info.classList.remove('hidden');
+            return toast('Could not resolve country', 'info');
+        }
+        info.textContent = (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')' + (geo.ip ? ' · IP: ' + geo.ip : '');
+        info.classList.remove('hidden');
+        if (geo.flag) {
+            const nameInp = document.getElementById('srv-name');
+            const cur = nameInp.value.trim();
+            const cp = cur.codePointAt(0) || 0;
+            const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') : cur;
+            nameInp.value = geo.flag + (cleaned ? ' ' + cleaned : '');
+            toast('Added ' + geo.flag + ' (' + (geo.countryName || geo.countryCode) + ')');
+        }
+    } catch (e) {
+        toast('GeoIP error: ' + e.message, 'error');
+    } finally {
+        btn.disabled = false; btn.textContent = prev;
+    }
 };
 
 window.saveServerModal = () => {
@@ -1910,9 +2087,15 @@ function syncSubModalVisibility() {
     document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
     document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
-    document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-randomizeHeaders').checked);
+    document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-headersMode').value !== 'custom');
 
     const directDom = document.getElementById('sm-domainsMode').value === 'direct';
+    document.querySelectorAll('#sm-allowedTransports input').forEach(cb => {
+        if (cb.value !== 'ws') {
+            cb.disabled = !directDom;
+            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
+        }
+    });
     const directIp = document.getElementById('sm-ipPoolMode').value === 'direct';
     const showTokenPick = !directDom && document.getElementById('sm-proxyAuthMode').value === 'token';
     document.getElementById('sm-proxy-auth-row').classList.toggle('hidden', directDom);
@@ -2089,7 +2272,7 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
-document.getElementById('sm-randomizeHeaders').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-headersMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-proxyAuthMode').addEventListener('change', syncSubModalVisibility);
@@ -2115,12 +2298,12 @@ const SUB_VAL_DEFAULTS = {
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
-    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index'
+    proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index',
+    allowInsecure: 'true', headersMode: 'random'
 };
 const SUB_BOOL_MAP = [
     ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'], ['dedupeServers', 'dedupeServers'],
-    ['includeSubLinks', 'includeSubLinks'], ['allowInsecure', 'allowInsecure'],
-    ['randomizeSniPrefix', 'randomizeSniPrefix'], ['randomizeHeaders', 'randomizeHeaders']
+    ['includeSubLinks', 'includeSubLinks'], ['randomizeSniPrefix', 'randomizeSniPrefix'], ['echKeepOriginal', 'echKeepOriginal']
 ];
 const SUB_POOL_KEYS = ['customIpList', 'customDomainsWorker', 'customDomainsPages'];
 
@@ -2156,6 +2339,10 @@ window.openSubModal = (idx = -1) => {
         document.getElementById('sm-' + k).value = (sub[k] || []).join(', ');
     });
     document.querySelectorAll('#sm-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
+    const trList = Array.isArray(sub.allowedTransports) && sub.allowedTransports.length ? sub.allowedTransports : ['ws'];
+    document.querySelectorAll('#sm-allowedTransports input').forEach(c => { c.checked = trList.includes(c.value); });
+    document.getElementById('sm-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
+    document.getElementById('sm-headersMode').value = sub.headersMode || (sub.randomizeHeaders !== false ? 'random' : (sub.headerKey ? 'custom' : 'none'));
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
@@ -2171,12 +2358,14 @@ window.openSubModal = (idx = -1) => {
 
     syncSubModalVisibility();
     openModal('sub-modal');
+    switchSubModalTab('general');
 };
 
 function collectSubFromModal() {
     const out = {
         id: editingSubIdx >= 0 ? state.subscriptions[editingSubIdx].id : ('sub_' + Math.random().toString(36).slice(2, 9)),
         genModes: Array.from(document.querySelectorAll('#sm-genModes input:checked')).map(c => c.value),
+        allowedTransports: Array.from(document.querySelectorAll('#sm-allowedTransports input:checked')).map(c => c.value),
         fragmentMode: document.querySelector('input[name="sm-fragmentMode"]:checked')?.value || 'none',
         customPortsTLS: Array.from(document.querySelectorAll('#sm-customPortsTLS input:checked')).map(c => parseInt(c.value, 10)),
         customPortsNoTLS: Array.from(document.querySelectorAll('#sm-customPortsNoTLS input:checked')).map(c => parseInt(c.value, 10))
@@ -2197,6 +2386,10 @@ function collectSubFromModal() {
     SUB_BOOL_MAP.forEach(([domKey, prop]) => {
         out[prop] = document.getElementById('sm-' + domKey).checked;
     });
+    const rawIns = document.getElementById('sm-allowInsecure').value;
+    out.allowInsecure = rawIns === 'original' ? 'original' : (rawIns === 'true');
+    out.randomizeHeaders = out.headersMode === 'random';
+    if (!out.allowedTransports.length) out.allowedTransports = ['ws'];
     SUB_POOL_KEYS.forEach(k => {
         out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
     });
@@ -2239,17 +2432,9 @@ function syncNetworkAndSettingsToState() {
     state.fpList = document.getElementById('cfg-fpList').value.split(',').map(x => x.trim()).filter(Boolean);
     state.portListTLS = Array.from(document.querySelectorAll('#tls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
     state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
-    state.defaultWebsite = document.getElementById('cfg-defaultWebsite').value.trim();
-    state.adminPath = document.getElementById('cfg-adminPath').value.trim() || '/panel';
-    state.profileWebPageUrl = document.getElementById('cfg-profileWebPageUrl').value.trim() || GITHUB_REPO_URL;
-    state.supportUrl = document.getElementById('cfg-supportUrl').value.trim() || GITHUB_REPO_URL;
-    state.enableProxyAuth = document.getElementById('cfg-enableProxyAuth').checked;
-    state.telegramEnabled = document.getElementById('cfg-telegramEnabled').checked;
-    state.telegramBotToken = document.getElementById('cfg-telegramBotToken').value.trim();
     state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
-    state.telegramWebhookPath = document.getElementById('cfg-telegramWebhookPath').value.trim() || '/tg-webhook';
-    state.telegramWebhookSecret = document.getElementById('cfg-telegramWebhookSecret').value.trim();
-    state.telegramMiniAppAutoLogin = document.getElementById('cfg-telegramMiniAppAutoLogin').checked;
+    CFG_STR_FIELDS.forEach(([k, domId, def]) => { state[k] = document.getElementById(domId).value.trim() || def; });
+    CFG_BOOL_FIELDS.forEach(([k, domId]) => { state[k] = document.getElementById(domId).checked; });
 
     renderIpPoolTextarea();
     document.getElementById('cfg-domainsWorker').value = state.domainsWorker.join(poolDisplayMode['cfg-domainsWorker'] === 'lines' ? '\n' : ', ');
@@ -2294,17 +2479,9 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-domainsPages').value = (state.domainsPages || []).join(poolDisplayMode['cfg-domainsPages'] === 'lines' ? '\n' : ', ');
     document.getElementById('cfg-alpnList').value = (state.alpnList || []).join('; ');
     document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
-    document.getElementById('cfg-defaultWebsite').value = state.defaultWebsite || '';
-    document.getElementById('cfg-adminPath').value = state.adminPath || '/panel';
-    document.getElementById('cfg-profileWebPageUrl').value = state.profileWebPageUrl || GITHUB_REPO_URL;
-    document.getElementById('cfg-supportUrl').value = state.supportUrl || GITHUB_REPO_URL;
-    document.getElementById('cfg-enableProxyAuth').checked = !!state.enableProxyAuth;
-    document.getElementById('cfg-telegramEnabled').checked = !!state.telegramEnabled;
-    document.getElementById('cfg-telegramBotToken').value = state.telegramBotToken || '';
     document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
-    document.getElementById('cfg-telegramWebhookPath').value = state.telegramWebhookPath || '/tg-webhook';
-    document.getElementById('cfg-telegramWebhookSecret').value = state.telegramWebhookSecret || '';
-    document.getElementById('cfg-telegramMiniAppAutoLogin').checked = state.telegramMiniAppAutoLogin !== false;
+    CFG_STR_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).value = state[k] || def; });
+    CFG_BOOL_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).checked = state[k] !== undefined ? !!state[k] : def; });
 
     renderPortCheckboxes('tls-ports-grid', ALL_TLS_PORTS, state.portListTLS || [], () => markDirty(true));
     renderPortCheckboxes('notls-ports-grid', ALL_NOTLS_PORTS, state.portListNoTLS || [], () => markDirty(true));
@@ -2495,6 +2672,7 @@ async function loadConfig() {
     checkForUpdates(false);
     loadBackups();
     hydrateCustomServerGeoFromCache();
+    hydrateSubMetaFromCache();
 }
 
 function applyStateToUi() {
@@ -2650,11 +2828,11 @@ function renderTokens() {
             : '<span class="badge ' + expMeta.cls + '">' + expMeta.short + '</span>';
         const ipBadge = t.maxIps > 0 ? '<span class="badge badge-info">Max ' + t.maxIps + ' IP (Soft)</span>' : '';
         const isDef = state.defaultProxyTokenId === t.id;
-        const defBadge = isDef ? '<span class="badge badge-warning">&#9733; Default</span>' : '';
+        const defBadge = isDef ? '<span class="badge badge-warning">Default</span>' : '';
         const usedSubs = (state.subscriptions || []).filter(s => s.proxyAuthMode === 'token' && s.proxyTokenId === t.id);
         const subBadge = usedSubs.length ? '<span class="badge badge-primary">' + usedSubs.length + ' Sub(s)</span>' : '<span class="badge badge-neutral">Quick Convert / Free</span>';
         const noteHtml = t.note ? '<span style="color:var(--text-muted);">· ' + escapeHtml(t.note) + '</span>' : '';
-        const defBtn = isDef ? '' : '<button class="btn btn-sm" type="button" onclick="setDefaultManagedToken(' + idx + ')" title="Use as Default Global Token">&#9734; Default</button>';
+        const defBtn = isDef ? '' : '<button class="btn btn-sm" type="button" onclick="setDefaultManagedToken(' + idx + ')" title="Use as Default Global Token">Set Default</button>';
 
         row.innerHTML =
             '<div class="backup-info">' +
@@ -2691,7 +2869,7 @@ window.openTokenModal = (idx = -1, bindTarget = '') => {
     document.getElementById('tm-enabled').checked = t.enabled !== false;
     document.getElementById('tm-note').value = t.note || '';
     openModal('token-modal');
-    setTimeout(() => document.getElementById('tm-name').focus(), 40);
+    focusDesktopOnly(document.getElementById('tm-name'));
 };
 
 window.saveTokenModal = () => {
@@ -2832,7 +3010,14 @@ function syncQcOptionsVisibility() {
     const showQcTok = !directDom && document.getElementById('qc-proxyAuthMode').value === 'token';
     document.getElementById('qc-proxy-mode-field').classList.toggle('hidden', directDom);
     document.getElementById('qc-proxy-token-wrap').classList.toggle('hidden', !showQcTok);
+    document.getElementById('qc-proxy-mode-field').classList.toggle('span-full', !showQcTok);
     document.getElementById('qc-genmodes-wrap').classList.toggle('hidden', directIp && directDom);
+    document.querySelectorAll('#qc-allowedTransports input').forEach(cb => {
+        if (cb.value !== 'ws') {
+            cb.disabled = !directDom;
+            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
+        }
+    });
     const { customIp, customDom, customPorts } = syncPoolOverrideVisibility('qc');
 
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;
@@ -2883,9 +3068,10 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-echDns').value = '';
         document.getElementById('qc-extraServers').value = '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
-        document.getElementById('qc-allowInsecure').checked = true;
+        document.getElementById('qc-allowInsecure').value = 'true';
         document.getElementById('qc-randomizeSniPrefix').checked = true;
-        document.getElementById('qc-randomizeHeaders').checked = true;
+        document.getElementById('qc-headersMode').value = 'random';
+        document.querySelectorAll('#qc-allowedTransports input').forEach(c => { c.checked = c.value === 'ws'; });
         document.getElementById('qc-autoFlag').checked = true;
         document.getElementById('qc-dedupe').checked = true;
         document.getElementById('qc-ipPoolMode').value = 'global';
@@ -2912,9 +3098,11 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-echDns').value = sub.echDns || '';
         document.getElementById('qc-extraServers').value = sub.extraServers || '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
-        document.getElementById('qc-allowInsecure').checked = sub.allowInsecure !== false;
+        document.getElementById('qc-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
         document.getElementById('qc-randomizeSniPrefix').checked = sub.randomizeSniPrefix !== false;
-        document.getElementById('qc-randomizeHeaders').checked = sub.randomizeHeaders !== false;
+        document.getElementById('qc-headersMode').value = ['random', 'original', 'none'].includes(sub.headersMode) ? sub.headersMode : (sub.randomizeHeaders !== false ? 'random' : 'none');
+        const subTr = Array.isArray(sub.allowedTransports) && sub.allowedTransports.length ? sub.allowedTransports : ['ws'];
+        document.querySelectorAll('#qc-allowedTransports input').forEach(c => { c.checked = subTr.includes(c.value); });
         document.getElementById('qc-ipPoolMode').value = sub.ipPoolMode || 'global';
         document.getElementById('qc-customIpList').value = (sub.customIpList || []).join(', ');
         document.getElementById('qc-domainsMode').value = sub.domainsMode || 'global';
@@ -2963,9 +3151,11 @@ window.runQuickConvert = async () => {
         echConfig: document.getElementById('qc-echConfig').value.trim(),
         echDns: document.getElementById('qc-echDns').value.trim(),
         genModes,
-        allowInsecure: document.getElementById('qc-allowInsecure').checked,
+        allowedTransports: Array.from(document.querySelectorAll('#qc-allowedTransports input:checked')).map(c => c.value),
+        allowInsecure: (() => { const v = document.getElementById('qc-allowInsecure').value; return v === 'original' ? 'original' : v === 'true'; })(),
         randomizeSniPrefix: document.getElementById('qc-randomizeSniPrefix').checked,
-        randomizeHeaders: document.getElementById('qc-randomizeHeaders').checked,
+        headersMode: document.getElementById('qc-headersMode').value,
+        randomizeHeaders: document.getElementById('qc-headersMode').value === 'random',
         autoFlag: document.getElementById('qc-autoFlag').checked,
         dedupe: document.getElementById('qc-dedupe').checked,
         ipPoolMode: document.getElementById('qc-ipPoolMode').value,
@@ -3156,13 +3346,18 @@ window.checkForUpdates = async (manual = false) => {
         if (data.tagName) latestUpdateInfo = data;
 
         const badge = document.getElementById('update-badge-btn');
+        const sbBadge = document.getElementById('sb-update-btn');
         if (data.updateAvailable) {
             document.getElementById('update-badge-tag').textContent = data.tagName;
+            const sbTag = document.getElementById('sb-update-tag');
+            if (sbTag) sbTag.textContent = data.tagName;
             badge.classList.remove('hidden');
+            if (sbBadge) sbBadge.classList.remove('hidden');
             if (!document.getElementById('update-modal').classList.contains('hidden')) openUpdateModal();
             else if (manual) openUpdateModal();
         } else {
             badge.classList.add('hidden');
+            if (sbBadge) sbBadge.classList.add('hidden');
             if (manual) {
                 if (data.rateLimited) toast('GitHub rate limit reached; try again later', 'info');
                 else if (data.error) toast('Update check failed: ' + data.error, 'error');
@@ -3435,11 +3630,12 @@ async function doLogin() {
 document.getElementById('login-btn').onclick = doLogin;
 document.getElementById('login-password').addEventListener('keypress', e => { if (e.key === 'Enter') doLogin(); });
 
-document.getElementById('logout-btn').onclick = async () => {
+const doLogout = async () => {
     await fetch(ADMIN_PATH + '/logout', { method: 'POST' });
     state = null;
     showLogin();
 };
+['logout-btn', 'sb-logout-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.onclick = doLogout; });
 
 window.addEventListener('beforeunload', (e) => {
     if (dirty) { e.preventDefault(); e.returnValue = ''; }

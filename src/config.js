@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.1.0';
+const APP_VERSION = 'v3.5.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -22,6 +22,7 @@ const BASE_SUB_DEFAULTS = {
     includeSubLinks: true,
     dedupeServers: true,
     subPrefixMode: 'index',
+    allowedTransports: ['ws'],
     genModes: ['ip_tls'],
     extraServers: '',
     fragmentMode: 'none',
@@ -37,12 +38,14 @@ const BASE_SUB_DEFAULTS = {
     randomizeHeaders: true,
     headerKey: '',
     headerValue: '',
+    headersMode: 'random',
     packetEncoding: 'xudp',
     earlyDataLength: '',
     earlyDataName: '',
     echConfig: '',
     echDns: '',
     echSingboxMode: 'modern',
+    echKeepOriginal: false,
     ipPoolMode: 'global',
     customIpList: [],
     domainsMode: 'global',
@@ -117,6 +120,7 @@ const DEFAULT_TG_CONVERT_PREFS = {
     outputFormat: 'plain',
     fragmentMode: 'none',
     genModes: ['ip_tls'],
+    allowedTransports: ['ws'],
     ipPoolMode: 'global',
     domainsMode: 'global',
     portsMode: 'global',
@@ -221,6 +225,12 @@ function normalizePoolMode(val, legacyDirect = false) {
     return ['global', 'custom', 'direct'].includes(val) ? val : 'global';
 }
 
+const ALL_TRANSPORTS = ['ws', 'httpupgrade', 'xhttp', 'grpc'];
+function normalizeTransports(arr) {
+    const list = (Array.isArray(arr) ? arr : []).map(x => cleanStr(x).toLowerCase()).filter(x => ALL_TRANSPORTS.includes(x));
+    return list.length ? [...new Set(list)] : ['ws'];
+}
+
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
     const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
@@ -240,6 +250,7 @@ function normalizeSubscription(sub) {
         includeSubLinks: sub.includeSubLinks !== false,
         dedupeServers: sub.dedupeServers !== false,
         subPrefixMode: sub.subPrefixMode === 'name' ? 'name' : 'index',
+        allowedTransports: normalizeTransports(sub.allowedTransports),
         genModes: Array.isArray(sub.genModes) && sub.genModes.length ? sub.genModes : ['ip_tls'],
         extraServers: sub.extraServers || '',
         fragmentMode,
@@ -250,9 +261,12 @@ function normalizeSubscription(sub) {
         fpCustom: cleanStr(sub.fpCustom),
         alpnMode: cleanStr(sub.alpnMode) || 'random_list',
         alpnCustom: cleanStr(sub.alpnCustom),
-        allowInsecure: sub.allowInsecure !== undefined ? !!sub.allowInsecure : true,
+        allowInsecure: sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure !== undefined ? !!sub.allowInsecure : true),
         randomizeSniPrefix: sub.randomizeSniPrefix !== undefined ? !!sub.randomizeSniPrefix : true,
-        randomizeHeaders: sub.randomizeHeaders !== undefined ? !!sub.randomizeHeaders : true,
+        headersMode: ['random', 'custom', 'original', 'none'].includes(sub.headersMode)
+            ? sub.headersMode
+            : (sub.randomizeHeaders !== false ? 'random' : (cleanStr(sub.headerKey) ? 'custom' : 'none')),
+        randomizeHeaders: (['random', 'custom', 'original', 'none'].includes(sub.headersMode) ? sub.headersMode === 'random' : (sub.randomizeHeaders !== false)),
         headerKey: cleanStr(sub.headerKey),
         headerValue: cleanStr(sub.headerValue),
         packetEncoding: cleanStr(sub.packetEncoding) || 'xudp',
@@ -260,6 +274,7 @@ function normalizeSubscription(sub) {
         earlyDataName: cleanStr(sub.earlyDataName),
         echConfig: ech.domain,
         echDns: ech.dns,
+        echKeepOriginal: !!sub.echKeepOriginal,
         echSingboxMode: ['modern', 'legacy', 'outbound_only'].includes(sub.echSingboxMode) ? sub.echSingboxMode : 'modern',
         ipPoolMode: normalizePoolMode(sub.ipPoolMode, legacyDirect),
         customIpList: toStrArray(sub.customIpList),
@@ -466,6 +481,7 @@ function migrateLegacyConfig(config) {
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
+            allowedTransports: normalizeTransports(p.allowedTransports),
             ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),
             domainsMode: normalizePoolMode(p.domainsMode, p.relayEnabled === false),
             portsMode: normalizePoolMode(p.portsMode, p.relayEnabled === false),

@@ -162,6 +162,24 @@ function tgConfirmView(text, confirmLabel, okCallback, cancelCallback) {
     };
 }
 
+const TG_GEN_MODE_ITEMS = [
+    ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
+    ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
+    ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
+];
+const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC']];
+
+function tgBuildToggleRows(items, activeSet, cbPrefix, cols = 2) {
+    const rows = [];
+    for (let i = 0; i < items.length; i += cols) {
+        rows.push(items.slice(i, i + cols).map(([key, label]) => ({
+            text: `${activeSet.has(key) ? '✅' : '⬜'} ${label}`,
+            callback_data: `${cbPrefix}${key}`
+        })));
+    }
+    return rows;
+}
+
 async function tgClearPromptMode(env, chatId) {
     const st = await tgGetState(env, chatId);
     if (st.mode) {
@@ -395,6 +413,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
             fpMode: isFnf ? 'unsafe' : 'random_list',
             genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
+            allowedTransports: normalizeTransports(prefs.allowedTransports),
             ipPoolMode: prefs.ipPoolMode || 'global',
             domainsMode: prefs.domainsMode || 'global',
             portsMode: prefs.portsMode || 'global',
@@ -486,7 +505,8 @@ function tgBuildConvertSettingsView(config) {
             { text: `Method: ${fragLabel}`, callback_data: 'conv_t:fragmentMode' }
         ],
         [
-            { text: `🎛 Gen Modes (${(p.genModes || []).length})`, callback_data: 'conv_modes' },
+            { text: `🎛 Modes (${(p.genModes || []).length})`, callback_data: 'conv_modes' },
+            { text: `🔌 Tr (${normalizeTransports(p.allowedTransports).length})`, callback_data: 'conv_trs' },
             { text: `📦 ${p.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }
         ],
         [
@@ -507,22 +527,17 @@ function tgBuildConvertSettingsView(config) {
 }
 
 function tgBuildConvertModesView(config) {
-    const p = tgGetConvertPrefs(config);
-    const active = new Set(p.genModes || []);
-    const modes = [
-        ['ip_tls', 'IPv4 TLS'], ['ip_notls', 'IPv4 No-TLS'],
-        ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
-        ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
-    ];
-    const rows = [];
-    for (let i = 0; i < modes.length; i += 2) {
-        rows.push(modes.slice(i, i + 2).map(([key, label]) => ({
-            text: `${active.has(key) ? '✅' : '⬜'} ${label}`,
-            callback_data: `conv_m:${key}`
-        })));
-    }
+    const active = new Set(tgGetConvertPrefs(config).genModes || []);
+    const rows = tgBuildToggleRows(TG_GEN_MODE_ITEMS, active, 'conv_m:', 2);
     rows.push([{ text: '« Settings', callback_data: 'conv_cfg' }, { text: '« Quick Convert', callback_data: 'conv' }]);
     return { text: '<b>🎛 Quick Convert — Generation Modes</b>\nTap to toggle output variants:', kb: { inline_keyboard: rows } };
+}
+
+function tgBuildConvertTransportsView(config) {
+    const active = new Set(normalizeTransports(tgGetConvertPrefs(config).allowedTransports));
+    const rows = tgBuildToggleRows(TG_TRANSPORT_ITEMS, active, 'conv_tr:', 2);
+    rows.push([{ text: '« Settings', callback_data: 'conv_cfg' }, { text: '« Quick Convert', callback_data: 'conv' }]);
+    return { text: '<b>🔌 Quick Convert — Allowed Transports</b>\n<i>Non-WS transports require Domains = Direct.</i>', kb: { inline_keyboard: rows } };
 }
 
 function tgBuildAuthView(config) {
@@ -872,6 +887,27 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const v = tgBuildConvertModesView(config);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_trs') {
+        const v = tgBuildConvertTransportsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id);
+    }
+    if (data.startsWith('conv_tr:')) {
+        const tr = data.slice(8);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.presetSubId = '';
+        const set = new Set(normalizeTransports(prefs.allowedTransports));
+        if (set.has(tr)) {
+            if (set.size <= 1) return tgAnswer(token, cb.id, 'Keep at least 1 transport active', true);
+            set.delete(tr);
+        } else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
+        prefs.allowedTransports = [...set];
+        config.telegramConvertPrefs = prefs;
+        config = await saveConfig(env, config);
+        const v = tgBuildConvertTransportsView(config);
+        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        return tgAnswer(token, cb.id, 'Transports updated!');
     }
     if (data === 'conv_tok') {
         const v = tgBuildConvertTokenView(config);
@@ -1335,7 +1371,7 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
         const existing = new Set((config.customServers || []).map(x => x.trim()));
         let added = 0, skipped = 0;
         for (const line of lines) {
-            const parsed = parseConfigSource(line);
+            const parsed = parseConfigSource(line, 0, ALL_TRANSPORTS);
             if (parsed.tunnelable.length && /^(vmess|vless|trojan):\/\//i.test(line)) {
                 if (!existing.has(line)) { config.customServers.push(line); existing.add(line); added++; }
                 else skipped++;

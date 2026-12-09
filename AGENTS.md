@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.1.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.5.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -40,6 +40,7 @@ Binding name MUST remain `env.KV`:
 - `gh_update_cache` — GitHub latest release cache (`UPDATE_CACHE_TTL = 14400`, 4 hours; 15 min backoff on 403/429; 60s manual re-check cooldown).
 - `edgerelay_backups` — Single key holding up to 10 KV snapshots (excludes `adminPassword`).
 - `geo_cache_map` — Single compact JSON map (capped at 500 entries, 7-day TTL per entry) so batch GeoIP lookups use 1 KV read + 1 KV write instead of N writes.
+- `sub_meta_map` — Single compact JSON map (capped at 100 entries, 24h TTL per entry) storing upstream External Subscription Links' detected titles and `Subscription-Userinfo` traffic/expiry metadata (`upload`, `download`, `total`, `expire`).
 - `tg_state:<chatId>` — Ephemeral Telegram Bot conversation state (`expirationTtl: 300`, 5 min; only created during interactive Quick Add / Quick Convert preset selection).
 - `tg_last_conv:<chatId>` — Short-lived cache (`expirationTtl: 600`, 10 min) of the latest Telegram Quick Convert result to power instant post-convert actions (File, Base64, GeoIP details, QR, Re-run + Flag). Persistent Quick Convert preset & settings live in `config.telegramConvertPrefs`.
 
@@ -73,7 +74,7 @@ Requests are routed strictly in this order:
   - Packet format: `[nonce (6B, byte0 != 0) || maskedScopeTag (2B XOR SHA256(nonce)[0..1]) || hmac8 (8B over nonce+scopeTag+encodedTarget) || randomPad (0..5B)]` → pure `[0-9A-Za-z]` Base62 (`21–29` chars). Zero fixed prefixes, zero dots, variable length.
   - Unified **Proxy Token Manager (`config.proxyTokens` + `config.defaultProxyTokenId`)**: single source of truth for ALL revocable & time-limited proxy tokens (`{ id, name, token, enabled, expiresAt, maxIps, note }`) across Global Auth (`★ Default`), Subscriptions (`inherit`/`disabled`/`token`), and Quick Convert — no separate Global Proxy Token field or duplicate Subscription Expiry field. Legacy `proxyAuthToken` auto-migrates to `id: '__global__'` (`scopeTag: [0, 0]`) and legacy per-sub `custom` tokens preserve exact `scopeTag` bytes. Supports optional RAM-only **Soft Edge IP Limit** (`maxIps`, 90s sliding window, 0 KV writes).
 - **Universal Config Parser:**
-  - `extractOutboundFromJson` (Sing-box & Xray/V2Ray JSON, single outbound or array) + `parseConfigSource` (raw URIs, whole/per-line Base64, mixed lines, `http/https` subLinks). Strictly filters WebSocket (`ws`) configs and rejects `reality` / non-WS protocols.
+  - `extractOutboundFromJson` (Sing-box JSON, Xray 25.9+/26+ flat & legacy JSON) + `parseConfigSource(rawText, depth, allowedTransports)` (raw URIs, Base64, `http/https` subLinks). Supports `ws`, `httpupgrade`, `xhttp` (`splithttp`), and `grpc` when `domainsMode === 'direct'` (Worker Relay enforces `ws`-only), and captures original `fp`, `alpn`, `allowInsecure`, `ech`, `headers`, `packetEncoding`, `earlyData`, `serviceName`, `mode`, `extra`, and `authority` for **Keep Original** mode.
 - **Address & Variant Engine:**
   - `addressSelector` (IPv4, IPv4 CIDR, IPv6, IPv6 CIDR via `BigInt`, domains).
   - `resolveSubResources` (supports Global or per-subscription Custom `ipPoolMode`, `domainsMode`, `portsMode`; Pages domains excluded from No-TLS).
@@ -98,8 +99,12 @@ Other built-in UI components:
 - **Pure-SVG Offline QR Engine** (`generateQrSvg`, ISO/IEC 18004 Versions 1–40, PNG & SVG download).
 - **Smart `Unsaved Changes` + `Discard`** (`buildComparableSnapshot` compares live DOM + `state` against `savedComparable`; manual reverts clear dirty state automatically).
 - **Unified Confirm Modal** (`confirmDelete` with `danger`/`primary`/`warning` variants; never use native `confirm()`/`prompt()`).
-- **Stacked Modal Scroll Lock** (`openModal`/`closeModal` + `syncBodyScrollLock()`).
-- **Mobile-First & Telegram Mini App UI (`v2.6.0`, Zero-CDN):** 3-mode Theme Switcher (**True Black AMOLED** default / **Midnight Blue** / **Light**), DRY unified interactive card/row hover highlights, Input Sources live search bars (Custom Servers & External Sub Links), confirmation modals for Webhook Set/Remove, translucent Glassmorphic sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, strictly inside `#app-view`, active at `<= 760px` with live badges), animated **Floating Save Bar** (`.floating-save-bar`), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs to prevent iOS WebView auto-zoom, `safe-area-inset` padding, native Zero-CDN Telegram WebView bridge (`tgPostEvent`), and passwordless HMAC-verified Mini App auto-login via `#tgWebAppData`.
+- **Stacked Modal Scroll Lock, Backdrop Click-to-Close & Anti-Auto-Keyboard:** `openModal`/`closeModal` + `syncBodyScrollLock()`, backdrop outside-click closing (guarded against drag-select via `mousedown`) + `Escape` close, and touch-aware `focusDesktopOnly` + `blur()` so mobile/Mini App keyboards never pop up automatically on modal open.
+- **Geist / Linear Design System & Responsive App Shell (`v3.5.0`, Zero-CDN, Emoji-Free UI Chrome):**
+  - **Desktop (`>= 960px`):** Fixed `248px` Left Sidebar (`.desktop-sidebar`) with grouped navigation (`Core`, `Infrastructure`, `System`), crisp monochrome stroke SVG icons, live `tabular-nums` counters, auth status indicator, utility footer (Theme, GitHub, Logout, Update pill), and single-row sticky Top Bar (`58px`).
+  - **Mobile & Telegram Mini App (`< 960px` / `<= 760px`):** Compact sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, strictly inside `#app-view`), mobile-only **Floating Save Bar** (`.floating-save-bar`), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs, `safe-area-inset` padding, native Zero-CDN `tgPostEvent` frame theming, and passwordless HMAC Mini App auto-login.
+  - **Segmented Sub-Tabs (`.seg-tabs`):** 5-subtab `Settings` (`General`, `Proxy Tokens`, `Telegram Bot`, `GeoIP`, `Backups`) and 4-tab `#sub-modal` (`General`, `Routing & Sources` with `CF Domains` directly above `Allowed Transports`, `Bypass & ECH`, `TLS & Headers`).
+  - **3-Mode Theme Switcher:** **True Black Geist** (default) / **Midnight Linear** / **Zinc Light**, plus declarative `CFG_STR_FIELDS` / `CFG_BOOL_FIELDS` binding tables in `src/ui/app.js` and shared `tgBuildToggleRows` in `src/telegram*.js`.
 
 ---
 

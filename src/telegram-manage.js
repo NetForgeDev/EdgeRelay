@@ -200,21 +200,37 @@ function tgBuildSubLinksView(config, page = 0) {
     };
 }
 
-function tgBuildSubLinkDetail(config, idx) {
+function tgFormatBytes(bytes) {
+    const b = Number(bytes) || 0;
+    if (b <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
+    return (b / Math.pow(1024, i)).toFixed(i >= 3 ? 2 : 1).replace(/\.0+$/, '') + ' ' + units[i];
+}
+
+function tgBuildSubLinkDetail(config, idx, meta = null) {
     const urlStr = (config.defaultSublink || [])[idx];
     if (!urlStr) return tgBuildSubLinksView(config, 0);
     const label = (config.sublinkNames || {})[urlStr] || '';
     const dedupeOn = config.sublinkDedupe?.[urlStr] !== false;
     const page = Math.floor(idx / TG_PAGE_SIZE);
+    let infoLines = '';
+    const ui = meta?.userinfo;
+    if (ui) {
+        const used = (ui.upload || 0) + (ui.download || 0);
+        if (ui.total > 0) infoLines += `Traffic: <b>${tgFormatBytes(used)} / ${tgFormatBytes(ui.total)}</b>\n`;
+        else if (used > 0) infoLines += `Used Traffic: <b>${tgFormatBytes(used)}</b>\n`;
+        if (ui.expire > 0) infoLines += `Expiry: <b>${tgFormatExpiryShort(ui.expire * 1000)}</b>\n`;
+    }
     return {
         text:
             `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
             `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n` +
-            `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n\n` +
-            `URL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
+            `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n` +
+            infoLines + `\nURL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
         kb: {
             inline_keyboard: [
-                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Name', callback_data: `sl_det:${idx}` }],
+                [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Info', callback_data: `sl_det:${idx}` }],
                 [{ text: `🧹 Dedupe: ${dedupeOn ? 'ON' : 'OFF'}`, callback_data: `sl_dedup:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
                 [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
             ]
@@ -341,27 +357,14 @@ function tgBuildDomainListView(config, kind, page = 0) {
 }
 
 function tgBuildPortsView(config) {
-    const tlsSet = new Set(config.portListTLS || []);
-    const noTlsSet = new Set(config.portListNoTLS || []);
-    const rows = [[{ text: '── TLS Ports ──', callback_data: 'noop' }]];
-    for (let i = 0; i < ALL_TLS_PORTS.length; i += 3) {
-        rows.push(ALL_TLS_PORTS.slice(i, i + 3).map(p => ({
-            text: `${tlsSet.has(p) ? '✅' : '⬜'} ${p}`,
-            callback_data: `pt:t:${p}`
-        })));
-    }
-    rows.push([{ text: '── No-TLS Ports ──', callback_data: 'noop' }]);
-    for (let i = 0; i < ALL_NOTLS_PORTS.length; i += 3) {
-        rows.push(ALL_NOTLS_PORTS.slice(i, i + 3).map(p => ({
-            text: `${noTlsSet.has(p) ? '✅' : '⬜'} ${p}`,
-            callback_data: `pt:n:${p}`
-        })));
-    }
-    rows.push([{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]);
-    return {
-        text: '<b>🔌 Global Ports</b>\nTap any port to toggle it on/off:',
-        kb: { inline_keyboard: rows }
-    };
+    const rows = [
+        [{ text: '── TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_TLS_PORTS.map(p => [p, String(p)]), new Set(config.portListTLS || []), 'pt:t:', 3),
+        [{ text: '── No-TLS Ports ──', callback_data: 'noop' }],
+        ...tgBuildToggleRows(ALL_NOTLS_PORTS.map(p => [p, String(p)]), new Set(config.portListNoTLS || []), 'pt:n:', 3),
+        [{ text: '« Network', callback_data: 'net' }, { text: '🏠 Menu', callback_data: 'menu' }]
+    ];
+    return { text: '<b>🔌 Global Ports</b>\nTap any port to toggle it on/off:', kb: { inline_keyboard: rows } };
 }
 
 async function handleManageCallback(cb, env, ctx, config) {
@@ -520,7 +523,10 @@ async function handleManageCallback(cb, env, ctx, config) {
         return true;
     }
     if (data.startsWith('sl_v:')) {
-        const v = tgBuildSubLinkDetail(config, parseInt(data.slice(5), 10));
+        const idx = parseInt(data.slice(5), 10);
+        const urlStr = (config.defaultSublink || [])[idx] || '';
+        const metaMap = urlStr ? await readSubMetaMap(env) : {};
+        const v = tgBuildSubLinkDetail(config, idx, metaMap[urlStr] || null);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         await tgAnswer(token, cb.id);
         return true;
@@ -542,15 +548,16 @@ async function handleManageCallback(cb, env, ctx, config) {
         const idx = parseInt(data.slice(7), 10);
         const urlStr = (config.defaultSublink || [])[idx];
         if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
-        await tgAnswer(token, cb.id, 'Detecting subscription name...');
-        const found = await detectSubLinkTitle(urlStr, env, ctx);
-        if (found) {
+        await tgAnswer(token, cb.id, 'Fetching title & traffic info...');
+        const meta = await detectSubLinkMeta(urlStr, env, ctx, true);
+        if (meta.name) {
             if (!config.sublinkNames || typeof config.sublinkNames !== 'object') config.sublinkNames = {};
-            config.sublinkNames[urlStr] = found;
+            config.sublinkNames[urlStr] = meta.name;
             config = await saveConfig(env, config);
         }
-        const v = tgBuildSubLinkDetail(config, idx);
-        await tgEdit(token, chatId, msgId, (found ? `✅ Detected: <b>${tgEscapeHtml(found)}</b>\n\n` : 'ℹ️ No title header found.\n\n') + v.text, v.kb);
+        const v = tgBuildSubLinkDetail(config, idx, meta);
+        const note = (meta.name || meta.userinfo) ? '✅ Updated subscription info!\n\n' : 'ℹ️ No title or traffic headers found.\n\n';
+        await tgEdit(token, chatId, msgId, note + v.text, v.kb);
         return true;
     }
     if (data === 'sl_add' || data.startsWith('sl_ren:')) {

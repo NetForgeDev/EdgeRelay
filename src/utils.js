@@ -337,20 +337,66 @@ function extractSubTitleFromHeaders(urlStr, headers = null) {
     return '';
 }
 
-async function detectSubLinkTitle(urlStr, env = null, ctx = null) {
+function parseSubscriptionUserinfo(headerVal) {
+    const raw = cleanStr(headerVal);
+    if (!raw) return null;
+    const out = { upload: 0, download: 0, total: 0, expire: 0 };
+    let found = false;
+    raw.split(';').forEach(part => {
+        const [k, v] = part.split('=').map(x => cleanStr(x).toLowerCase());
+        const num = parseFloat(v);
+        if (k in out && !isNaN(num) && num >= 0) {
+            out[k] = Math.floor(num);
+            found = true;
+        }
+    });
+    if (!found || (out.upload === 0 && out.download === 0 && out.total === 0 && out.expire === 0)) return null;
+    return out;
+}
+
+async function readSubMetaMap(env) {
+    if (!env?.KV) return {};
+    try {
+        const raw = await env.KV.get('sub_meta_map');
+        const map = raw ? JSON.parse(raw) : {};
+        return (map && typeof map === 'object' && !Array.isArray(map)) ? map : {};
+    } catch { return {}; }
+}
+
+async function saveSubMetaEntries(env, updates) {
+    if (!env?.KV || !updates || !Object.keys(updates).length) return;
+    const now = Date.now();
+    const TTL = 24 * 60 * 60 * 1000;
+    const map = await readSubMetaMap(env);
+    for (const [u, rec] of Object.entries(updates)) {
+        if (u && rec) map[u] = { ...rec, ts: now };
+    }
+    const entries = Object.entries(map).filter(([, v]) => v && (now - (v.ts || 0) < TTL));
+    entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+    await env.KV.put('sub_meta_map', JSON.stringify(Object.fromEntries(entries.slice(0, 100))));
+}
+
+async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true) {
     const cleanUrl = cleanStr(urlStr);
-    if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return '';
+    if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return { name: '', userinfo: null };
     const hashName = extractSubTitleFromHeaders(cleanUrl, null);
-    if (hashName) return hashName;
+    if (hashName && !fetchUserinfo) return { name: hashName, userinfo: null };
     try {
         const resp = await fetchWithTimeout(cleanUrl, 3000);
-        if (!resp.ok) return '';
-        const detected = extractSubTitleFromHeaders(cleanUrl, resp.headers);
+        if (!resp.ok) return { name: hashName, userinfo: null };
+        const name = hashName || extractSubTitleFromHeaders(cleanUrl, resp.headers);
+        const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
         if (env?.KV && ctx) {
             const cacheKey = `sub_cache:${Base64.encode(cleanUrl)}`;
             const body = await resp.text().catch(() => '');
             if (body) ctx.waitUntil(env.KV.put(cacheKey, body, { expirationTtl: 900 }));
+            if (userinfo || name) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
         }
-        return detected;
-    } catch { return ''; }
+        return { name, userinfo };
+    } catch { return { name: hashName, userinfo: null }; }
+}
+
+async function detectSubLinkTitle(urlStr, env = null, ctx = null) {
+    const res = await detectSubLinkMeta(urlStr, env, ctx, true);
+    return res.name || '';
 }
