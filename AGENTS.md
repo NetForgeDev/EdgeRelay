@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.5.1)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.6.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -104,7 +104,7 @@ Other built-in UI components:
   - **Desktop (`>= 960px`):** Fixed `248px` Left Sidebar (`.desktop-sidebar`) with grouped navigation (`Core`, `Infrastructure`, `System`), crisp monochrome stroke SVG icons, live `tabular-nums` counters, auth status indicator, utility footer (Theme, GitHub, Logout, Update pill), and single-row sticky Top Bar (`58px`).
   - **Mobile & Telegram Mini App (`< 960px`):** Compact sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, strictly inside `#app-view`, active at `< 960px`; legacy `.tabs-bar` removed), mobile-only **Floating Save Bar** (`.floating-save-bar`), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs, `safe-area-inset` padding, native Zero-CDN `tgPostEvent` frame theming, and passwordless HMAC Mini App auto-login.
   - **Segmented Sub-Tabs (`.seg-tabs`):** 5-subtab `Settings` (`General`, `Proxy Tokens`, `Telegram Bot`, `GeoIP`, `Backups`) and 4-tab `#sub-modal` (`General`, `Routing & Sources` with `CF Domains` directly above `Allowed Transports`, `Bypass & ECH`, `TLS & Headers`).
-  - **3-Mode Theme Switcher:** **True Black Geist** (default) / **Midnight Linear** / **Zinc Light**, plus declarative `CFG_STR_FIELDS` / `CFG_BOOL_FIELDS` binding tables in `src/ui/app.js` and shared `tgBuildToggleRows` in `src/telegram*.js`.
+  - **3-Mode Theme Switcher & DRY Architecture:** **True Black Geist** (default) / **Midnight Linear** / **Zinc Light**, explicit 3-mode `EarlyData Length` & `EarlyData Header Name` (`Omit / Remove` stripping `?ed=` from `path`, `Keep Original Server`, `Custom`), declarative `CFG_STR_FIELDS` / `CFG_BOOL_FIELDS` + unified `api.json`/`api.withBtn` in `src/ui/app.js`, and composition-based `createTgCtx` + `tgBuildToggleRows` across `src/telegram*.js`.
 
 ---
 

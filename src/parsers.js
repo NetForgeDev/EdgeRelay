@@ -5,6 +5,13 @@ function normalizeTransportType(raw) {
     return '';
 }
 
+function extractEdFromPath(pathStr) {
+    const s = cleanStr(pathStr);
+    const qIdx = s.indexOf('?');
+    if (qIdx === -1) return '';
+    return cleanStr(new URLSearchParams(s.slice(qIdx + 1)).get('ed'));
+}
+
 function parsePipeHeaders(raw) {
     const h = {};
     const parts = cleanStr(raw).split('|');
@@ -54,6 +61,7 @@ function decodeUriConfig(conf) {
     }
     result.transport = normalizeTransportType(result.type);
     result.address = result.add;
+    if (!result.earlyDataLength && result.path) result.earlyDataLength = extractEdFromPath(result.path);
     return cleanParsedServer(result);
 }
 
@@ -175,6 +183,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                         parsed.transport = normalizeTransportType(parsed.net);
                         if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                         if (parsed.headers && typeof parsed.headers === 'object') parsed.origHeaders = parsed.headers;
+                        if (!parsed.earlyDataLength && parsed.path) parsed.earlyDataLength = extractEdFromPath(parsed.path);
                     } else {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;

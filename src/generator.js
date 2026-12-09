@@ -307,6 +307,16 @@ function toStandardUri(v) {
     return '';
 }
 
+function stripEdFromPath(pathStr) {
+    const qIdx = pathStr.indexOf('?');
+    if (qIdx === -1) return pathStr;
+    const base = pathStr.slice(0, qIdx);
+    const params = new URLSearchParams(pathStr.slice(qIdx + 1));
+    params.delete('ed');
+    const rest = params.toString();
+    return rest ? `${base}?${rest}` : (base || '/');
+}
+
 async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
     const variants = [];
     const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
@@ -324,8 +334,15 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const origPort = parseInt(parsedServer.port, 10) || (origTls ? 443 : 80);
     const origHost = cleanStr(parsedServer.host);
     const origSni = cleanStr(parsedServer.sni) || origHost || origServer;
+    const edLenRaw = cleanStr(sub.earlyDataLength);
+    const edNameRaw = cleanStr(sub.earlyDataName);
+    const wantOrigEdLen = edLenRaw.toLowerCase() === 'original';
+    const effEdLen = wantOrigEdLen ? cleanStr(parsedServer.earlyDataLength) : (edLenRaw.toLowerCase() === 'none' ? '' : edLenRaw);
+    const effEdName = edNameRaw.toLowerCase() === 'original' ? cleanStr(parsedServer.earlyDataName) : (edNameRaw.toLowerCase() === 'none' ? '' : edNameRaw);
+
     const origPathRaw = cleanStr(parsedServer.path);
-    const origPath = origPathRaw ? (origPathRaw.startsWith('/') ? origPathRaw : '/' + origPathRaw) : '/';
+    const origPathNorm = origPathRaw ? (origPathRaw.startsWith('/') ? origPathRaw : '/' + origPathRaw) : '/';
+    const origPath = wantOrigEdLen ? origPathNorm : stripEdFromPath(origPathNorm);
 
     let finalPath = origPath;
     if (!isDirectDomain) {
@@ -377,9 +394,8 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     };
 
     const effInsecure = sub.allowInsecure === 'original' ? !!parsedServer.allowInsecure : !!sub.allowInsecure;
-    const effPacketEnc = sub.packetEncoding === 'original' ? cleanStr(parsedServer.packetEncoding) : sub.packetEncoding;
-    const effEdLen = sub.earlyDataLength === 'original' ? cleanStr(parsedServer.earlyDataLength) : sub.earlyDataLength;
-    const effEdName = sub.earlyDataName === 'original' ? cleanStr(parsedServer.earlyDataName) : sub.earlyDataName;
+    const pktRaw = cleanStr(sub.packetEncoding);
+    const effPacketEnc = pktRaw.toLowerCase() === 'original' ? cleanStr(parsedServer.packetEncoding) : (pktRaw.toLowerCase() === 'none' ? '' : pktRaw);
     const origEchSplit = (sub.echKeepOriginal && parsedServer.ech) ? splitEchInput(parsedServer.ech, '') : null;
     const effEchDom = origEchSplit ? origEchSplit.domain : sub.echConfig;
     const effEchDns = origEchSplit ? origEchSplit.dns : sub.echDns;

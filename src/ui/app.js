@@ -348,6 +348,27 @@ function copyText(txt) {
     navigator.clipboard.writeText(txt).then(() => toast('Copied to clipboard!')).catch(() => toast('Copy failed', 'error'));
 }
 
+const api = {
+    async json(path, body = null, method = 'POST') {
+        const init = { method };
+        if (body !== null) {
+            init.headers = { 'Content-Type': 'application/json' };
+            init.body = JSON.stringify(body);
+        }
+        const res = await fetch(ADMIN_PATH + path, init);
+        if (!res.ok) throw new Error((await res.text().catch(() => '')) || ('HTTP ' + res.status));
+        return res.json();
+    },
+    async withBtn(btn, busyText, fn) {
+        if (!btn) return fn();
+        const prev = btn.textContent;
+        btn.disabled = true;
+        if (busyText !== null) btn.textContent = busyText;
+        try { return await fn(); }
+        finally { btn.disabled = false; btn.textContent = prev; }
+    }
+};
+
 function tgPostEvent(eventType, eventData) {
     try {
         const serialized = eventData === undefined ? '' : JSON.stringify(eventData);
@@ -1412,30 +1433,16 @@ window.detectSublinkNameInModal = async () => {
         document.getElementById('sln-name').value = hashTitle;
         return toast('Detected name from URL: ' + hashTitle);
     }
-    const btn = document.getElementById('sln-detect-btn');
-    btn.disabled = true; btn.textContent = '...';
-    try {
-        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ urls: [url] })
-        });
-        const data = await res.json();
-        if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
-        const found = data.names?.[url] || '';
-        if (found) {
-            document.getElementById('sln-name').value = found;
-            toast('Detected name: ' + found);
-        } else if (data.meta?.[url]?.userinfo) {
-            toast('Updated traffic/expiry info (no title header found)', 'info');
-        } else {
-            toast('No subscription title or traffic header found', 'info');
-        }
-    } catch (e) {
-        toast('Detect failed: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = 'Detect';
-    }
+    await api.withBtn(document.getElementById('sln-detect-btn'), '...', async () => {
+        try {
+            const data = await api.json('/sublink-meta', { urls: [url] });
+            if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
+            const found = data.names?.[url] || '';
+            if (found) { document.getElementById('sln-name').value = found; toast('Detected name: ' + found); }
+            else if (data.meta?.[url]?.userinfo) toast('Updated traffic/expiry info (no title header found)', 'info');
+            else toast('No subscription title or traffic header found', 'info');
+        } catch (e) { toast('Detect failed: ' + e.message, 'error'); }
+    });
 };
 
 window.saveSublinkNameModal = () => {
@@ -1554,13 +1561,9 @@ window.resetGeoProviders = async () => {
 };
 
 window.clearGeoCache = async () => {
-    const ok = await confirmDelete('Clear GeoIP Cache', 'Clear all cached IP/Domain country lookups (7-day KV cache)?', 'KV Key: geo_cache_map', 'Clear Cache', 'primary');
-    if (!ok) return;
-    try {
-        const res = await fetch(ADMIN_PATH + '/clear-geo-cache', { method: 'POST' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        toast('GeoIP cache cleared');
-    } catch (e) { toast('Clear cache failed: ' + e.message, 'error'); }
+    if (!(await confirmDelete('Clear GeoIP Cache', 'Clear all cached IP/Domain country lookups (7-day KV cache)?', 'KV Key: geo_cache_map', 'Clear Cache', 'primary'))) return;
+    try { await api.json('/clear-geo-cache'); toast('GeoIP cache cleared'); }
+    catch (e) { toast('Clear cache failed: ' + e.message, 'error'); }
 };
 
 function syncGeoProviderModal() {
@@ -1610,52 +1613,34 @@ window.saveGeoProviderModal = () => {
     closeModal('geo-provider-modal');
 };
 
-async function runGeoProviderTest(provider, target) {
-    const res = await fetch(ADMIN_PATH + '/geo-test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, target })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
-}
+const runGeoProviderTest = (provider, target) => api.json('/geo-test', { provider, target });
 
 window.testGeoProviderInModal = async () => {
     const p = collectGeoProviderFromModal();
     if (!p.url) return toast('Enter an API URL Template first', 'error');
     const target = document.getElementById('gp-test-target').value.trim() || '8.8.8.8';
-    const btn = document.getElementById('gp-test-btn');
     const out = document.getElementById('gp-test-result');
-    btn.disabled = true; btn.textContent = 'Testing...';
     out.textContent = 'Querying provider...';
-    try {
-        const d = await runGeoProviderTest(p, target);
-        if (d.ok && d.result) {
-            out.innerHTML = '<span class="badge badge-success">Success (' + d.ms + ' ms)</span> <span class="mono">' + escapeHtml((d.result.flag ? d.result.flag + ' ' : '') + d.result.countryName + ' (' + d.result.countryCode + ') · IP: ' + (d.result.ip || d.resolvedIp)) + '</span>';
-        } else {
-            out.innerHTML = '<span class="badge badge-danger">Failed (' + d.ms + ' ms)</span> <span>Could not parse valid country_code from response.</span>';
-        }
-    } catch (e) {
-        out.innerHTML = '<span class="badge badge-danger">Error</span> <span>' + escapeHtml(e.message) + '</span>';
-    } finally {
-        btn.disabled = false; btn.textContent = 'Test';
-    }
+    await api.withBtn(document.getElementById('gp-test-btn'), 'Testing...', async () => {
+        try {
+            const d = await runGeoProviderTest(p, target);
+            out.innerHTML = (d.ok && d.result)
+                ? '<span class="badge badge-success">Success (' + d.ms + ' ms)</span> <span class="mono">' + escapeHtml((d.result.flag ? d.result.flag + ' ' : '') + d.result.countryName + ' (' + d.result.countryCode + ') · IP: ' + (d.result.ip || d.resolvedIp)) + '</span>'
+                : '<span class="badge badge-danger">Failed (' + d.ms + ' ms)</span> <span>Could not parse valid country_code from response.</span>';
+        } catch (e) { out.innerHTML = '<span class="badge badge-danger">Error</span> <span>' + escapeHtml(e.message) + '</span>'; }
+    });
 };
 
 window.testGeoProviderFromList = async (idx, btn) => {
     const p = state.geoProviders[idx];
     if (!p) return;
-    const prev = btn.textContent;
-    btn.disabled = true; btn.textContent = '...';
-    try {
-        const d = await runGeoProviderTest(p, '8.8.8.8');
-        if (d.ok && d.result) toast(p.name + ': ' + (d.result.flag || '') + ' ' + d.result.countryCode + ' (' + d.ms + ' ms)');
-        else toast(p.name + ' failed to return valid GeoIP data (' + d.ms + ' ms)', 'error');
-    } catch (e) {
-        toast('Test error: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = prev;
-    }
+    await api.withBtn(btn, '...', async () => {
+        try {
+            const d = await runGeoProviderTest(p, '8.8.8.8');
+            if (d.ok && d.result) toast(p.name + ': ' + (d.result.flag || '') + ' ' + d.result.countryCode + ' (' + d.ms + ' ms)');
+            else toast(p.name + ' failed to return valid GeoIP data (' + d.ms + ' ms)', 'error');
+        } catch (e) { toast('Test error: ' + e.message, 'error'); }
+    });
 };
 
 function openGeoModal(title, host, geo, customIdx = -1) {
@@ -1823,40 +1808,27 @@ window.openServerModal = (idx) => {
 window.detectGeoInServerModal = async () => {
     const addr = document.getElementById('srv-address').value.trim();
     if (!addr) return toast('Enter Server Address first', 'error');
-    const btn = document.getElementById('srv-geo-btn');
     const info = document.getElementById('srv-geo-info');
-    const prev = btn.textContent;
-    btn.disabled = true; btn.textContent = '...';
-    try {
-        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts: [addr], draftProviders: state?.geoProviders })
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        mergeGeoCache(data.results);
-        const geo = data.results?.[addr.replace(/[\[\]]/g, '')] || null;
-        if (!geo?.countryCode) {
-            info.textContent = 'Could not resolve country for ' + addr;
+    await api.withBtn(document.getElementById('srv-geo-btn'), '...', async () => {
+        try {
+            const data = await api.json('/geo-lookup', { hosts: [addr], draftProviders: state?.geoProviders });
+            mergeGeoCache(data.results);
+            const geo = data.results?.[addr.replace(/[\[\]]/g, '')] || null;
+            if (!geo?.countryCode) {
+                info.textContent = 'Could not resolve country for ' + addr;
+                info.classList.remove('hidden');
+                return toast('Could not resolve country', 'info');
+            }
+            info.textContent = (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')' + (geo.ip ? ' · IP: ' + geo.ip : '');
             info.classList.remove('hidden');
-            return toast('Could not resolve country', 'info');
-        }
-        info.textContent = (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')' + (geo.ip ? ' · IP: ' + geo.ip : '');
-        info.classList.remove('hidden');
-        if (geo.flag) {
-            const nameInp = document.getElementById('srv-name');
-            const cur = nameInp.value.trim();
-            const cp = cur.codePointAt(0) || 0;
-            const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') : cur;
-            nameInp.value = geo.flag + (cleaned ? ' ' + cleaned : '');
-            toast('Added ' + geo.flag + ' (' + (geo.countryName || geo.countryCode) + ')');
-        }
-    } catch (e) {
-        toast('GeoIP error: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = prev;
-    }
+            if (geo.flag) {
+                const nameInp = document.getElementById('srv-name'), cur = nameInp.value.trim(), cp = cur.codePointAt(0) || 0;
+                const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') : cur;
+                nameInp.value = geo.flag + (cleaned ? ' ' + cleaned : '');
+                toast('Added ' + geo.flag + ' (' + (geo.countryName || geo.countryCode) + ')');
+            }
+        } catch (e) { toast('GeoIP error: ' + e.message, 'error'); }
+    });
 };
 
 window.saveServerModal = () => {
@@ -2087,6 +2059,8 @@ function syncSubModalVisibility() {
     document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
     document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
+    document.getElementById('sm-earlyDataLength').classList.toggle('hidden', document.getElementById('sm-earlyDataLengthMode').value !== 'custom');
+    document.getElementById('sm-earlyDataName').classList.toggle('hidden', document.getElementById('sm-earlyDataNameMode').value !== 'custom');
     document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-headersMode').value !== 'custom');
 
     const directDom = document.getElementById('sm-domainsMode').value === 'direct';
@@ -2272,6 +2246,8 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-earlyDataLengthMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-earlyDataNameMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-headersMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
@@ -2343,6 +2319,15 @@ window.openSubModal = (idx = -1) => {
     document.querySelectorAll('#sm-allowedTransports input').forEach(c => { c.checked = trList.includes(c.value); });
     document.getElementById('sm-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
     document.getElementById('sm-headersMode').value = sub.headersMode || (sub.randomizeHeaders !== false ? 'random' : (sub.headerKey ? 'custom' : 'none'));
+    const loadEdMode = (modeId, valId, rawVal) => {
+        const v = cleanStr(rawVal);
+        const low = v.toLowerCase();
+        const mode = (!v || low === 'none') ? 'none' : (low === 'original' ? 'original' : 'custom');
+        document.getElementById(modeId).value = mode;
+        document.getElementById(valId).value = mode === 'custom' ? v : '';
+    };
+    loadEdMode('sm-earlyDataLengthMode', 'sm-earlyDataLength', sub.earlyDataLength);
+    loadEdMode('sm-earlyDataNameMode', 'sm-earlyDataName', sub.earlyDataName);
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
@@ -2389,6 +2374,12 @@ function collectSubFromModal() {
     const rawIns = document.getElementById('sm-allowInsecure').value;
     out.allowInsecure = rawIns === 'original' ? 'original' : (rawIns === 'true');
     out.randomizeHeaders = out.headersMode === 'random';
+    const readEdVal = (modeId, valId) => {
+        const m = document.getElementById(modeId).value;
+        return m === 'none' ? '' : (m === 'original' ? 'original' : document.getElementById(valId).value.trim());
+    };
+    out.earlyDataLength = readEdVal('sm-earlyDataLengthMode', 'sm-earlyDataLength');
+    out.earlyDataName = readEdVal('sm-earlyDataNameMode', 'sm-earlyDataName');
     if (!out.allowedTransports.length) out.allowedTransports = ['ws'];
     SUB_POOL_KEYS.forEach(k => {
         out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
@@ -3461,46 +3452,26 @@ function renderBackups(list) {
 window.createKvSnapshot = async () => {
     syncNetworkAndSettingsToState();
     const nameInp = document.getElementById('backup-name-input');
-    const btn = document.getElementById('create-snapshot-btn');
-    btn.disabled = true; btn.textContent = 'Saving...';
-    try {
-        const res = await fetch(ADMIN_PATH + '/backups', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: nameInp.value.trim(), draftConfig: state })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        nameInp.value = '';
-        toast('Snapshot saved to Cloudflare KV');
-        await loadBackups();
-    } catch (e) {
-        toast('Snapshot failed: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = '+ Save Snapshot';
-    }
+    await api.withBtn(document.getElementById('create-snapshot-btn'), 'Saving...', async () => {
+        try {
+            await api.json('/backups', { name: nameInp.value.trim(), draftConfig: state });
+            nameInp.value = '';
+            toast('Snapshot saved to Cloudflare KV');
+            await loadBackups();
+        } catch (e) { toast('Snapshot failed: ' + e.message, 'error'); }
+    });
 };
 
 window.restoreKvSnapshot = async (id, name) => {
-    const ok = await confirmDelete('Restore Snapshot', 'This will overwrite your current configuration and save immediately.', name || id, 'Restore', 'primary');
-    if (!ok) return;
+    if (!(await confirmDelete('Restore Snapshot', 'This will overwrite your current configuration and save immediately.', name || id, 'Restore', 'primary'))) return;
     try {
-        const res = await fetch(ADMIN_PATH + '/backups/restore', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const data = await api.json('/backups/restore', { id });
         state = data.config;
         savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
         applyStateToUi();
         toast('Configuration restored from snapshot!');
-        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
-            setTimeout(() => { location.pathname = data.adminPath; }, 900);
-        }
-    } catch (e) {
-        toast('Restore failed: ' + e.message, 'error');
-    }
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) setTimeout(() => { location.pathname = data.adminPath; }, 900);
+    } catch (e) { toast('Restore failed: ' + e.message, 'error'); }
 };
 
 window.downloadKvSnapshot = async (id, name) => {
@@ -3520,16 +3491,9 @@ window.downloadKvSnapshot = async (id, name) => {
 };
 
 window.deleteKvSnapshot = async (id, name) => {
-    const ok = await confirmDelete('Delete KV Snapshot', 'Permanently delete this stored snapshot?', name || id);
-    if (!ok) return;
-    try {
-        const res = await fetch(ADMIN_PATH + '/backups?id=' + encodeURIComponent(id), { method: 'DELETE' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        toast('Snapshot deleted');
-        await loadBackups();
-    } catch (e) {
-        toast('Delete failed: ' + e.message, 'error');
-    }
+    if (!(await confirmDelete('Delete KV Snapshot', 'Permanently delete this stored snapshot?', name || id))) return;
+    try { await api.json('/backups?id=' + encodeURIComponent(id), null, 'DELETE'); toast('Snapshot deleted'); await loadBackups(); }
+    catch (e) { toast('Delete failed: ' + e.message, 'error'); }
 };
 
 window.exportBackupFile = () => {
@@ -3583,22 +3547,9 @@ document.getElementById('backup-file-input').addEventListener('change', async (e
 });
 
 document.getElementById('clear-cache-btn').onclick = async () => {
-    const ok = await confirmDelete(
-        'Clear Subscription Cache',
-        'All cached external subscription responses will be cleared and fetched fresh on the next request.',
-        'KV Cache Prefix: sub_cache:*',
-        'Clear Cache',
-        'primary'
-    );
-    if (!ok) return;
-    try {
-        const res = await fetch(ADMIN_PATH + '/clear-cache', { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Error');
-        toast('Cleared ' + data.cleared + ' cached subscription(s)');
-    } catch (e) {
-        toast('Error clearing cache: ' + e.message, 'error');
-    }
+    if (!(await confirmDelete('Clear Subscription Cache', 'All cached external subscription responses will be cleared and fetched fresh on the next request.', 'KV Cache Prefix: sub_cache:*', 'Clear Cache', 'primary'))) return;
+    try { const data = await api.json('/clear-cache'); toast('Cleared ' + data.cleared + ' cached subscription(s)'); }
+    catch (e) { toast('Error clearing cache: ' + e.message, 'error'); }
 };
 
 function showLogin() {

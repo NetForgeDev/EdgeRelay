@@ -1211,11 +1211,21 @@
                         </div>
                         <div class="field">
                             <label class="field-label">EarlyData Length</label>
-                            <input type="text" id="sm-earlyDataLength" class="mono" placeholder="2560 or original">
+                            <select id="sm-earlyDataLengthMode">
+                                <option value="none">Omit / Remove (Do not include)</option>
+                                <option value="original">Keep Original Server</option>
+                                <option value="custom">Custom value...</option>
+                            </select>
+                            <input type="text" id="sm-earlyDataLength" class="mono hidden" style="margin-top:5px;" placeholder="e.g. 2560">
                         </div>
                         <div class="field" style="grid-column: 1 / -1;">
                             <label class="field-label">EarlyData Header Name</label>
-                            <input type="text" id="sm-earlyDataName" class="mono" placeholder="Sec-WebSocket-Protocol or original">
+                            <select id="sm-earlyDataNameMode">
+                                <option value="none">Omit / Remove (Do not include)</option>
+                                <option value="original">Keep Original Server</option>
+                                <option value="custom">Custom value...</option>
+                            </select>
+                            <input type="text" id="sm-earlyDataName" class="mono hidden" style="margin-top:5px;" placeholder="e.g. Sec-WebSocket-Protocol">
                         </div>
                     </div>
                     <div style="margin: 10px 0 6px;">

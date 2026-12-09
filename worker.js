@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.5.1';
+const APP_VERSION = 'v3.6.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -1171,6 +1171,13 @@ function normalizeTransportType(raw) {
     return '';
 }
 
+function extractEdFromPath(pathStr) {
+    const s = cleanStr(pathStr);
+    const qIdx = s.indexOf('?');
+    if (qIdx === -1) return '';
+    return cleanStr(new URLSearchParams(s.slice(qIdx + 1)).get('ed'));
+}
+
 function parsePipeHeaders(raw) {
     const h = {};
     const parts = cleanStr(raw).split('|');
@@ -1220,6 +1227,7 @@ function decodeUriConfig(conf) {
     }
     result.transport = normalizeTransportType(result.type);
     result.address = result.add;
+    if (!result.earlyDataLength && result.path) result.earlyDataLength = extractEdFromPath(result.path);
     return cleanParsedServer(result);
 }
 
@@ -1341,6 +1349,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                         parsed.transport = normalizeTransportType(parsed.net);
                         if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                         if (parsed.headers && typeof parsed.headers === 'object') parsed.origHeaders = parsed.headers;
+                        if (!parsed.earlyDataLength && parsed.path) parsed.earlyDataLength = extractEdFromPath(parsed.path);
                     } else {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
@@ -1954,6 +1963,16 @@ function toStandardUri(v) {
     return '';
 }
 
+function stripEdFromPath(pathStr) {
+    const qIdx = pathStr.indexOf('?');
+    if (qIdx === -1) return pathStr;
+    const base = pathStr.slice(0, qIdx);
+    const params = new URLSearchParams(pathStr.slice(qIdx + 1));
+    params.delete('ed');
+    const rest = params.toString();
+    return rest ? `${base}?${rest}` : (base || '/');
+}
+
 async function generateServerVariants(parsedServer, serverType, sub, ipv4List, ipv6List, domainList, config, prefix, urlHostname, fnfCsValue, fnfFmValue) {
     const variants = [];
     const baseName = (serverType === 'vmess' ? parsedServer.ps : parsedServer.name || parsedServer.password).trim();
@@ -1971,8 +1990,15 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const origPort = parseInt(parsedServer.port, 10) || (origTls ? 443 : 80);
     const origHost = cleanStr(parsedServer.host);
     const origSni = cleanStr(parsedServer.sni) || origHost || origServer;
+    const edLenRaw = cleanStr(sub.earlyDataLength);
+    const edNameRaw = cleanStr(sub.earlyDataName);
+    const wantOrigEdLen = edLenRaw.toLowerCase() === 'original';
+    const effEdLen = wantOrigEdLen ? cleanStr(parsedServer.earlyDataLength) : (edLenRaw.toLowerCase() === 'none' ? '' : edLenRaw);
+    const effEdName = edNameRaw.toLowerCase() === 'original' ? cleanStr(parsedServer.earlyDataName) : (edNameRaw.toLowerCase() === 'none' ? '' : edNameRaw);
+
     const origPathRaw = cleanStr(parsedServer.path);
-    const origPath = origPathRaw ? (origPathRaw.startsWith('/') ? origPathRaw : '/' + origPathRaw) : '/';
+    const origPathNorm = origPathRaw ? (origPathRaw.startsWith('/') ? origPathRaw : '/' + origPathRaw) : '/';
+    const origPath = wantOrigEdLen ? origPathNorm : stripEdFromPath(origPathNorm);
 
     let finalPath = origPath;
     if (!isDirectDomain) {
@@ -2024,9 +2050,8 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     };
 
     const effInsecure = sub.allowInsecure === 'original' ? !!parsedServer.allowInsecure : !!sub.allowInsecure;
-    const effPacketEnc = sub.packetEncoding === 'original' ? cleanStr(parsedServer.packetEncoding) : sub.packetEncoding;
-    const effEdLen = sub.earlyDataLength === 'original' ? cleanStr(parsedServer.earlyDataLength) : sub.earlyDataLength;
-    const effEdName = sub.earlyDataName === 'original' ? cleanStr(parsedServer.earlyDataName) : sub.earlyDataName;
+    const pktRaw = cleanStr(sub.packetEncoding);
+    const effPacketEnc = pktRaw.toLowerCase() === 'original' ? cleanStr(parsedServer.packetEncoding) : (pktRaw.toLowerCase() === 'none' ? '' : pktRaw);
     const origEchSplit = (sub.echKeepOriginal && parsedServer.ech) ? splitEchInput(parsedServer.ech, '') : null;
     const effEchDom = origEchSplit ? origEchSplit.domain : sub.echConfig;
     const effEchDns = origEchSplit ? origEchSplit.dns : sub.echDns;
@@ -2810,6 +2835,31 @@ async function tgClearPromptMode(env, chatId) {
     }
 }
 
+function createTgCtx(cb, env, config) {
+    const token = config.telegramBotToken;
+    const chatId = String(cb.message?.chat?.id || '');
+    const msgId = cb.message?.message_id;
+    return {
+        token, chatId, msgId, cbId: cb.id,
+        send: (txt, kb = null) => tgSend(token, chatId, txt, kb),
+        async done(txt = '', alert = false) { await tgAnswer(token, cb.id, txt, alert); return true; },
+        async show(view, txt = '', alert = false) {
+            await tgEdit(token, chatId, msgId, view.text, view.kb);
+            await tgAnswer(token, cb.id, txt, alert);
+            return true;
+        },
+        confirm(html, okLabel, okCb, cancelCb) {
+            return this.show(tgConfirmView(html, okLabel, okCb, cancelCb));
+        },
+        async prompt(mode, html, cancelCb, extra = {}) {
+            const st = await tgGetState(env, chatId);
+            Object.assign(st, { mode, ...extra });
+            await tgSetState(env, chatId, st);
+            return this.show({ text: html, kb: { inline_keyboard: [[{ text: '✖ Cancel', callback_data: cancelCb }]] } });
+        }
+    };
+}
+
 const tgAnswer = (token, cbId, text = '', showAlert = false) => tgApi(token, 'answerCallbackQuery', {
     callback_query_id: cbId,
     ...(text ? { text } : {}),
@@ -3365,552 +3415,285 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
 }
 
 async function handleTelegramCallback(cb, env, ctx, config, url) {
-    const token = config.telegramBotToken;
-    const chatId = String(cb.message?.chat?.id || '');
-    const msgId = cb.message?.message_id;
+    const t = createTgCtx(cb, env, config);
+    const { token, chatId } = t;
     const data = String(cb.data || '');
     const host = url.host;
 
     if (['menu', 'subs', 'src', 'net', 'conv', 'auth', 'tools', 'snaps'].includes(data) || data.startsWith('subs:')) {
         await tgClearPromptMode(env, chatId).catch(() => {});
     }
-    if (await handleManageCallback(cb, env, ctx, config)) return;
-    if (await handleSubEditorCallback(cb, env, config)) return;
+    if (await handleManageCallback(cb, env, ctx, config, t)) return;
+    if (await handleSubEditorCallback(cb, env, config, t)) return;
 
     if (data === 'menu' || data === 'menu_open') {
         await tgClearState(env, chatId).catch(() => {});
         const v = tgBuildMainView(config, host);
-        if (data === 'menu_open') await tgSend(token, chatId, v.text, v.kb);
-        else await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
+        if (data === 'menu_open') { await t.send(v.text, v.kb); return t.done(); }
+        return t.show(v);
     }
     if (data === 'subs' || data.startsWith('subs:')) {
-        const page = data.startsWith('subs:') ? (parseInt(data.slice(5), 10) || 0) : 0;
-        const v = tgBuildSubsListView(config, page);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
+        return t.show(tgBuildSubsListView(config, data.startsWith('subs:') ? (parseInt(data.slice(5), 10) || 0) : 0));
     }
-    if (data.startsWith('sub:')) {
-        const v = tgBuildSubDetailView(config, parseInt(data.slice(4), 10), host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('subtog:')) {
-        const idx = parseInt(data.slice(7), 10);
+    if (data.startsWith('sub:')) return t.show(tgBuildSubDetailView(config, parseInt(data.slice(4), 10), host));
+    if (data.startsWith('subtog:') || data.startsWith('subcore:') || data.startsWith('subfmt:') || data.startsWith('subdup:') || data.startsWith('subdel:') || data.startsWith('subdelok:') || data.startsWith('subfile:') || data.startsWith('subqr:')) {
+        const [cmd, idxStr] = data.split(':');
+        const idx = parseInt(idxStr, 10);
         const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Subscription not found', true);
-        sub.enabled = sub.enabled === false;
-        const saved = await saveConfig(env, config);
-        const v = tgBuildSubDetailView(saved, idx, host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, sub.enabled ? 'Enabled!' : 'Disabled!');
-    }
-    if (data.startsWith('subcore:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
-        if (sub.fragmentMode === 'fnf') return tgAnswer(token, cb.id, 'Locked to Xray while F&F mode is active', true);
-        sub.coreType = sub.coreType === 'xray' ? 'singbox' : 'xray';
-        const saved = await saveConfig(env, config);
-        const v = tgBuildSubDetailView(saved, idx, host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, `Core switched to ${sub.coreType}`);
-    }
-    if (data.startsWith('subfmt:')) {
-        const idx = parseInt(data.slice(7), 10);
-        const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
-        sub.outputFormat = sub.outputFormat === 'base64' ? 'plain' : 'base64';
-        const saved = await saveConfig(env, config);
-        const v = tgBuildSubDetailView(saved, idx, host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, `Format switched to ${sub.outputFormat}`);
-    }
-    if (data.startsWith('subdup:')) {
-        const idx = parseInt(data.slice(7), 10);
-        const orig = (config.subscriptions || [])[idx];
-        if (!orig) return tgAnswer(token, cb.id, 'Not found', true);
-        const copy = structuredClone(orig);
-        copy.id = 'sub_' + generateRandomToken(6);
-        copy.name = orig.name + ' (Copy)';
-        const taken = new Set((config.subscriptions || []).map(s => normalizePath(s.path).toLowerCase()));
-        let nextPath = orig.path + '-copy';
-        let n = 2;
-        while (taken.has(nextPath.toLowerCase())) nextPath = `${orig.path}-copy-${n++}`;
-        copy.path = nextPath;
-        config.subscriptions.push(copy);
-        const saved = await saveConfig(env, config);
-        const v = tgBuildSubDetailView(saved, saved.subscriptions.length - 1, host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Subscription duplicated!');
-    }
-    if (data.startsWith('subdel:')) {
-        const idx = parseInt(data.slice(7), 10);
-        const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
-        await tgEdit(token, chatId, msgId, `⚠️ Delete subscription <b>${tgEscapeHtml(sub.name)}</b> (<code>${tgEscapeHtml(sub.path)}</code>)?`, {
-            inline_keyboard: [[{ text: '🗑 Yes, Delete', callback_data: `subdelok:${idx}` }, { text: 'Cancel', callback_data: `sub:${idx}` }]]
-        });
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('subdelok:')) {
-        const idx = parseInt(data.slice(9), 10);
-        if (config.subscriptions?.[idx]) {
+        if (!sub) return t.done('Subscription not found', true);
+
+        if (cmd === 'subtog') {
+            sub.enabled = sub.enabled === false;
+            return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), sub.enabled ? 'Enabled!' : 'Disabled!');
+        }
+        if (cmd === 'subcore') {
+            if (sub.fragmentMode === 'fnf') return t.done('Locked to Xray while F&F mode is active', true);
+            sub.coreType = sub.coreType === 'xray' ? 'singbox' : 'xray';
+            return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), `Core switched to ${sub.coreType}`);
+        }
+        if (cmd === 'subfmt') {
+            sub.outputFormat = sub.outputFormat === 'base64' ? 'plain' : 'base64';
+            return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), `Format switched to ${sub.outputFormat}`);
+        }
+        if (cmd === 'subdup') {
+            const copy = structuredClone(sub);
+            copy.id = 'sub_' + generateRandomToken(6);
+            copy.name = sub.name + ' (Copy)';
+            const taken = new Set((config.subscriptions || []).map(s => normalizePath(s.path).toLowerCase()));
+            let nextPath = sub.path + '-copy', n = 2;
+            while (taken.has(nextPath.toLowerCase())) nextPath = `${sub.path}-copy-${n++}`;
+            copy.path = nextPath;
+            config.subscriptions.push(copy);
+            const saved = await saveConfig(env, config);
+            return t.show(tgBuildSubDetailView(saved, saved.subscriptions.length - 1, host), 'Subscription duplicated!');
+        }
+        if (cmd === 'subdel') return t.confirm(`⚠️ Delete subscription <b>${tgEscapeHtml(sub.name)}</b> (<code>${tgEscapeHtml(sub.path)}</code>)?`, '🗑 Yes, Delete', `subdelok:${idx}`, `sub:${idx}`);
+        if (cmd === 'subdelok') {
             config.subscriptions.splice(idx, 1);
-            config = await saveConfig(env, config);
+            return t.show(tgBuildSubsListView(await saveConfig(env, config), Math.floor(idx / TG_PAGE_SIZE)), 'Subscription deleted!');
         }
-        const v = tgBuildSubsListView(config, Math.floor(idx / TG_PAGE_SIZE));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Subscription deleted!');
-    }
-    if (data.startsWith('subfile:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
-        await tgAnswer(token, cb.id, 'Generating config file...');
-        const fakeReq = new Request(`https://${host}${sub.path}`);
-        const built = await buildSubscriptionContent(fakeReq, env, ctx, config, sub);
-        if (!built.output || !built.count) {
-            return tgSend(token, chatId, `⚠️ <b>${tgEscapeHtml(sub.name)}</b> generated 0 nodes. Check Sources &amp; Generation Modes.`);
+        if (cmd === 'subfile') {
+            await t.done('Generating config file...');
+            const built = await buildSubscriptionContent(new Request(`https://${host}${sub.path}`), env, ctx, config, sub);
+            if (!built.output || !built.count) return t.send(`⚠️ <b>${tgEscapeHtml(sub.name)}</b> generated 0 nodes. Check Sources &amp; Generation Modes.`);
+            const ext = (sub.coreType === 'singbox' && sub.outputFormat === 'plain') ? 'json' : 'txt';
+            const safeName = (sub.name || 'sub').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'sub';
+            return tgSendDocument(token, chatId, `${safeName}.${ext}`, built.output, built.contentType, `📄 <b>${tgEscapeHtml(sub.name)}</b> (${built.count} nodes)`);
         }
-        const ext = (sub.coreType === 'singbox' && sub.outputFormat === 'plain') ? 'json' : 'txt';
-        const safeName = (sub.name || 'sub').replace(/[^a-zA-Z0-9_-]+/g, '-').toLowerCase() || 'sub';
-        return tgSendDocument(token, chatId, `${safeName}.${ext}`, built.output, built.contentType, `📄 <b>${tgEscapeHtml(sub.name)}</b> (${built.count} nodes)`);
+        if (cmd === 'subqr') {
+            const fullUrl = `https://${host}${sub.path}${sub.name ? '#' + encodeURIComponent(sub.name) : ''}`;
+            await t.done('Generating QR...');
+            return tgSendPhoto(token, chatId, 'subscription-qr.png', encodeQrPng(fullUrl), `<b>${tgEscapeHtml(sub.name)}</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`);
+        }
     }
-    if (data.startsWith('subqr:')) {
-        const idx = parseInt(data.slice(6), 10);
-        const sub = (config.subscriptions || [])[idx];
-        if (!sub) return tgAnswer(token, cb.id, 'Not found', true);
-        const fullUrl = `https://${host}${sub.path}${sub.name ? '#' + encodeURIComponent(sub.name) : ''}`;
-        await tgAnswer(token, cb.id, 'Generating QR...');
-        const png = encodeQrPng(fullUrl);
-        return tgSendPhoto(token, chatId, 'subscription-qr.png', png, `<b>${tgEscapeHtml(sub.name)}</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`);
-    }
+
     const tgHasLastConv = async () => !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
     if (data === 'conv' || data === 'conv_open') {
         const v = tgBuildConvertView(config, await tgHasLastConv());
-        if (data === 'conv_open') await tgSend(token, chatId, v.text, v.kb);
-        else await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
+        if (data === 'conv_open') { await t.send(v.text, v.kb); return t.done(); }
+        return t.show(v);
     }
-    if (data === 'conv_rerun') {
-        const rawLast = await env.KV.get(`tg_last_conv:${chatId}`);
-        if (!rawLast) return tgAnswer(token, cb.id, 'Last input expired (30m). Paste links again.', true);
-        const last = JSON.parse(rawLast);
-        await tgAnswer(token, cb.id, 'Re-converting with current settings...');
-        return tgRunConvertAndReply(token, chatId, last.rawInput, env, ctx, config, host);
-    }
-    if (data === 'conv_presets') {
-        const v = tgBuildConvertPresetsView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data === 'conv_cfg') {
-        const v = tgBuildConvertSettingsView(config, await tgHasLastConv());
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data === 'conv_modes') {
-        const v = tgBuildConvertModesView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data === 'conv_trs') {
-        const v = tgBuildConvertTransportsView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('conv_tr:')) {
-        const tr = data.slice(8);
-        const prefs = tgGetConvertPrefs(config);
-        prefs.presetSubId = '';
-        const set = new Set(normalizeTransports(prefs.allowedTransports));
-        if (set.has(tr)) {
-            if (set.size <= 1) return tgAnswer(token, cb.id, 'Keep at least 1 transport active', true);
-            set.delete(tr);
-        } else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
-        prefs.allowedTransports = [...set];
-        config.telegramConvertPrefs = prefs;
-        config = await saveConfig(env, config);
-        const v = tgBuildConvertTransportsView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Transports updated!');
-    }
-    if (data === 'conv_tok') {
-        const v = tgBuildConvertTokenView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('conv_tokset:')) {
-        const val = data.slice(12);
-        const prefs = tgGetConvertPrefs(config);
-        if (val.startsWith('t:')) {
-            const tok = (config.proxyTokens || [])[parseInt(val.slice(2), 10)];
-            if (tok) { prefs.proxyAuthMode = 'token'; prefs.proxyTokenId = tok.id; }
-        } else {
-            prefs.proxyAuthMode = val;
-            prefs.proxyTokenId = '';
-        }
-        config.telegramConvertPrefs = prefs;
-        config = await saveConfig(env, config);
-        const v = tgBuildConvertView(config, await tgHasLastConv());
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Convert token updated!');
-    }
-    if (data.startsWith('conv_set:')) {
-        const id = data.slice(9);
-        const prefs = tgGetConvertPrefs(config);
-        prefs.presetSubId = id === 'custom' ? '' : id;
-        config.telegramConvertPrefs = prefs;
-        config = await saveConfig(env, config);
-        const v = tgBuildConvertView(config, await tgHasLastConv());
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Preset saved permanently!');
-    }
-    if (data.startsWith('conv_t:')) {
-        const key = data.slice(7);
-        const prefs = tgGetConvertPrefs(config);
-        const isCustomOnly = ['ipPoolMode', 'domainsMode', 'portsMode', 'coreType', 'fragmentMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key);
-        if (isCustomOnly) prefs.presetSubId = '';
-        if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(key)) {
-            prefs[key] = prefs[key] === 'direct' ? 'global' : 'direct';
-        } else if (key === 'coreType') {
-            if (prefs.fragmentMode === 'fnf') return tgAnswer(token, cb.id, 'Core is locked to Xray in F&F mode', true);
-            prefs.coreType = prefs.coreType === 'xray' ? 'singbox' : 'xray';
-        } else if (key === 'outputFormat') {
-            prefs.outputFormat = prefs.outputFormat === 'base64' ? 'plain' : 'base64';
-        } else if (key === 'fragmentMode') {
-            const order = ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'];
-            prefs.fragmentMode = order[(order.indexOf(prefs.fragmentMode) + 1) % order.length];
-            if (prefs.fragmentMode === 'fnf') prefs.coreType = 'xray';
-        } else if (['autoFlag', 'dedupe', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key)) {
-            prefs[key] = !prefs[key];
-        }
-        config.telegramConvertPrefs = prefs;
-        config = await saveConfig(env, config);
-        const hasL = await tgHasLastConv(); const v = isCustomOnly ? tgBuildConvertSettingsView(config, hasL) : tgBuildConvertView(config, hasL);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Saved!');
-    }
-    if (data.startsWith('conv_m:')) {
-        const m = data.slice(7);
-        const prefs = tgGetConvertPrefs(config);
-        prefs.presetSubId = '';
-        const set = new Set(prefs.genModes || ['ip_tls']);
-        if (set.has(m)) {
-            if (set.size <= 1) return tgAnswer(token, cb.id, 'Keep at least 1 generation mode active', true);
-            set.delete(m);
-        } else set.add(m);
-        prefs.genModes = [...set];
-        config.telegramConvertPrefs = prefs;
-        config = await saveConfig(env, config);
-        const v = tgBuildConvertModesView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Modes updated!');
-    }
-    if (data === 'conv_reset') {
-        const v = tgConfirmView('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
+    if (data === 'conv_presets') return t.show(tgBuildConvertPresetsView(config));
+    if (data === 'conv_cfg') return t.show(tgBuildConvertSettingsView(config, await tgHasLastConv()));
+    if (data === 'conv_modes') return t.show(tgBuildConvertModesView(config));
+    if (data === 'conv_trs') return t.show(tgBuildConvertTransportsView(config));
+    if (data === 'conv_tok') return t.show(tgBuildConvertTokenView(config));
+    if (data === 'conv_reset') return t.confirm('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
     if (data === 'conv_reset_ok') {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
-        config = await saveConfig(env, config);
-        const v = tgBuildConvertSettingsView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Reset to defaults!');
+        return t.show(tgBuildConvertSettingsView(await saveConfig(env, config), await tgHasLastConv()), 'Reset to defaults!');
     }
-    if (data === 'conv_file' || data === 'conv_b64' || data === 'conv_geo' || data === 'conv_qr' || data === 'conv_reflag') {
+    if (data.startsWith('conv_tokset:') || data.startsWith('conv_set:') || data.startsWith('conv_t:') || data.startsWith('conv_m:') || data.startsWith('conv_tr:')) {
+        const prefs = tgGetConvertPrefs(config);
+        if (data.startsWith('conv_tokset:')) {
+            const val = data.slice(12);
+            if (val.startsWith('t:')) {
+                const tok = (config.proxyTokens || [])[parseInt(val.slice(2), 10)];
+                if (tok) { prefs.proxyAuthMode = 'token'; prefs.proxyTokenId = tok.id; }
+            } else { prefs.proxyAuthMode = val; prefs.proxyTokenId = ''; }
+            config.telegramConvertPrefs = prefs;
+            return t.show(tgBuildConvertView(await saveConfig(env, config), await tgHasLastConv()), 'Convert token updated!');
+        }
+        if (data.startsWith('conv_set:')) {
+            const id = data.slice(9);
+            prefs.presetSubId = id === 'custom' ? '' : id;
+            config.telegramConvertPrefs = prefs;
+            return t.show(tgBuildConvertView(await saveConfig(env, config), await tgHasLastConv()), 'Preset saved permanently!');
+        }
+        if (data.startsWith('conv_t:')) {
+            const key = data.slice(7);
+            const isCustomOnly = ['ipPoolMode', 'domainsMode', 'portsMode', 'coreType', 'fragmentMode', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key);
+            if (isCustomOnly) prefs.presetSubId = '';
+            if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(key)) prefs[key] = prefs[key] === 'direct' ? 'global' : 'direct';
+            else if (key === 'coreType') {
+                if (prefs.fragmentMode === 'fnf') return t.done('Core is locked to Xray in F&F mode', true);
+                prefs.coreType = prefs.coreType === 'xray' ? 'singbox' : 'xray';
+            } else if (key === 'outputFormat') prefs.outputFormat = prefs.outputFormat === 'base64' ? 'plain' : 'base64';
+            else if (key === 'fragmentMode') {
+                const order = ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'];
+                prefs.fragmentMode = order[(order.indexOf(prefs.fragmentMode) + 1) % order.length];
+                if (prefs.fragmentMode === 'fnf') prefs.coreType = 'xray';
+            } else if (['autoFlag', 'dedupe', 'allowInsecure', 'randomizeSniPrefix', 'randomizeHeaders'].includes(key)) prefs[key] = !prefs[key];
+            config.telegramConvertPrefs = prefs;
+            const saved = await saveConfig(env, config);
+            const hasL = await tgHasLastConv();
+            return t.show(isCustomOnly ? tgBuildConvertSettingsView(saved, hasL) : tgBuildConvertView(saved, hasL), 'Saved!');
+        }
+        if (data.startsWith('conv_m:')) {
+            const m = data.slice(7);
+            prefs.presetSubId = '';
+            const set = new Set(prefs.genModes || ['ip_tls']);
+            if (set.has(m)) { if (set.size <= 1) return t.done('Keep at least 1 generation mode active', true); set.delete(m); }
+            else set.add(m);
+            prefs.genModes = [...set];
+            config.telegramConvertPrefs = prefs;
+            return t.show(tgBuildConvertModesView(await saveConfig(env, config)), 'Modes updated!');
+        }
+        if (data.startsWith('conv_tr:')) {
+            const tr = data.slice(8);
+            prefs.presetSubId = '';
+            const set = new Set(normalizeTransports(prefs.allowedTransports));
+            if (set.has(tr)) { if (set.size <= 1) return t.done('Keep at least 1 transport active', true); set.delete(tr); }
+            else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
+            prefs.allowedTransports = [...set];
+            config.telegramConvertPrefs = prefs;
+            return t.show(tgBuildConvertTransportsView(await saveConfig(env, config)), 'Transports updated!');
+        }
+    }
+    if (['conv_rerun', 'conv_file', 'conv_b64', 'conv_geo', 'conv_qr', 'conv_reflag'].includes(data)) {
         const rawLast = await env.KV.get(`tg_last_conv:${chatId}`);
-        if (!rawLast) return tgAnswer(token, cb.id, 'Last conversion expired (10m). Paste links again.', true);
+        if (!rawLast) return t.done('Last conversion expired (30m). Paste links again.', true);
         const last = JSON.parse(rawLast);
-        if (data === 'conv_reflag') {
-            await tgAnswer(token, cb.id, 'Re-converting with country flags...');
-            return tgRunConvertAndReply(token, chatId, last.rawInput, env, ctx, config, host, true);
+        if (data === 'conv_rerun' || data === 'conv_reflag') {
+            await t.done(data === 'conv_reflag' ? 'Re-converting with country flags...' : 'Re-converting with current settings...');
+            return tgRunConvertAndReply(token, chatId, last.rawInput, env, ctx, config, host, data === 'conv_reflag' ? true : null);
         }
         if (data === 'conv_file') {
-            await tgAnswer(token, cb.id, 'Sending file...');
+            await t.done('Sending file...');
             const isSb = last.coreType === 'singbox';
             return tgSendDocument(token, chatId, `edgerelay-converted.${isSb ? 'json' : 'txt'}`, last.plainAll, isSb ? 'application/json' : 'text/plain', '📄 Converted Output (Plain)');
         }
         if (data === 'conv_b64') {
-            await tgAnswer(token, cb.id);
-            if (last.base64All.length <= 3400) return tgSend(token, chatId, `<b>📦 Base64 Output</b>\n\n<pre>${tgEscapeHtml(last.base64All)}</pre>`);
+            await t.done();
+            if (last.base64All.length <= 3400) return t.send(`<b>📦 Base64 Output</b>\n\n<pre>${tgEscapeHtml(last.base64All)}</pre>`);
             return tgSendDocument(token, chatId, 'edgerelay-converted-b64.txt', last.base64All, 'text/plain', '📦 Converted Output (Base64)');
         }
         if (data === 'conv_qr') {
-            if (!last.firstUri) return tgAnswer(token, cb.id, 'No single URI available for QR', true);
-            await tgAnswer(token, cb.id, 'Generating QR...');
-            const png = encodeQrPng(last.firstUri);
-            return tgSendPhoto(token, chatId, 'server-qr.png', png, `<b>${tgEscapeHtml(last.firstTag || 'Converted Server')}</b>`);
+            if (!last.firstUri) return t.done('No single URI available for QR', true);
+            await t.done('Generating QR...');
+            return tgSendPhoto(token, chatId, 'server-qr.png', encodeQrPng(last.firstUri), `<b>${tgEscapeHtml(last.firstTag || 'Converted Server')}</b>`);
         }
-        if (data === 'conv_geo') {
-            await tgAnswer(token, cb.id, 'Resolving GeoIP...');
-            const items = last.geoItems || [];
-            const missing = [...new Set(items.filter(g => g.host && !g.cc).map(g => g.host.replace(/[\[\]]/g, '')))];
-            const liveMap = missing.length ? await lookupGeoBatch(env, ctx, missing, config, 24) : {};
-            const lines = [];
-            items.forEach((g, idx) => {
-                const cleanHost = (g.host || '').replace(/[\[\]]/g, '');
-                if (!cleanHost) return;
-                const live = liveMap[cleanHost];
-                const cc = g.cc || live?.countryCode || '';
-                const flag = g.flag || live?.flag || '';
-                const country = g.country || live?.countryName || '';
-                const ip = g.ip || live?.ip || '?';
-                const loc = cc ? `${flag ? flag + ' ' : ''}${country || cc} (${cc})` : 'Unknown';
-                const ipPart = ip && ip !== cleanHost ? ` → <code>${tgEscapeHtml(ip)}</code>` : '';
-                lines.push(`${idx + 1}. <code>${tgEscapeHtml(tgShort(cleanHost, 28))}</code>${ipPart} · <b>${tgEscapeHtml(loc)}</b>`);
-            });
-            let out = `<b>🌍 Origin Server GeoIP (${lines.length})</b>\n\n` + (lines.join('\n') || 'No origin hosts found.');
-            if (out.length > 4000) out = out.slice(0, 3960) + '\n… <i>(truncated)</i>';
-            return tgSend(token, chatId, out);
-        }
+        await t.done('Resolving GeoIP...');
+        const items = last.geoItems || [];
+        const missing = [...new Set(items.filter(g => g.host && !g.cc).map(g => g.host.replace(/[\[\]]/g, '')))];
+        const liveMap = missing.length ? await lookupGeoBatch(env, ctx, missing, config, 24) : {};
+        const lines = [];
+        items.forEach((g, idx) => {
+            const cleanHost = (g.host || '').replace(/[\[\]]/g, '');
+            if (!cleanHost) return;
+            const live = liveMap[cleanHost];
+            const cc = g.cc || live?.countryCode || '', flag = g.flag || live?.flag || '', country = g.country || live?.countryName || '', ip = g.ip || live?.ip || '?';
+            const loc = cc ? `${flag ? flag + ' ' : ''}${country || cc} (${cc})` : 'Unknown';
+            lines.push(`${idx + 1}. <code>${tgEscapeHtml(tgShort(cleanHost, 28))}</code>${ip && ip !== cleanHost ? ` → <code>${tgEscapeHtml(ip)}</code>` : ''} · <b>${tgEscapeHtml(loc)}</b>`);
+        });
+        let out = `<b>🌍 Origin Server GeoIP (${lines.length})</b>\n\n` + (lines.join('\n') || 'No origin hosts found.');
+        return t.send(out.length > 4000 ? out.slice(0, 3960) + '\n… <i>(truncated)</i>' : out);
     }
-    if (data === 'auth') {
-        const v = tgBuildAuthView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
+
+    if (data === 'auth') return t.show(tgBuildAuthView(config));
     if (data === 'auth_tog') {
         const nextState = !config.enableProxyAuth;
-        const v = tgConfirmView(
-            `⚠️ <b>${nextState ? 'Enable' : 'Disable'} Global Proxy Auth?</b>\n${nextState ? 'All relay WS connections will require a valid token.' : 'Relay WS connections will no longer require the global token.'}`,
-            nextState ? '🔒 Yes, Enable' : '🔓 Yes, Disable',
-            'auth_tog_ok',
-            'auth'
-        );
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
+        return t.confirm(`⚠️ <b>${nextState ? 'Enable' : 'Disable'} Global Proxy Auth?</b>\n${nextState ? 'All relay WS connections will require a valid token.' : 'Relay WS connections will no longer require the global token.'}`, nextState ? '🔒 Yes, Enable' : '🔓 Yes, Disable', 'auth_tog_ok', 'auth');
     }
     if (data === 'auth_tog_ok') {
         config.enableProxyAuth = !config.enableProxyAuth;
         if (config.enableProxyAuth && !(config.proxyTokens || []).length) {
             const def = normalizeProxyToken({ id: '__global__', name: 'Default Global Token', token: tgRandomSecret(22) });
-            config.proxyTokens = [def];
-            config.defaultProxyTokenId = def.id;
-        } else if (config.enableProxyAuth && !config.defaultProxyTokenId && config.proxyTokens.length) {
-            config.defaultProxyTokenId = config.proxyTokens[0].id;
-        }
+            config.proxyTokens = [def]; config.defaultProxyTokenId = def.id;
+        } else if (config.enableProxyAuth && !config.defaultProxyTokenId && config.proxyTokens.length) config.defaultProxyTokenId = config.proxyTokens[0].id;
         const saved = await saveConfig(env, config);
-        const v = tgBuildAuthView(saved);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, saved.enableProxyAuth ? 'Global Proxy Auth ON' : 'Global Proxy Auth OFF');
+        return t.show(tgBuildAuthView(saved), saved.enableProxyAuth ? 'Global Proxy Auth ON' : 'Global Proxy Auth OFF');
     }
-    if (data.startsWith('tok_def:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
-        config.defaultProxyTokenId = t.id;
-        config = await saveConfig(env, config);
-        const v = tgBuildTokenDetailView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, `"${t.name}" set as Default!`);
-    }
-    if (data.startsWith('toks:')) {
-        const [, flt, pStr] = data.split(':');
-        const v = tgBuildTokensListView(config, flt || 'all', parseInt(pStr, 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('tok_v:')) {
-        const v = tgBuildTokenDetailView(config, parseInt(data.slice(6), 10));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data === 'tok_new') {
-        const st = await tgGetState(env, chatId);
-        st.mode = 'tok_new';
-        await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, '🔑 Send a name/label for the new Proxy Token (e.g. <code>Ali VIP</code>).\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'toks:all:0' }]] });
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('tok_ext:')) {
-        const [, idxStr, daysStr] = data.split(':');
-        const idx = parseInt(idxStr, 10), days = parseInt(daysStr, 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (!t) return tgAnswer(token, cb.id, 'Token not found', true);
-        if (days === 0) t.expiresAt = 0;
-        else t.expiresAt = ((t.expiresAt && t.expiresAt > Date.now()) ? t.expiresAt : Date.now()) + days * 86400000;
-        config = await saveConfig(env, config);
-        const v = tgBuildTokenDetailView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, days === 0 ? 'Set to Unlimited' : `Extended +${days}d`);
-    }
-    if (data.startsWith('tok_tog:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (!t) return tgAnswer(token, cb.id, 'Token not found', true);
-        t.enabled = t.enabled === false;
-        config = await saveConfig(env, config);
-        const v = tgBuildTokenDetailView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, t.enabled ? 'Token enabled' : 'Token disabled');
-    }
-    if (data.startsWith('tok_ip:')) {
-        const idx = parseInt(data.slice(7), 10);
-        const curIps = (config.proxyTokens || [])[idx]?.maxIps || 0;
-        const st = await tgGetState(env, chatId);
-        st.mode = 'tok_ip'; st.targetIdx = idx;
-        await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, `👥 Current Soft Max IPs: <code>${curIps}</code>${curIps === 0 ? ' (Unlimited)' : ''}\n\nSend new value (<code>0</code> = Unlimited, e.g. <code>2</code>) or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `tok_v:${idx}` }]] });
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('tok_rot:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
-        const v = tgConfirmView(`⚠️ Rotate secret for token <b>${tgEscapeHtml(t.name)}</b>?\nAll WS links signed with it will stop working!`, '🔄 Yes, Rotate', `tok_rotok:${idx}`, `tok_v:${idx}`);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('tok_rotok:')) {
-        const idx = parseInt(data.slice(10), 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
-        t.token = tgRandomSecret(22);
-        config = await saveConfig(env, config);
-        const v = tgBuildTokenDetailView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Secret rotated!', true);
-    }
-    if (data.startsWith('tok_del:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (!t) return tgAnswer(token, cb.id, 'Not found', true);
-        const v = tgConfirmView(`⚠️ Permanently delete token <b>${tgEscapeHtml(t.name)}</b>?\nAll WS links signed with it will be revoked!`, '🗑 Yes, Delete', `tok_delok:${idx}`, `tok_v:${idx}`);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('tok_delok:')) {
-        const idx = parseInt(data.slice(10), 10);
-        const t = (config.proxyTokens || [])[idx];
-        if (t) {
-            const delId = t.id;
+    if (data.startsWith('toks:')) { const [, flt, pStr] = data.split(':'); return t.show(tgBuildTokensListView(config, flt || 'all', parseInt(pStr, 10) || 0)); }
+    if (data === 'tok_new') return t.prompt('tok_new', '🔑 Send a name/label for the new Proxy Token (e.g. <code>Ali VIP</code>).\n\nSend /cancel to abort.', 'toks:all:0');
+    if (data.startsWith('tok_')) {
+        const parts = data.split(':'), cmd = parts[0], idx = parseInt(parts[1], 10);
+        const tok = (config.proxyTokens || [])[idx];
+        if (!tok) return t.done('Token not found', true);
+        if (cmd === 'tok_v') return t.show(tgBuildTokenDetailView(config, idx));
+        if (cmd === 'tok_def') { config.defaultProxyTokenId = tok.id; return t.show(tgBuildTokenDetailView(await saveConfig(env, config), idx), `"${tok.name}" set as Default!`); }
+        if (cmd === 'tok_tog') { tok.enabled = tok.enabled === false; return t.show(tgBuildTokenDetailView(await saveConfig(env, config), idx), tok.enabled ? 'Token enabled' : 'Token disabled'); }
+        if (cmd === 'tok_ext') {
+            const days = parseInt(parts[2], 10);
+            tok.expiresAt = days === 0 ? 0 : (((tok.expiresAt && tok.expiresAt > Date.now()) ? tok.expiresAt : Date.now()) + days * 86400000);
+            return t.show(tgBuildTokenDetailView(await saveConfig(env, config), idx), days === 0 ? 'Set to Unlimited' : `Extended +${days}d`);
+        }
+        if (cmd === 'tok_ip') return t.prompt('tok_ip', `👥 Current Soft Max IPs: <code>${tok.maxIps || 0}</code>${!tok.maxIps ? ' (Unlimited)' : ''}\n\nSend new value (<code>0</code> = Unlimited, e.g. <code>2</code>) or /cancel:`, `tok_v:${idx}`, { targetIdx: idx });
+        if (cmd === 'tok_rot') return t.confirm(`⚠️ Rotate secret for token <b>${tgEscapeHtml(tok.name)}</b>?\nAll WS links signed with it will stop working!`, '🔄 Yes, Rotate', `tok_rotok:${idx}`, `tok_v:${idx}`);
+        if (cmd === 'tok_rotok') { tok.token = tgRandomSecret(22); return t.show(tgBuildTokenDetailView(await saveConfig(env, config), idx), 'Secret rotated!', true); }
+        if (cmd === 'tok_del') return t.confirm(`⚠️ Permanently delete token <b>${tgEscapeHtml(tok.name)}</b>?\nAll WS links signed with it will be revoked!`, '🗑 Yes, Delete', `tok_delok:${idx}`, `tok_v:${idx}`);
+        if (cmd === 'tok_delok') {
+            const delId = tok.id;
             config.proxyTokens.splice(idx, 1);
             (config.subscriptions || []).forEach(s => { if (s.proxyTokenId === delId) { s.proxyTokenId = ''; s.proxyAuthMode = 'inherit'; } });
-            config = await saveConfig(env, config);
+            return t.show(tgBuildTokensListView(await saveConfig(env, config), 'all', 0), 'Token deleted!');
         }
-        const v = tgBuildTokensListView(config, 'all', 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Token deleted!');
     }
-    if (data === 'tools') {
-        const v = tgBuildToolsView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data === 'edit_web') {
-        const st = await tgGetState(env, chatId);
-        st.mode = 'edit_web';
-        await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, `🌐 Current Fallback Website:\n<code>${tgEscapeHtml(config.defaultWebsite || '')}</code>\n\nSend the new URL (e.g. <code>https://example.com</code>) or /cancel:`, {
-            inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'tools' }]]
-        });
-        return tgAnswer(token, cb.id);
-    }
-    if (data === 'snaps') {
-        const v = await tgBuildSnapshotsView(env);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
+
+    if (data === 'tools') return t.show(tgBuildToolsView(config));
+    if (data === 'edit_web') return t.prompt('edit_web', `🌐 Current Fallback Website:\n<code>${tgEscapeHtml(config.defaultWebsite || '')}</code>\n\nSend the new URL (e.g. <code>https://example.com</code>) or /cancel:`, 'tools');
+    if (data === 'snaps') return t.show(await tgBuildSnapshotsView(env));
     if (data === 'snap_new') {
         const { adminPassword, ...safeCfg } = config;
         const list = await tgReadSnapshots(env);
         list.unshift({
-            id: 'bk_' + generateRandomToken(8),
-            name: 'TG ' + new Date().toISOString().slice(0, 16).replace('T', ' '),
-            createdAt: new Date().toISOString(),
-            version: APP_VERSION,
+            id: 'bk_' + generateRandomToken(8), name: 'TG ' + new Date().toISOString().slice(0, 16).replace('T', ' '),
+            createdAt: new Date().toISOString(), version: APP_VERSION,
             summary: { subs: (safeCfg.subscriptions || []).length, sources: (safeCfg.customServers || []).length + (safeCfg.defaultSublink || []).length, ips: (safeCfg.ipList || []).length },
             config: safeCfg
         });
         await env.KV.put('edgerelay_backups', JSON.stringify(list.slice(0, 10)));
-        const v = await tgBuildSnapshotsView(env);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Snapshot saved!');
+        return t.show(await tgBuildSnapshotsView(env), 'Snapshot saved!');
     }
-    if (data.startsWith('snap_res:')) {
-        const idx = parseInt(data.slice(9), 10);
-        const list = await tgReadSnapshots(env);
-        const bk = list[idx];
-        if (!bk) return tgAnswer(token, cb.id, 'Snapshot not found', true);
-        await tgEdit(token, chatId, msgId, `⚠️ Restore snapshot <b>${tgEscapeHtml(bk.name)}</b>?\nThis overwrites your current config (Admin Password is preserved).`, {
-            inline_keyboard: [[{ text: '♻️ Yes, Restore', callback_data: `snap_resok:${idx}` }, { text: 'Cancel', callback_data: 'snaps' }]]
-        });
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('snap_resok:')) {
-        const idx = parseInt(data.slice(11), 10);
-        const list = await tgReadSnapshots(env);
-        const bk = list[idx];
-        if (!bk?.config) return tgAnswer(token, cb.id, 'Snapshot not found', true);
-        await saveConfig(env, { ...DEFAULT_CONFIG, ...bk.config, adminPassword: config.adminPassword });
-        const v = await tgBuildSnapshotsView(env);
-        await tgEdit(token, chatId, msgId, '✅ Configuration restored!\n\n' + v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Restored!', true);
-    }
-    if (data.startsWith('snap_del:')) {
-        const idx = parseInt(data.slice(9), 10);
-        const list = await tgReadSnapshots(env);
-        const bk = list[idx];
-        if (!bk) return tgAnswer(token, cb.id, 'Snapshot not found', true);
-        const v = tgConfirmView(`⚠️ Permanently delete snapshot <b>${tgEscapeHtml(bk.name || 'Snapshot')}</b>?`, '🗑 Yes, Delete', `snap_del_ok:${idx}`, 'snaps');
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
-    if (data.startsWith('snap_del_ok:')) {
-        const idx = parseInt(data.slice(12), 10);
-        const list = await tgReadSnapshots(env);
-        if (list[idx]) {
-            list.splice(idx, 1);
-            await env.KV.put('edgerelay_backups', JSON.stringify(list));
+    if (data.startsWith('snap_')) {
+        const [cmd, idxStr] = data.split(':'), idx = parseInt(idxStr, 10), list = await tgReadSnapshots(env), bk = list[idx];
+        if (!bk) return t.done('Snapshot not found', true);
+        if (cmd === 'snap_res') return t.confirm(`⚠️ Restore snapshot <b>${tgEscapeHtml(bk.name)}</b>?\nThis overwrites your current config (Admin Password is preserved).`, '♻️ Yes, Restore', `snap_resok:${idx}`, 'snaps');
+        if (cmd === 'snap_resok') {
+            await saveConfig(env, { ...DEFAULT_CONFIG, ...bk.config, adminPassword: config.adminPassword });
+            const v = await tgBuildSnapshotsView(env);
+            return t.show({ text: '✅ Configuration restored!\n\n' + v.text, kb: v.kb }, 'Restored!', true);
         }
-        const v = await tgBuildSnapshotsView(env);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id, 'Snapshot deleted!');
+        if (cmd === 'snap_del') return t.confirm(`⚠️ Permanently delete snapshot <b>${tgEscapeHtml(bk.name || 'Snapshot')}</b>?`, '🗑 Yes, Delete', `snap_del_ok:${idx}`, 'snaps');
+        if (cmd === 'snap_del_ok') { list.splice(idx, 1); await env.KV.put('edgerelay_backups', JSON.stringify(list)); return t.show(await tgBuildSnapshotsView(env), 'Snapshot deleted!'); }
     }
-    if (data === 'clear_sub') {
-        const v = tgConfirmView('⚠️ Clear all cached external subscription responses (<code>sub_cache:*</code>)?', '🧹 Yes, Clear', 'clear_sub_ok', 'tools');
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
+    if (data === 'clear_sub') return t.confirm('⚠️ Clear all cached external subscription responses (<code>sub_cache:*</code>)?', '🧹 Yes, Clear', 'clear_sub_ok', 'tools');
     if (data === 'clear_sub_ok') {
-        let cleared = 0;
         const list = await env.KV.list({ prefix: 'sub_cache:' });
-        await Promise.all(list.keys.map(k => { cleared++; return env.KV.delete(k.name); }));
+        await Promise.all(list.keys.map(k => env.KV.delete(k.name)));
         const v = tgBuildToolsView(config);
-        await tgEdit(token, chatId, msgId, `✅ Cleared <b>${cleared}</b> cached subscription(s).\n\n${v.text}`, v.kb);
-        return tgAnswer(token, cb.id, `Cleared ${cleared} cached sub(s)!`);
+        return t.show({ text: `✅ Cleared <b>${list.keys.length}</b> cached subscription(s).\n\n${v.text}`, kb: v.kb }, `Cleared ${list.keys.length} cached sub(s)!`);
     }
-    if (data === 'clear_geo') {
-        const v = tgConfirmView('⚠️ Clear all cached GeoIP lookups (7-day KV map)?', '🗺 Yes, Clear', 'clear_geo_ok', 'tools');
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        return tgAnswer(token, cb.id);
-    }
+    if (data === 'clear_geo') return t.confirm('⚠️ Clear all cached GeoIP lookups (7-day KV map)?', '🗺 Yes, Clear', 'clear_geo_ok', 'tools');
     if (data === 'clear_geo_ok') {
         await env.KV.delete('geo_cache_map');
         const v = tgBuildToolsView(config);
-        await tgEdit(token, chatId, msgId, `✅ GeoIP cache cleared.\n\n${v.text}`, v.kb);
-        return tgAnswer(token, cb.id, 'GeoIP cache cleared!');
+        return t.show({ text: `✅ GeoIP cache cleared.\n\n${v.text}`, kb: v.kb }, 'GeoIP cache cleared!');
     }
     if (data === 'backup') {
-        await tgAnswer(token, cb.id, 'Preparing backup JSON...');
+        await t.done('Preparing backup JSON...');
         const { adminPassword, ...safeCfg } = config;
         const bundle = { app: 'EdgeRelay', version: APP_VERSION, exportedAt: new Date().toISOString(), config: safeCfg };
-        const fname = `edgerelay-backup-${new Date().toISOString().slice(0, 10)}.json`;
-        return tgSendDocument(token, chatId, fname, JSON.stringify(bundle, null, 2), 'application/json', `💾 EdgeRelay Backup (${APP_VERSION}, password excluded)`);
+        return tgSendDocument(token, chatId, `edgerelay-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(bundle, null, 2), 'application/json', `💾 EdgeRelay Backup (${APP_VERSION}, password excluded)`);
     }
     if (data === 'check_upd') {
-        await tgAnswer(token, cb.id, 'Checking GitHub...');
+        await t.done('Checking GitHub...');
         const info = await checkLatestRelease(env, ctx, true);
-        if (info.error) return tgSend(token, chatId, `⚠️ Update check failed: ${tgEscapeHtml(info.error)}`);
-        if (info.updateAvailable) {
-            return tgSend(token, chatId, `🆕 <b>Update Available!</b>\nCurrent: <code>${tgEscapeHtml(APP_VERSION)}</code> → Latest: <code>${tgEscapeHtml(info.tagName)}</code>\n\n🔗 ${tgEscapeHtml(info.htmlUrl || GITHUB_REPO_URL)}`);
-        }
-        return tgSend(token, chatId, `✅ You are running the latest version (<code>${tgEscapeHtml(APP_VERSION)}</code>).`);
+        if (info.error) return t.send(`⚠️ Update check failed: ${tgEscapeHtml(info.error)}`);
+        if (info.updateAvailable) return t.send(`🆕 <b>Update Available!</b>\nCurrent: <code>${tgEscapeHtml(APP_VERSION)}</code> → Latest: <code>${tgEscapeHtml(info.tagName)}</code>\n\n🔗 ${tgEscapeHtml(info.htmlUrl || GITHUB_REPO_URL)}`);
+        return t.send(`✅ You are running the latest version (<code>${tgEscapeHtml(APP_VERSION)}</code>).`);
     }
-    return tgAnswer(token, cb.id);
+    return t.done();
 }
 
 async function handleTelegramMessage(msg, env, ctx, config, url) {
@@ -4465,375 +4248,158 @@ function tgBuildPortsView(config) {
     return { text: '<b>🔌 Global Ports</b>\nTap any port to toggle it on/off:', kb: { inline_keyboard: rows } };
 }
 
-async function handleManageCallback(cb, env, ctx, config) {
-    const token = config.telegramBotToken;
-    const chatId = String(cb.message?.chat?.id || '');
-    const msgId = cb.message?.message_id;
+async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, env, config)) {
     const data = String(cb.data || '');
+    if (data === 'noop') return t.done();
+    const hubMap = { src: tgBuildSourcesHub, net: tgBuildNetworkHub, dom: tgBuildDomainsHub, ports: tgBuildPortsView };
+    if (hubMap[data]) return t.show(hubMap[data](config));
 
-    if (data === 'noop') { await tgAnswer(token, cb.id); return true; }
-    if (data === 'src') { const v = tgBuildSourcesHub(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (data === 'net') { const v = tgBuildNetworkHub(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (data === 'dom') { const v = tgBuildDomainsHub(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (data === 'ports') { const v = tgBuildPortsView(config); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-
-    if (data.startsWith('cs:')) {
-        const v = tgBuildCustomServersView(config, parseInt(data.slice(3), 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
-    if (data.startsWith('cs_v:')) {
-        const v = tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
-    if (data.startsWith('cs_flds:')) {
-        const v = tgBuildCustomServerFields(config, parseInt(data.slice(8), 10));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
+    if (data.startsWith('cs:')) return t.show(tgBuildCustomServersView(config, parseInt(data.slice(3), 10) || 0));
+    if (data.startsWith('cs_v:')) return t.show(tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10)));
+    if (data.startsWith('cs_flds:')) return t.show(tgBuildCustomServerFields(config, parseInt(data.slice(8), 10)));
     if (data.startsWith('cs_ftls:')) {
-        const idx = parseInt(data.slice(8), 10);
-        const raw = (config.customServers || [])[idx];
-        const m = tgParseCustomMeta(raw);
-        if (m) {
-            config.customServers[idx] = tgUpdateCustomField(raw, 'tls', !m.tls);
-            config = await saveConfig(env, config);
-        }
-        const v = tgBuildCustomServerFields(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'TLS toggled');
-        return true;
+        const idx = parseInt(data.slice(8), 10), raw = (config.customServers || [])[idx], m = tgParseCustomMeta(raw);
+        if (m) { config.customServers[idx] = tgUpdateCustomField(raw, 'tls', !m.tls); config = await saveConfig(env, config); }
+        return t.show(tgBuildCustomServerFields(config, idx), 'TLS toggled');
     }
     if (data.startsWith('cs_f:')) {
-        const [, idxStr, field] = data.split(':');
-        const idx = parseInt(idxStr, 10);
-        const labels = {
-            name: 'Name / Remarks (send - to clear)', id: 'UUID / Password',
-            addr: 'Server Address (IP or domain)', port: 'Server Port (1-65535)',
-            host: 'WS Host (send - to clear)', path: 'WS Path (e.g. /ws)', sni: 'TLS SNI (send - to clear)'
-        };
-        if (!labels[field]) { await tgAnswer(token, cb.id); return true; }
-        const curMeta = tgParseCustomMeta((config.customServers || [])[idx]);
-        const curVal = curMeta ? (curMeta[field] || '') : '';
-        const st = await tgGetState(env, chatId);
-        st.mode = 'cs_field'; st.targetIdx = idx; st.targetField = field;
-        await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, `✏️ Server <b>#${idx + 1}</b> — <b>${labels[field]}</b>\nCurrent: <code>${tgEscapeHtml(curVal || '(empty)')}</code>\n\nSend the new value or /cancel:`, {
-            inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_flds:${idx}` }]]
-        });
-        await tgAnswer(token, cb.id);
-        return true;
+        const [, idxStr, field] = data.split(':'), idx = parseInt(idxStr, 10);
+        const labels = { name: 'Name / Remarks (send - to clear)', id: 'UUID / Password', addr: 'Server Address (IP or domain)', port: 'Server Port (1-65535)', host: 'WS Host (send - to clear)', path: 'WS Path (e.g. /ws)', sni: 'TLS SNI (send - to clear)' };
+        if (!labels[field]) return t.done();
+        const curVal = tgParseCustomMeta((config.customServers || [])[idx])?.[field] || '';
+        return t.prompt('cs_field', `✏️ Server <b>#${idx + 1}</b> — <b>${labels[field]}</b>\nCurrent: <code>${tgEscapeHtml(curVal || '(empty)')}</code>\n\nSend the new value or /cancel:`, `cs_flds:${idx}`, { targetIdx: idx, targetField: field });
     }
     if (data.startsWith('cs_geo:') || data.startsWith('cs_flag:')) {
-        const isFlag = data.startsWith('cs_flag:');
-        const idx = parseInt(data.slice(isFlag ? 8 : 7), 10);
-        const raw = (config.customServers || [])[idx];
-        const m = tgParseCustomMeta(raw);
-        if (!m?.addr) { await tgAnswer(token, cb.id, 'Invalid server address', true); return true; }
-        await tgAnswer(token, cb.id, 'Looking up GeoIP...');
-        const host = m.addr.replace(/[\[\]]/g, '');
-        const res = await lookupGeoBatch(env, ctx, [host], config, 12);
-        const geo = res[host] || null;
+        const isFlag = data.startsWith('cs_flag:'), idx = parseInt(data.slice(isFlag ? 8 : 7), 10), raw = (config.customServers || [])[idx], m = tgParseCustomMeta(raw);
+        if (!m?.addr) return t.done('Invalid server address', true);
+        await t.done('Looking up GeoIP...');
+        const host = m.addr.replace(/[\[\]]/g, ''), geo = (await lookupGeoBatch(env, ctx, [host], config, 12))[host] || null;
         if (isFlag && geo?.flag) {
-            const cur = cleanStr(m.name);
-            const cleaned = startsWithFlagEmoji(cur) ? cur.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') : cur;
+            const cur = cleanStr(m.name), cleaned = startsWithFlagEmoji(cur) ? cur.replace(/^[\u{1F1E6}-\u{1F1FF}]{2}\s*/u, '') : cur;
             config.customServers[idx] = tgRenameCustomLink(raw, `${geo.flag} ${cleaned}`.trim());
             config = await saveConfig(env, config);
         }
         const v = tgBuildCustomServerDetail(config, idx, geo);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        await tgEdit(t.token, t.chatId, t.msgId, v.text, v.kb);
         return true;
     }
     if (data === 'cs_flagall' || data === 'cs_flagall_ok') {
         const targets = [];
-        (config.customServers || []).forEach((raw, idx) => {
-            const m = tgParseCustomMeta(raw);
-            if (m?.addr && !startsWithFlagEmoji(m.name)) targets.push({ idx, raw, m, host: m.addr.replace(/[\[\]]/g, '') });
-        });
-        if (!targets.length) { await tgAnswer(token, cb.id, 'All servers already have flags!', true); return true; }
-        if (data === 'cs_flagall') {
-            const v = tgConfirmView(`🚩 Detect countries and prepend flag emojis to <b>${targets.length}</b> unflagged custom server(s)?`, '🚩 Yes, Auto Flag', 'cs_flagall_ok', 'cs:0');
-            await tgEdit(token, chatId, msgId, v.text, v.kb);
-            await tgAnswer(token, cb.id);
-            return true;
-        }
-        await tgAnswer(token, cb.id, `Detecting countries for ${targets.length} server(s)...`);
-        const geoMap = await lookupGeoBatch(env, ctx, targets.map(t => t.host), config, 34);
+        (config.customServers || []).forEach((raw, idx) => { const m = tgParseCustomMeta(raw); if (m?.addr && !startsWithFlagEmoji(m.name)) targets.push({ idx, raw, m, host: m.addr.replace(/[\[\]]/g, '') }); });
+        if (!targets.length) return t.done('All servers already have flags!', true);
+        if (data === 'cs_flagall') return t.confirm(`🚩 Detect countries and prepend flag emojis to <b>${targets.length}</b> unflagged custom server(s)?`, '🚩 Yes, Auto Flag', 'cs_flagall_ok', 'cs:0');
+        await t.done(`Detecting countries for ${targets.length} server(s)...`);
+        const geoMap = await lookupGeoBatch(env, ctx, targets.map(x => x.host), config, 34);
         let updated = 0;
-        for (const t of targets) {
-            const geo = geoMap[t.host];
-            if (geo?.flag) {
-                config.customServers[t.idx] = tgRenameCustomLink(t.raw, `${geo.flag} ${t.m.name}`.trim());
-                updated++;
-            }
-        }
+        targets.forEach(x => { if (geoMap[x.host]?.flag) { config.customServers[x.idx] = tgRenameCustomLink(x.raw, `${geoMap[x.host].flag} ${x.m.name}`.trim()); updated++; } });
         if (updated > 0) config = await saveConfig(env, config);
         const v = tgBuildCustomServersView(config, 0);
-        await tgEdit(token, chatId, msgId, `✅ Flagged <b>${updated}</b> / ${targets.length} server(s).\n\n` + v.text, v.kb);
+        await tgEdit(t.token, t.chatId, t.msgId, `✅ Flagged <b>${updated}</b> / ${targets.length} server(s).\n\n` + v.text, v.kb);
         return true;
     }
-    if (data === 'cs_add' || data.startsWith('cs_ed:') || data.startsWith('cs_ren:')) {
-        const st = await tgGetState(env, chatId);
-        if (data === 'cs_add') {
-            st.mode = 'add_srv';
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, '📝 Send one or more <b>WebSocket</b> server links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>) to add.\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'cs:0' }]] });
-        } else if (data.startsWith('cs_ed:')) {
-            const idx = parseInt(data.slice(6), 10);
-            const curRaw = (config.customServers || [])[idx] || '';
-            st.mode = 'ed_srv'; st.targetIdx = idx;
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `✏️ Replace Custom Server <b>#${idx + 1}</b>\nCurrent:\n<code>${tgEscapeHtml(tgShort(curRaw, 450))}</code>\n\nSend the new link or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
-        } else {
-            const idx = parseInt(data.slice(7), 10);
-            const curName = tgParseCustomMeta((config.customServers || [])[idx])?.name || '';
-            st.mode = 'ren_srv'; st.targetIdx = idx;
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `🏷 Rename Custom Server <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curName || '(none)')}</code>\n\nSend the new name or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
-        }
-        await tgAnswer(token, cb.id);
-        return true;
+    if (data === 'cs_add') return t.prompt('add_srv', '📝 Send one or more server links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>) to add.\n\nSend /cancel to abort.', 'cs:0');
+    if (data.startsWith('cs_ed:')) {
+        const idx = parseInt(data.slice(6), 10);
+        return t.prompt('ed_srv', `✏️ Replace Custom Server <b>#${idx + 1}</b>\nCurrent:\n<code>${tgEscapeHtml(tgShort((config.customServers || [])[idx] || '', 450))}</code>\n\nSend the new link or /cancel:`, `cs_v:${idx}`, { targetIdx: idx });
     }
-    if (data.startsWith('cs_del:')) {
-        const idx = parseInt(data.slice(7), 10);
-        await tgEdit(token, chatId, msgId, `⚠️ Delete Custom Server <b>#${idx + 1}</b>?`, {
-            inline_keyboard: [[{ text: '🗑 Yes, Delete', callback_data: `cs_delok:${idx}` }, { text: 'Cancel', callback_data: `cs_v:${idx}` }]]
-        });
-        await tgAnswer(token, cb.id);
-        return true;
+    if (data.startsWith('cs_ren:')) {
+        const idx = parseInt(data.slice(7), 10), curName = tgParseCustomMeta((config.customServers || [])[idx])?.name || '';
+        return t.prompt('ren_srv', `🏷 Rename Custom Server <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curName || '(none)')}</code>\n\nSend the new name or /cancel:`, `cs_v:${idx}`, { targetIdx: idx });
     }
+    if (data.startsWith('cs_del:')) { const idx = parseInt(data.slice(7), 10); return t.confirm(`⚠️ Delete Custom Server <b>#${idx + 1}</b>?`, '🗑 Yes, Delete', `cs_delok:${idx}`, `cs_v:${idx}`); }
     if (data.startsWith('cs_delok:')) {
         const idx = parseInt(data.slice(9), 10);
-        if (config.customServers?.[idx] !== undefined) {
-            config.customServers.splice(idx, 1);
-            config = await saveConfig(env, config);
-        }
-        const v = tgBuildCustomServersView(config, Math.floor(idx / TG_PAGE_SIZE));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Server deleted!');
-        return true;
+        if (config.customServers?.[idx] !== undefined) { config.customServers.splice(idx, 1); config = await saveConfig(env, config); }
+        return t.show(tgBuildCustomServersView(config, Math.floor(idx / TG_PAGE_SIZE)), 'Server deleted!');
     }
 
-    if (data.startsWith('sl:')) {
-        const v = tgBuildSubLinksView(config, parseInt(data.slice(3), 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
+    if (data.startsWith('sl:')) return t.show(tgBuildSubLinksView(config, parseInt(data.slice(3), 10) || 0));
     if (data.startsWith('sl_v:')) {
-        const idx = parseInt(data.slice(5), 10);
-        const urlStr = (config.defaultSublink || [])[idx] || '';
-        const metaMap = urlStr ? await readSubMetaMap(env) : {};
-        const v = tgBuildSubLinkDetail(config, idx, metaMap[urlStr] || null);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+        const idx = parseInt(data.slice(5), 10), urlStr = (config.defaultSublink || [])[idx] || '';
+        return t.show(tgBuildSubLinkDetail(config, idx, urlStr ? (await readSubMetaMap(env))[urlStr] : null));
     }
     if (data.startsWith('sl_dedup:')) {
-        const idx = parseInt(data.slice(9), 10);
-        const urlStr = (config.defaultSublink || [])[idx];
-        if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
+        const idx = parseInt(data.slice(9), 10), urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) return t.done('Not found', true);
         if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object') config.sublinkDedupe = {};
-        if (config.sublinkDedupe[urlStr] === false) delete config.sublinkDedupe[urlStr];
-        else config.sublinkDedupe[urlStr] = false;
+        if (config.sublinkDedupe[urlStr] === false) delete config.sublinkDedupe[urlStr]; else config.sublinkDedupe[urlStr] = false;
         config = await saveConfig(env, config);
-        const v = tgBuildSubLinkDetail(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, config.sublinkDedupe[urlStr] === false ? 'Dedupe OFF for this link' : 'Dedupe ON for this link');
-        return true;
+        return t.show(tgBuildSubLinkDetail(config, idx, (await readSubMetaMap(env))[urlStr] || null), config.sublinkDedupe[urlStr] === false ? 'Dedupe OFF for this link' : 'Dedupe ON for this link');
     }
     if (data.startsWith('sl_det:')) {
-        const idx = parseInt(data.slice(7), 10);
-        const urlStr = (config.defaultSublink || [])[idx];
-        if (!urlStr) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
-        await tgAnswer(token, cb.id, 'Fetching title & traffic info...');
+        const idx = parseInt(data.slice(7), 10), urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) return t.done('Not found', true);
+        await t.done('Fetching title & traffic info...');
         const meta = await detectSubLinkMeta(urlStr, env, ctx, true);
-        if (meta.name) {
-            if (!config.sublinkNames || typeof config.sublinkNames !== 'object') config.sublinkNames = {};
-            config.sublinkNames[urlStr] = meta.name;
-            config = await saveConfig(env, config);
-        }
+        if (meta.name) { if (!config.sublinkNames) config.sublinkNames = {}; config.sublinkNames[urlStr] = meta.name; config = await saveConfig(env, config); }
         const v = tgBuildSubLinkDetail(config, idx, meta);
-        const note = (meta.name || meta.userinfo) ? '✅ Updated subscription info!\n\n' : 'ℹ️ No title or traffic headers found.\n\n';
-        await tgEdit(token, chatId, msgId, note + v.text, v.kb);
+        await tgEdit(t.token, t.chatId, t.msgId, ((meta.name || meta.userinfo) ? '✅ Updated subscription info!\n\n' : 'ℹ️ No title or traffic headers found.\n\n') + v.text, v.kb);
         return true;
     }
-    if (data === 'sl_add' || data.startsWith('sl_ren:')) {
-        const st = await tgGetState(env, chatId);
-        if (data === 'sl_add') {
-            st.mode = 'add_sub';
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'sl:0' }]] });
-        } else {
-            const idx = parseInt(data.slice(7), 10);
-            const subUrl = (config.defaultSublink || [])[idx] || '';
-            const curLbl = (config.sublinkNames || {})[subUrl] || '';
-            st.mode = 'ren_sub'; st.targetIdx = idx;
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `🏷 Rename External Sub Link <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curLbl || '(unnamed)')}</code>\n\nSend a new label (or <code>-</code> to clear, /cancel to abort):`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `sl_v:${idx}` }]] });
-        }
-        await tgAnswer(token, cb.id);
-        return true;
+    if (data === 'sl_add') return t.prompt('add_sub', '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', 'sl:0');
+    if (data.startsWith('sl_ren:')) {
+        const idx = parseInt(data.slice(7), 10), curLbl = (config.sublinkNames || {})[(config.defaultSublink || [])[idx] || ''] || '';
+        return t.prompt('ren_sub', `🏷 Rename External Sub Link <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curLbl || '(unnamed)')}</code>\n\nSend a new label (or <code>-</code> to clear, /cancel to abort):`, `sl_v:${idx}`, { targetIdx: idx });
     }
-    if (data.startsWith('sl_del:')) {
-        const idx = parseInt(data.slice(7), 10);
-        await tgEdit(token, chatId, msgId, `⚠️ Delete External Sub Link <b>#${idx + 1}</b>?`, {
-            inline_keyboard: [[{ text: '🗑 Yes, Delete', callback_data: `sl_delok:${idx}` }, { text: 'Cancel', callback_data: `sl_v:${idx}` }]]
-        });
-        await tgAnswer(token, cb.id);
-        return true;
-    }
+    if (data.startsWith('sl_del:')) { const idx = parseInt(data.slice(7), 10); return t.confirm(`⚠️ Delete External Sub Link <b>#${idx + 1}</b>?`, '🗑 Yes, Delete', `sl_delok:${idx}`, `sl_v:${idx}`); }
     if (data.startsWith('sl_delok:')) {
-        const idx = parseInt(data.slice(9), 10);
-        const removed = config.defaultSublink?.[idx];
+        const idx = parseInt(data.slice(9), 10), removed = config.defaultSublink?.[idx];
         if (removed !== undefined) {
             config.defaultSublink.splice(idx, 1);
             if (config.sublinkNames?.[removed] && !config.defaultSublink.includes(removed)) delete config.sublinkNames[removed];
             if (config.sublinkDedupe && (removed in config.sublinkDedupe) && !config.defaultSublink.includes(removed)) delete config.sublinkDedupe[removed];
             config = await saveConfig(env, config);
         }
-        const v = tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Sub link deleted!');
-        return true;
+        return t.show(tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE)), 'Sub link deleted!');
     }
 
-    if (data.startsWith('ip:')) {
-        const [, filter, pageStr] = data.split(':');
-        const v = tgBuildIpPoolView(config, filter || 'all', parseInt(pageStr, 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
-    if (data.startsWith('ip_v:')) {
-        const [, idxStr, filter, pageStr] = data.split(':');
-        const v = tgBuildIpDetail(config, parseInt(idxStr, 10), filter || 'all', parseInt(pageStr, 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
-    if (data === 'ip_add' || data.startsWith('ip_ed:')) {
-        const st = await tgGetState(env, chatId);
-        if (data === 'ip_add') {
-            st.mode = 'add_ip';
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, '🌐 Send IP(s), CIDR(s), or domain(s) (comma or newline separated) to add to Global Pool.\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'ip:all:0' }]] });
-        } else {
-            const idx = parseInt(data.slice(6), 10);
-            st.mode = 'ed_ip'; st.targetIdx = idx;
-            await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `✏️ Current: <code>${tgEscapeHtml(config.ipList?.[idx] || '')}</code>\nSend the new IP / CIDR / Domain value:\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `ip_v:${idx}:all:0` }]] });
-        }
-        await tgAnswer(token, cb.id);
-        return true;
+    if (data.startsWith('ip:')) { const [, flt, pStr] = data.split(':'); return t.show(tgBuildIpPoolView(config, flt || 'all', parseInt(pStr, 10) || 0)); }
+    if (data.startsWith('ip_v:')) { const [, idxStr, flt, pStr] = data.split(':'); return t.show(tgBuildIpDetail(config, parseInt(idxStr, 10), flt || 'all', parseInt(pStr, 10) || 0)); }
+    if (data === 'ip_add') return t.prompt('add_ip', '🌐 Send IP(s), CIDR(s), or domain(s) (comma or newline separated) to add to Global Pool.\n\nSend /cancel to abort.', 'ip:all:0');
+    if (data.startsWith('ip_ed:')) {
+        const idx = parseInt(data.slice(6), 10);
+        return t.prompt('ed_ip', `✏️ Current: <code>${tgEscapeHtml(config.ipList?.[idx] || '')}</code>\nSend the new IP / CIDR / Domain value:\n\nSend /cancel to abort.`, `ip_v:${idx}:all:0`, { targetIdx: idx });
     }
     if (data.startsWith('ip_del:')) {
-        const [, idxStr, filter, pageStr] = data.split(':');
-        const idx = parseInt(idxStr, 10);
-        const val = config.ipList?.[idx];
-        if (val === undefined) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
-        const v = tgConfirmView(`⚠️ Remove <code>${tgEscapeHtml(val)}</code> from IP / Domain Pool?`, '🗑 Yes, Delete', `ip_delok:${idx}:${filter || 'all'}:${pageStr || 0}`, `ip_v:${idx}:${filter || 'all'}:${pageStr || 0}`);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+        const [, idxStr, flt, pStr] = data.split(':'), idx = parseInt(idxStr, 10), val = config.ipList?.[idx];
+        if (val === undefined) return t.done('Not found', true);
+        return t.confirm(`⚠️ Remove <code>${tgEscapeHtml(val)}</code> from IP / Domain Pool?`, '🗑 Yes, Delete', `ip_delok:${idx}:${flt || 'all'}:${pStr || 0}`, `ip_v:${idx}:${flt || 'all'}:${pStr || 0}`);
     }
     if (data.startsWith('ip_delok:')) {
-        const [, idxStr, filter, pageStr] = data.split(':');
-        const idx = parseInt(idxStr, 10);
-        if (config.ipList?.[idx] !== undefined) {
-            config.ipList.splice(idx, 1);
-            config = await saveConfig(env, config);
-        }
-        const v = tgBuildIpPoolView(config, filter || 'all', parseInt(pageStr, 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Removed from pool!');
-        return true;
+        const [, idxStr, flt, pStr] = data.split(':'), idx = parseInt(idxStr, 10);
+        if (config.ipList?.[idx] !== undefined) { config.ipList.splice(idx, 1); config = await saveConfig(env, config); }
+        return t.show(tgBuildIpPoolView(config, flt || 'all', parseInt(pStr, 10) || 0), 'Removed from pool!');
     }
     if (data === 'ip_dedup') {
-        const all = config.ipList || [];
-        const dupCount = all.length - new Set(all.map(tgPoolNormalize).filter(Boolean)).size;
-        if (!dupCount) { await tgAnswer(token, cb.id, 'No duplicates found', true); return true; }
-        const v = tgConfirmView(`🧹 Remove <b>${dupCount}</b> duplicate entry(s) from the Global IP / Domain Pool?`, '🧹 Yes, Dedupe', 'ip_dedup_ok', 'ip:all:0');
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+        const all = config.ipList || [], dupCount = all.length - new Set(all.map(tgPoolNormalize).filter(Boolean)).size;
+        return dupCount ? t.confirm(`🧹 Remove <b>${dupCount}</b> duplicate entry(s) from the Global IP / Domain Pool?`, '🧹 Yes, Dedupe', 'ip_dedup_ok', 'ip:all:0') : t.done('No duplicates found', true);
     }
     if (data === 'ip_dedup_ok') {
-        const seen = new Set();
-        const before = (config.ipList || []).length;
-        config.ipList = (config.ipList || []).filter(item => {
-            const k = tgPoolNormalize(item);
-            if (!k || seen.has(k)) return false;
-            seen.add(k);
-            return true;
-        });
+        const seen = new Set(), before = (config.ipList || []).length;
+        config.ipList = (config.ipList || []).filter(item => { const k = tgPoolNormalize(item); if (!k || seen.has(k)) return false; seen.add(k); return true; });
         const removed = before - config.ipList.length;
         if (removed > 0) config = await saveConfig(env, config);
-        const v = tgBuildIpPoolView(config, 'all', 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, removed ? `Removed ${removed} duplicate(s)!` : 'No duplicates found');
-        return true;
+        return t.show(tgBuildIpPoolView(config, 'all', 0), removed ? `Removed ${removed} duplicate(s)!` : 'No duplicates found');
     }
 
-    if (data.startsWith('dom_l:')) {
-        const [, kind, pageStr] = data.split(':');
-        const v = tgBuildDomainListView(config, kind, parseInt(pageStr, 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
-    if (data.startsWith('dom_add:')) {
-        const kind = data.slice(8);
-        const st = await tgGetState(env, chatId);
-        st.mode = kind === 'p' ? 'add_dom_p' : 'add_dom_w';
-        await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, `☁️ Send ${kind === 'p' ? 'Pages' : 'Worker'} domain(s) (comma or newline separated).\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `dom_l:${kind}:0` }]] });
-        await tgAnswer(token, cb.id);
-        return true;
-    }
+    if (data.startsWith('dom_l:')) { const [, kind, pStr] = data.split(':'); return t.show(tgBuildDomainListView(config, kind, parseInt(pStr, 10) || 0)); }
+    if (data.startsWith('dom_add:')) { const kind = data.slice(8); return t.prompt(kind === 'p' ? 'add_dom_p' : 'add_dom_w', `☁️ Send ${kind === 'p' ? 'Pages' : 'Worker'} domain(s) (comma or newline separated).\n\nSend /cancel to abort.`, `dom_l:${kind}:0`); }
     if (data.startsWith('dom_del:')) {
-        const [, kind, idxStr, pageStr] = data.split(':');
-        const idx = parseInt(idxStr, 10);
-        const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
-        const dom = arr?.[idx];
-        if (!dom) { await tgAnswer(token, cb.id, 'Not found', true); return true; }
-        const v = tgConfirmView(`⚠️ Remove ${kind === 'p' ? 'Pages' : 'Worker'} domain <code>${tgEscapeHtml(dom)}</code>?`, '🗑 Yes, Remove', `dom_delok:${kind}:${idx}:${pageStr || 0}`, `dom_l:${kind}:${pageStr || 0}`);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+        const [, kind, idxStr, pStr] = data.split(':'), idx = parseInt(idxStr, 10), dom = (kind === 'p' ? config.domainsPages : config.domainsWorker)?.[idx];
+        return dom ? t.confirm(`⚠️ Remove ${kind === 'p' ? 'Pages' : 'Worker'} domain <code>${tgEscapeHtml(dom)}</code>?`, '🗑 Yes, Remove', `dom_delok:${kind}:${idx}:${pStr || 0}`, `dom_l:${kind}:${pStr || 0}`) : t.done('Not found', true);
     }
     if (data.startsWith('dom_delok:')) {
-        const [, kind, idxStr, pageStr] = data.split(':');
-        const idx = parseInt(idxStr, 10);
-        const arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
-        if (arr?.[idx] !== undefined) {
-            arr.splice(idx, 1);
-            config = await saveConfig(env, config);
-        }
-        const v = tgBuildDomainListView(config, kind, parseInt(pageStr, 10) || 0);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Domain removed!');
-        return true;
+        const [, kind, idxStr, pStr] = data.split(':'), idx = parseInt(idxStr, 10), arr = kind === 'p' ? config.domainsPages : config.domainsWorker;
+        if (arr?.[idx] !== undefined) { arr.splice(idx, 1); config = await saveConfig(env, config); }
+        return t.show(tgBuildDomainListView(config, kind, parseInt(pStr, 10) || 0), 'Domain removed!');
     }
-
     if (data.startsWith('pt:')) {
-        const [, kind, portStr] = data.split(':');
-        const port = parseInt(portStr, 10);
-        const key = kind === 'n' ? 'portListNoTLS' : 'portListTLS';
+        const [, kind, portStr] = data.split(':'), port = parseInt(portStr, 10), key = kind === 'n' ? 'portListNoTLS' : 'portListTLS';
         const cur = new Set(config[key] || []);
         if (cur.has(port)) cur.delete(port); else cur.add(port);
         config[key] = [...cur];
-        config = await saveConfig(env, config);
-        const v = tgBuildPortsView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, `Port ${port} ${cur.has(port) ? 'enabled' : 'disabled'}`);
-        return true;
+        return t.show(tgBuildPortsView(await saveConfig(env, config)), `Port ${port} ${cur.has(port) ? 'enabled' : 'disabled'}`);
     }
-
     return false;
 }
 
@@ -5150,110 +4716,52 @@ function tgBuildSubPortsView(config, idx) {
     return { text: `<b>🔌 Custom Ports — ${tgEscapeHtml(sub.name)}</b>\nTap ports to toggle:`, kb: { inline_keyboard: rows } };
 }
 
-async function handleSubEditorCallback(cb, env, config) {
-    const token = config.telegramBotToken;
-    const chatId = String(cb.message?.chat?.id || '');
-    const msgId = cb.message?.message_id;
+async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env, config)) {
     const data = String(cb.data || '');
-
-    if (data === 'sub_new') {
-        const v = tgBuildNewSubMenu();
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
+    if (data === 'sub_new') return t.show(tgBuildNewSubMenu());
     if (data.startsWith('sub_mk:')) {
         const kind = data.slice(7);
-        const path = '/sub-' + generateRandomToken(6).toLowerCase();
-        const base = { ...BASE_SUB_DEFAULTS, id: 'sub_' + generateRandomToken(6), enabled: true, path };
-        if (kind === 'fnf') {
-            Object.assign(base, {
-                name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf',
-                fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '',
-                fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, randomizeHeaders: false
-            });
-        } else if (kind === 'xr') {
-            Object.assign(base, { name: 'Xray Standard', coreType: 'xray' });
-        } else {
-            Object.assign(base, { name: 'Sing-box Clean', coreType: 'singbox' });
-        }
+        const base = { ...BASE_SUB_DEFAULTS, id: 'sub_' + generateRandomToken(6), enabled: true, path: '/sub-' + generateRandomToken(6).toLowerCase() };
+        if (kind === 'fnf') Object.assign(base, { name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf', fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '', fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, headersMode: 'none', randomizeHeaders: false });
+        else if (kind === 'xr') Object.assign(base, { name: 'Xray Standard', coreType: 'xray' });
+        else Object.assign(base, { name: 'Sing-box Clean', coreType: 'singbox' });
         config.subscriptions.push(normalizeSubscription(base));
-        config = await saveConfig(env, config);
-        const v = tgBuildSubEditHub(config, config.subscriptions.length - 1);
-        await tgEdit(token, chatId, msgId, '✅ Subscription created!\n\n' + v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Created!');
-        return true;
+        const saved = await saveConfig(env, config);
+        const v = tgBuildSubEditHub(saved, saved.subscriptions.length - 1);
+        return t.show({ text: '✅ Subscription created!\n\n' + v.text, kb: v.kb }, 'Created!');
     }
 
     if (!data.startsWith('se')) return false;
-    const parts = data.split(':');
-    const cmd = parts[0];
-    const idx = parseInt(parts[1], 10);
+    const parts = data.split(':'), cmd = parts[0], idx = parseInt(parts[1], 10);
     const sub = (config.subscriptions || [])[idx];
-    if (!sub) { await tgAnswer(token, cb.id, 'Subscription not found', true); return true; }
+    if (!sub) return t.done('Subscription not found', true);
 
-    if (cmd === 'se') { const v = tgBuildSubEditHub(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_modes') { const v = tgBuildSubModesView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_trs') { const v = tgBuildSubTransportsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_tr') {
-        const tr = parts[2];
-        const set = new Set(normalizeTransports(sub.allowedTransports));
-        if (set.has(tr)) {
-            if (set.size <= 1) { await tgAnswer(token, cb.id, 'Keep at least 1 transport selected', true); return true; }
-            set.delete(tr);
-        } else if (ALL_TRANSPORTS.includes(tr)) set.add(tr);
-        sub.allowedTransports = [...set];
-        config = await saveConfig(env, config);
-        const v = tgBuildSubTransportsView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
-    }
-    if (cmd === 'se_frag') { const v = tgBuildSubFragView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_ech') { const v = tgBuildSubEchView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_tls') { const v = tgBuildSubTlsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_adv') { const v = tgBuildSubAdvView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_pt') { const v = tgBuildSubPortsView(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
-    if (cmd === 'se_toks') { const v = tgBuildSubTokenPicker(config, idx); await tgEdit(token, chatId, msgId, v.text, v.kb); await tgAnswer(token, cb.id); return true; }
+    const viewMap = { se: tgBuildSubEditHub, se_modes: tgBuildSubModesView, se_trs: tgBuildSubTransportsView, se_frag: tgBuildSubFragView, se_ech: tgBuildSubEchView, se_tls: tgBuildSubTlsView, se_adv: tgBuildSubAdvView, se_pt: tgBuildSubPortsView, se_toks: tgBuildSubTokenPicker };
+    if (viewMap[cmd]) return t.show(viewMap[cmd](config, idx));
+
     if (cmd === 'se_tok') {
-        const t = (config.proxyTokens || [])[parseInt(parts[2], 10)];
-        if (t) { sub.proxyAuthMode = 'token'; sub.proxyTokenId = t.id; config = await saveConfig(env, config); }
-        const v = tgBuildSubAdvView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Token assigned!');
-        return true;
+        const tok = (config.proxyTokens || [])[parseInt(parts[2], 10)];
+        if (tok) { sub.proxyAuthMode = 'token'; sub.proxyTokenId = tok.id; config = await saveConfig(env, config); }
+        return t.show(tgBuildSubAdvView(config, idx), 'Token assigned!');
     }
-
-    if (cmd === 'se_rpath') {
-        const v = tgConfirmView(`⚠️ Generate a new random path for <b>${tgEscapeHtml(sub.name)}</b>?\nCurrent clients subscribed to <code>${tgEscapeHtml(sub.path)}</code> will need the new URL.`, '🎲 Yes, Change Path', `se_rpath_ok:${idx}`, `se:${idx}`);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+    if (cmd === 'se_tr' || cmd === 'se_m') {
+        const val = parts[2];
+        const isTr = cmd === 'se_tr';
+        const set = new Set(isTr ? normalizeTransports(sub.allowedTransports) : (sub.genModes || []));
+        if (set.has(val)) {
+            if (set.size <= 1 && (isTr || !cleanStr(sub.extraServers))) return t.done(`Keep at least 1 ${isTr ? 'transport' : 'mode'} active`, true);
+            set.delete(val);
+        } else if (!isTr || ALL_TRANSPORTS.includes(val)) set.add(val);
+        if (isTr) sub.allowedTransports = [...set]; else sub.genModes = [...set];
+        return t.show((isTr ? tgBuildSubTransportsView : tgBuildSubModesView)(await saveConfig(env, config), idx));
     }
+    if (cmd === 'se_rpath') return t.confirm(`⚠️ Generate a new random path for <b>${tgEscapeHtml(sub.name)}</b>?\nCurrent clients subscribed to <code>${tgEscapeHtml(sub.path)}</code> will need the new URL.`, '🎲 Yes, Change Path', `se_rpath_ok:${idx}`, `se:${idx}`);
     if (cmd === 'se_rpath_ok') {
         const taken = new Set([normalizePath(config.adminPath, '/panel').toLowerCase(), ...(config.subscriptions || []).map(s => normalizePath(s.path).toLowerCase())]);
         let nextP = '';
         do { nextP = '/' + tgRandomSecret(16); } while (taken.has(nextP.toLowerCase()));
         sub.path = nextP;
-        config = await saveConfig(env, config);
-        const v = tgBuildSubEditHub(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Random path generated!');
-        return true;
-    }
-    if (cmd === 'se_m') {
-        const mode = parts[2];
-        const set = new Set(sub.genModes || []);
-        if (set.has(mode)) {
-            if (set.size <= 1 && !cleanStr(sub.extraServers)) { await tgAnswer(token, cb.id, 'Keep at least 1 mode active', true); return true; }
-            set.delete(mode);
-        } else set.add(mode);
-        sub.genModes = [...set];
-        config = await saveConfig(env, config);
-        const v = tgBuildSubModesView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+        return t.show(tgBuildSubEditHub(await saveConfig(env, config), idx), 'Random path generated!');
     }
     if (cmd === 'se_fm') {
         sub.fragmentMode = parts[2];
@@ -5263,23 +4771,13 @@ async function handleSubEditorCallback(cb, env, config) {
             if (!sub.fnfFmId) sub.fnfFmId = config.fmPresets?.[0]?.id || '';
             if (sub.fpMode === 'random_list') sub.fpMode = 'unsafe';
         }
-        config = await saveConfig(env, config);
-        const v = tgBuildSubFragView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Method updated');
-        return true;
+        return t.show(tgBuildSubFragView(await saveConfig(env, config), idx), 'Method updated');
     }
     if (cmd === 'se_cs' || cmd === 'se_fmp') {
-        const pIdx = parseInt(parts[2], 10);
         const list = cmd === 'se_cs' ? (config.csPresets || []) : (config.fmPresets || []);
-        if (list[pIdx]) {
-            if (cmd === 'se_cs') sub.fnfCsId = list[pIdx].id; else sub.fnfFmId = list[pIdx].id;
-            config = await saveConfig(env, config);
-        }
-        const v = tgBuildSubFragView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Preset selected');
-        return true;
+        const p = list[parseInt(parts[2], 10)];
+        if (p) { if (cmd === 'se_cs') sub.fnfCsId = p.id; else sub.fnfFmId = p.id; config = await saveConfig(env, config); }
+        return t.show(tgBuildSubFragView(config, idx), 'Preset selected');
     }
     if (cmd === 'se_echp' || cmd === 'se_echs') {
         if (cmd === 'se_echp') {
@@ -5290,60 +4788,36 @@ async function handleSubEditorCallback(cb, env, config) {
             const ord = ['modern', 'legacy', 'outbound_only'];
             sub.echSingboxMode = ord[(ord.indexOf(sub.echSingboxMode || 'modern') + 1) % ord.length];
         }
-        config = await saveConfig(env, config);
-        const v = tgBuildSubEchView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'ECH updated');
-        return true;
+        return t.show(tgBuildSubEchView(await saveConfig(env, config), idx), 'ECH updated');
     }
     if (cmd === 'se_ptg') {
-        const kind = parts[2], port = parseInt(parts[3], 10);
-        const key = kind === 'n' ? 'customPortsNoTLS' : 'customPortsTLS';
+        const key = parts[2] === 'n' ? 'customPortsNoTLS' : 'customPortsTLS', port = parseInt(parts[3], 10);
         const set = new Set(sub[key] || []);
         if (set.has(port)) set.delete(port); else set.add(port);
         sub[key] = [...set];
-        config = await saveConfig(env, config);
-        const v = tgBuildSubPortsView(config, idx);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id);
-        return true;
+        return t.show(tgBuildSubPortsView(await saveConfig(env, config), idx));
     }
     if (cmd === 'se_t') {
         const field = parts[2];
         const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
-        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'randomizeSniPrefix', 'echKeepOriginal'].includes(field)) {
-            sub[field] = !sub[field];
-        } else if (field === 'allowInsecure') {
-            const cur = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure ? 'true' : 'false');
-            const nxt = cycle(['true', 'false', 'original'], cur);
-            sub.allowInsecure = nxt === 'original' ? 'original' : (nxt === 'true');
-        } else if (field === 'headersMode') {
-            sub.headersMode = cycle(['random', 'custom', 'original', 'none'], sub.headersMode || 'random');
-            sub.randomizeHeaders = sub.headersMode === 'random';
-        } else if (field === 'subPrefixMode') {
-            sub.subPrefixMode = sub.subPrefixMode === 'name' ? 'index' : 'name';
-        } else if (field === 'fpMode') {
-            sub.fpMode = cycle(['random_list', 'original', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
-        } else if (field === 'alpnMode') {
-            sub.alpnMode = cycle(['random_list', 'original', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
-        } else if (field === 'packetEncoding') {
-            sub.packetEncoding = cycle(['xudp', 'packet', 'original', 'none'], sub.packetEncoding || 'xudp');
-        } else if (field === 'proxyAuthMode') {
-            sub.proxyAuthMode = cycle(['inherit', 'disabled', 'token'], sub.proxyAuthMode || 'inherit');
-        } else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
+        if (['includeCustomServers', 'includeSubLinks', 'dedupeServers', 'randomizeSniPrefix', 'echKeepOriginal'].includes(field)) sub[field] = !sub[field];
+        else if (field === 'allowInsecure') { const nxt = cycle(['true', 'false', 'original'], sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure ? 'true' : 'false')); sub.allowInsecure = nxt === 'original' ? 'original' : (nxt === 'true'); }
+        else if (field === 'headersMode') { sub.headersMode = cycle(['random', 'custom', 'original', 'none'], sub.headersMode || 'random'); sub.randomizeHeaders = sub.headersMode === 'random'; }
+        else if (field === 'subPrefixMode') sub.subPrefixMode = sub.subPrefixMode === 'name' ? 'index' : 'name';
+        else if (field === 'fpMode') sub.fpMode = cycle(['random_list', 'original', 'unsafe', 'none', 'omit', 'chrome', 'firefox', 'safari', 'ios', 'android', 'random'], sub.fpMode || 'random_list');
+        else if (field === 'alpnMode') sub.alpnMode = cycle(['random_list', 'original', 'h3', 'h2', 'http/1.1', 'none'], sub.alpnMode || 'random_list');
+        else if (field === 'packetEncoding') sub.packetEncoding = cycle(['xudp', 'packet', 'original', 'none'], sub.packetEncoding || 'xudp');
+        else if (field === 'proxyAuthMode') sub.proxyAuthMode = cycle(['inherit', 'disabled', 'token'], sub.proxyAuthMode || 'inherit');
+        else if (['ipPoolMode', 'domainsMode', 'portsMode'].includes(field)) {
             sub[field] = cycle(['global', 'custom', 'direct'], sub[field] || 'global');
             if (field === 'portsMode' && sub.portsMode === 'custom' && !sub.customPortsTLS?.length && !sub.customPortsNoTLS?.length) {
-                sub.customPortsTLS = [...(config.portListTLS || [443])];
-                sub.customPortsNoTLS = [...(config.portListNoTLS || [80])];
+                sub.customPortsTLS = [...(config.portListTLS || [443])]; sub.customPortsNoTLS = [...(config.portListNoTLS || [80])];
             }
         }
-        config = await saveConfig(env, config);
+        const saved = await saveConfig(env, config);
         const isTls = ['fpMode', 'alpnMode', 'allowInsecure', 'randomizeSniPrefix', 'headersMode', 'packetEncoding'].includes(field);
         const isAdv = ['proxyAuthMode', 'ipPoolMode', 'domainsMode', 'portsMode'].includes(field);
-        const v = field === 'echKeepOriginal' ? tgBuildSubEchView(config, idx) : (isTls ? tgBuildSubTlsView(config, idx) : (isAdv ? tgBuildSubAdvView(config, idx) : tgBuildSubEditHub(config, idx)));
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
-        await tgAnswer(token, cb.id, 'Saved');
-        return true;
+        return t.show((field === 'echKeepOriginal' ? tgBuildSubEchView : (isTls ? tgBuildSubTlsView : (isAdv ? tgBuildSubAdvView : tgBuildSubEditHub)))(saved, idx), 'Saved');
     }
 
     const curEch = [sub.echConfig, sub.echDns].filter(Boolean).join('+');
@@ -5359,15 +4833,7 @@ async function handleSubEditorCallback(cb, env, config) {
         se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Current Website URL: <code>${tgEscapeHtml(sub.profileWebPageUrl || '(global default)')}</code>\nSend override URL (or <code>-</code> for global default):` },
         se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Current Support URL: <code>${tgEscapeHtml(sub.supportUrl || '(global default)')}</code>\nSend override URL (or <code>-</code> for global default):` }
     };
-    if (promptMap[cmd]) {
-        const p = promptMap[cmd];
-        const st = await tgGetState(env, chatId);
-        st.mode = p.mode; st.targetIdx = idx;
-        await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, p.msg + '\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: p.back }]] });
-        await tgAnswer(token, cb.id);
-        return true;
-    }
+    if (promptMap[cmd]) return t.prompt(promptMap[cmd].mode, promptMap[cmd].msg + '\n\nSend /cancel to abort.', promptMap[cmd].back, { targetIdx: idx });
     return false;
 }
 
@@ -7807,11 +7273,21 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         </div>
                         <div class="field">
                             <label class="field-label">EarlyData Length</label>
-                            <input type="text" id="sm-earlyDataLength" class="mono" placeholder="2560 or original">
+                            <select id="sm-earlyDataLengthMode">
+                                <option value="none">Omit / Remove (Do not include)</option>
+                                <option value="original">Keep Original Server</option>
+                                <option value="custom">Custom value...</option>
+                            </select>
+                            <input type="text" id="sm-earlyDataLength" class="mono hidden" style="margin-top:5px;" placeholder="e.g. 2560">
                         </div>
                         <div class="field" style="grid-column: 1 / -1;">
                             <label class="field-label">EarlyData Header Name</label>
-                            <input type="text" id="sm-earlyDataName" class="mono" placeholder="Sec-WebSocket-Protocol or original">
+                            <select id="sm-earlyDataNameMode">
+                                <option value="none">Omit / Remove (Do not include)</option>
+                                <option value="original">Keep Original Server</option>
+                                <option value="custom">Custom value...</option>
+                            </select>
+                            <input type="text" id="sm-earlyDataName" class="mono hidden" style="margin-top:5px;" placeholder="e.g. Sec-WebSocket-Protocol">
                         </div>
                     </div>
                     <div style="margin: 10px 0 6px;">
@@ -8901,6 +8377,27 @@ function copyText(txt) {
     navigator.clipboard.writeText(txt).then(() => toast('Copied to clipboard!')).catch(() => toast('Copy failed', 'error'));
 }
 
+const api = {
+    async json(path, body = null, method = 'POST') {
+        const init = { method };
+        if (body !== null) {
+            init.headers = { 'Content-Type': 'application/json' };
+            init.body = JSON.stringify(body);
+        }
+        const res = await fetch(ADMIN_PATH + path, init);
+        if (!res.ok) throw new Error((await res.text().catch(() => '')) || ('HTTP ' + res.status));
+        return res.json();
+    },
+    async withBtn(btn, busyText, fn) {
+        if (!btn) return fn();
+        const prev = btn.textContent;
+        btn.disabled = true;
+        if (busyText !== null) btn.textContent = busyText;
+        try { return await fn(); }
+        finally { btn.disabled = false; btn.textContent = prev; }
+    }
+};
+
 function tgPostEvent(eventType, eventData) {
     try {
         const serialized = eventData === undefined ? '' : JSON.stringify(eventData);
@@ -9965,30 +9462,16 @@ window.detectSublinkNameInModal = async () => {
         document.getElementById('sln-name').value = hashTitle;
         return toast('Detected name from URL: ' + hashTitle);
     }
-    const btn = document.getElementById('sln-detect-btn');
-    btn.disabled = true; btn.textContent = '...';
-    try {
-        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ urls: [url] })
-        });
-        const data = await res.json();
-        if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
-        const found = data.names?.[url] || '';
-        if (found) {
-            document.getElementById('sln-name').value = found;
-            toast('Detected name: ' + found);
-        } else if (data.meta?.[url]?.userinfo) {
-            toast('Updated traffic/expiry info (no title header found)', 'info');
-        } else {
-            toast('No subscription title or traffic header found', 'info');
-        }
-    } catch (e) {
-        toast('Detect failed: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = 'Detect';
-    }
+    await api.withBtn(document.getElementById('sln-detect-btn'), '...', async () => {
+        try {
+            const data = await api.json('/sublink-meta', { urls: [url] });
+            if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
+            const found = data.names?.[url] || '';
+            if (found) { document.getElementById('sln-name').value = found; toast('Detected name: ' + found); }
+            else if (data.meta?.[url]?.userinfo) toast('Updated traffic/expiry info (no title header found)', 'info');
+            else toast('No subscription title or traffic header found', 'info');
+        } catch (e) { toast('Detect failed: ' + e.message, 'error'); }
+    });
 };
 
 window.saveSublinkNameModal = () => {
@@ -10107,13 +9590,9 @@ window.resetGeoProviders = async () => {
 };
 
 window.clearGeoCache = async () => {
-    const ok = await confirmDelete('Clear GeoIP Cache', 'Clear all cached IP/Domain country lookups (7-day KV cache)?', 'KV Key: geo_cache_map', 'Clear Cache', 'primary');
-    if (!ok) return;
-    try {
-        const res = await fetch(ADMIN_PATH + '/clear-geo-cache', { method: 'POST' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        toast('GeoIP cache cleared');
-    } catch (e) { toast('Clear cache failed: ' + e.message, 'error'); }
+    if (!(await confirmDelete('Clear GeoIP Cache', 'Clear all cached IP/Domain country lookups (7-day KV cache)?', 'KV Key: geo_cache_map', 'Clear Cache', 'primary'))) return;
+    try { await api.json('/clear-geo-cache'); toast('GeoIP cache cleared'); }
+    catch (e) { toast('Clear cache failed: ' + e.message, 'error'); }
 };
 
 function syncGeoProviderModal() {
@@ -10163,52 +9642,34 @@ window.saveGeoProviderModal = () => {
     closeModal('geo-provider-modal');
 };
 
-async function runGeoProviderTest(provider, target) {
-    const res = await fetch(ADMIN_PATH + '/geo-test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, target })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
-}
+const runGeoProviderTest = (provider, target) => api.json('/geo-test', { provider, target });
 
 window.testGeoProviderInModal = async () => {
     const p = collectGeoProviderFromModal();
     if (!p.url) return toast('Enter an API URL Template first', 'error');
     const target = document.getElementById('gp-test-target').value.trim() || '8.8.8.8';
-    const btn = document.getElementById('gp-test-btn');
     const out = document.getElementById('gp-test-result');
-    btn.disabled = true; btn.textContent = 'Testing...';
     out.textContent = 'Querying provider...';
-    try {
-        const d = await runGeoProviderTest(p, target);
-        if (d.ok && d.result) {
-            out.innerHTML = '<span class="badge badge-success">Success (' + d.ms + ' ms)</span> <span class="mono">' + escapeHtml((d.result.flag ? d.result.flag + ' ' : '') + d.result.countryName + ' (' + d.result.countryCode + ') · IP: ' + (d.result.ip || d.resolvedIp)) + '</span>';
-        } else {
-            out.innerHTML = '<span class="badge badge-danger">Failed (' + d.ms + ' ms)</span> <span>Could not parse valid country_code from response.</span>';
-        }
-    } catch (e) {
-        out.innerHTML = '<span class="badge badge-danger">Error</span> <span>' + escapeHtml(e.message) + '</span>';
-    } finally {
-        btn.disabled = false; btn.textContent = 'Test';
-    }
+    await api.withBtn(document.getElementById('gp-test-btn'), 'Testing...', async () => {
+        try {
+            const d = await runGeoProviderTest(p, target);
+            out.innerHTML = (d.ok && d.result)
+                ? '<span class="badge badge-success">Success (' + d.ms + ' ms)</span> <span class="mono">' + escapeHtml((d.result.flag ? d.result.flag + ' ' : '') + d.result.countryName + ' (' + d.result.countryCode + ') · IP: ' + (d.result.ip || d.resolvedIp)) + '</span>'
+                : '<span class="badge badge-danger">Failed (' + d.ms + ' ms)</span> <span>Could not parse valid country_code from response.</span>';
+        } catch (e) { out.innerHTML = '<span class="badge badge-danger">Error</span> <span>' + escapeHtml(e.message) + '</span>'; }
+    });
 };
 
 window.testGeoProviderFromList = async (idx, btn) => {
     const p = state.geoProviders[idx];
     if (!p) return;
-    const prev = btn.textContent;
-    btn.disabled = true; btn.textContent = '...';
-    try {
-        const d = await runGeoProviderTest(p, '8.8.8.8');
-        if (d.ok && d.result) toast(p.name + ': ' + (d.result.flag || '') + ' ' + d.result.countryCode + ' (' + d.ms + ' ms)');
-        else toast(p.name + ' failed to return valid GeoIP data (' + d.ms + ' ms)', 'error');
-    } catch (e) {
-        toast('Test error: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = prev;
-    }
+    await api.withBtn(btn, '...', async () => {
+        try {
+            const d = await runGeoProviderTest(p, '8.8.8.8');
+            if (d.ok && d.result) toast(p.name + ': ' + (d.result.flag || '') + ' ' + d.result.countryCode + ' (' + d.ms + ' ms)');
+            else toast(p.name + ' failed to return valid GeoIP data (' + d.ms + ' ms)', 'error');
+        } catch (e) { toast('Test error: ' + e.message, 'error'); }
+    });
 };
 
 function openGeoModal(title, host, geo, customIdx = -1) {
@@ -10376,40 +9837,27 @@ window.openServerModal = (idx) => {
 window.detectGeoInServerModal = async () => {
     const addr = document.getElementById('srv-address').value.trim();
     if (!addr) return toast('Enter Server Address first', 'error');
-    const btn = document.getElementById('srv-geo-btn');
     const info = document.getElementById('srv-geo-info');
-    const prev = btn.textContent;
-    btn.disabled = true; btn.textContent = '...';
-    try {
-        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts: [addr], draftProviders: state?.geoProviders })
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        mergeGeoCache(data.results);
-        const geo = data.results?.[addr.replace(/[\\[\\]]/g, '')] || null;
-        if (!geo?.countryCode) {
-            info.textContent = 'Could not resolve country for ' + addr;
+    await api.withBtn(document.getElementById('srv-geo-btn'), '...', async () => {
+        try {
+            const data = await api.json('/geo-lookup', { hosts: [addr], draftProviders: state?.geoProviders });
+            mergeGeoCache(data.results);
+            const geo = data.results?.[addr.replace(/[\\[\\]]/g, '')] || null;
+            if (!geo?.countryCode) {
+                info.textContent = 'Could not resolve country for ' + addr;
+                info.classList.remove('hidden');
+                return toast('Could not resolve country', 'info');
+            }
+            info.textContent = (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')' + (geo.ip ? ' · IP: ' + geo.ip : '');
             info.classList.remove('hidden');
-            return toast('Could not resolve country', 'info');
-        }
-        info.textContent = (geo.flag ? geo.flag + ' ' : '') + (geo.countryName || geo.countryCode) + ' (' + geo.countryCode + ')' + (geo.ip ? ' · IP: ' + geo.ip : '');
-        info.classList.remove('hidden');
-        if (geo.flag) {
-            const nameInp = document.getElementById('srv-name');
-            const cur = nameInp.value.trim();
-            const cp = cur.codePointAt(0) || 0;
-            const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.replace(/^[\\u{1F1E6}-\\u{1F1FF}]{2}\\s*/u, '') : cur;
-            nameInp.value = geo.flag + (cleaned ? ' ' + cleaned : '');
-            toast('Added ' + geo.flag + ' (' + (geo.countryName || geo.countryCode) + ')');
-        }
-    } catch (e) {
-        toast('GeoIP error: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = prev;
-    }
+            if (geo.flag) {
+                const nameInp = document.getElementById('srv-name'), cur = nameInp.value.trim(), cp = cur.codePointAt(0) || 0;
+                const cleaned = (cp >= 0x1F1E6 && cp <= 0x1F1FF) ? cur.replace(/^[\\u{1F1E6}-\\u{1F1FF}]{2}\\s*/u, '') : cur;
+                nameInp.value = geo.flag + (cleaned ? ' ' + cleaned : '');
+                toast('Added ' + geo.flag + ' (' + (geo.countryName || geo.countryCode) + ')');
+            }
+        } catch (e) { toast('GeoIP error: ' + e.message, 'error'); }
+    });
 };
 
 window.saveServerModal = () => {
@@ -10640,6 +10088,8 @@ function syncSubModalVisibility() {
     document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
     document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
+    document.getElementById('sm-earlyDataLength').classList.toggle('hidden', document.getElementById('sm-earlyDataLengthMode').value !== 'custom');
+    document.getElementById('sm-earlyDataName').classList.toggle('hidden', document.getElementById('sm-earlyDataNameMode').value !== 'custom');
     document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-headersMode').value !== 'custom');
 
     const directDom = document.getElementById('sm-domainsMode').value === 'direct';
@@ -10825,6 +10275,8 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-earlyDataLengthMode').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-earlyDataNameMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-headersMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeCustom').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-includeSubLinks').addEventListener('change', syncSubModalVisibility);
@@ -10896,6 +10348,15 @@ window.openSubModal = (idx = -1) => {
     document.querySelectorAll('#sm-allowedTransports input').forEach(c => { c.checked = trList.includes(c.value); });
     document.getElementById('sm-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
     document.getElementById('sm-headersMode').value = sub.headersMode || (sub.randomizeHeaders !== false ? 'random' : (sub.headerKey ? 'custom' : 'none'));
+    const loadEdMode = (modeId, valId, rawVal) => {
+        const v = cleanStr(rawVal);
+        const low = v.toLowerCase();
+        const mode = (!v || low === 'none') ? 'none' : (low === 'original' ? 'original' : 'custom');
+        document.getElementById(modeId).value = mode;
+        document.getElementById(valId).value = mode === 'custom' ? v : '';
+    };
+    loadEdMode('sm-earlyDataLengthMode', 'sm-earlyDataLength', sub.earlyDataLength);
+    loadEdMode('sm-earlyDataNameMode', 'sm-earlyDataName', sub.earlyDataName);
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
@@ -10942,6 +10403,12 @@ function collectSubFromModal() {
     const rawIns = document.getElementById('sm-allowInsecure').value;
     out.allowInsecure = rawIns === 'original' ? 'original' : (rawIns === 'true');
     out.randomizeHeaders = out.headersMode === 'random';
+    const readEdVal = (modeId, valId) => {
+        const m = document.getElementById(modeId).value;
+        return m === 'none' ? '' : (m === 'original' ? 'original' : document.getElementById(valId).value.trim());
+    };
+    out.earlyDataLength = readEdVal('sm-earlyDataLengthMode', 'sm-earlyDataLength');
+    out.earlyDataName = readEdVal('sm-earlyDataNameMode', 'sm-earlyDataName');
     if (!out.allowedTransports.length) out.allowedTransports = ['ws'];
     SUB_POOL_KEYS.forEach(k => {
         out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
@@ -12014,46 +11481,26 @@ function renderBackups(list) {
 window.createKvSnapshot = async () => {
     syncNetworkAndSettingsToState();
     const nameInp = document.getElementById('backup-name-input');
-    const btn = document.getElementById('create-snapshot-btn');
-    btn.disabled = true; btn.textContent = 'Saving...';
-    try {
-        const res = await fetch(ADMIN_PATH + '/backups', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: nameInp.value.trim(), draftConfig: state })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        nameInp.value = '';
-        toast('Snapshot saved to Cloudflare KV');
-        await loadBackups();
-    } catch (e) {
-        toast('Snapshot failed: ' + e.message, 'error');
-    } finally {
-        btn.disabled = false; btn.textContent = '+ Save Snapshot';
-    }
+    await api.withBtn(document.getElementById('create-snapshot-btn'), 'Saving...', async () => {
+        try {
+            await api.json('/backups', { name: nameInp.value.trim(), draftConfig: state });
+            nameInp.value = '';
+            toast('Snapshot saved to Cloudflare KV');
+            await loadBackups();
+        } catch (e) { toast('Snapshot failed: ' + e.message, 'error'); }
+    });
 };
 
 window.restoreKvSnapshot = async (id, name) => {
-    const ok = await confirmDelete('Restore Snapshot', 'This will overwrite your current configuration and save immediately.', name || id, 'Restore', 'primary');
-    if (!ok) return;
+    if (!(await confirmDelete('Restore Snapshot', 'This will overwrite your current configuration and save immediately.', name || id, 'Restore', 'primary'))) return;
     try {
-        const res = await fetch(ADMIN_PATH + '/backups/restore', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const data = await api.json('/backups/restore', { id });
         state = data.config;
         savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
         applyStateToUi();
         toast('Configuration restored from snapshot!');
-        if (data.adminPath && data.adminPath !== ADMIN_PATH) {
-            setTimeout(() => { location.pathname = data.adminPath; }, 900);
-        }
-    } catch (e) {
-        toast('Restore failed: ' + e.message, 'error');
-    }
+        if (data.adminPath && data.adminPath !== ADMIN_PATH) setTimeout(() => { location.pathname = data.adminPath; }, 900);
+    } catch (e) { toast('Restore failed: ' + e.message, 'error'); }
 };
 
 window.downloadKvSnapshot = async (id, name) => {
@@ -12073,16 +11520,9 @@ window.downloadKvSnapshot = async (id, name) => {
 };
 
 window.deleteKvSnapshot = async (id, name) => {
-    const ok = await confirmDelete('Delete KV Snapshot', 'Permanently delete this stored snapshot?', name || id);
-    if (!ok) return;
-    try {
-        const res = await fetch(ADMIN_PATH + '/backups?id=' + encodeURIComponent(id), { method: 'DELETE' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        toast('Snapshot deleted');
-        await loadBackups();
-    } catch (e) {
-        toast('Delete failed: ' + e.message, 'error');
-    }
+    if (!(await confirmDelete('Delete KV Snapshot', 'Permanently delete this stored snapshot?', name || id))) return;
+    try { await api.json('/backups?id=' + encodeURIComponent(id), null, 'DELETE'); toast('Snapshot deleted'); await loadBackups(); }
+    catch (e) { toast('Delete failed: ' + e.message, 'error'); }
 };
 
 window.exportBackupFile = () => {
@@ -12136,22 +11576,9 @@ document.getElementById('backup-file-input').addEventListener('change', async (e
 });
 
 document.getElementById('clear-cache-btn').onclick = async () => {
-    const ok = await confirmDelete(
-        'Clear Subscription Cache',
-        'All cached external subscription responses will be cleared and fetched fresh on the next request.',
-        'KV Cache Prefix: sub_cache:*',
-        'Clear Cache',
-        'primary'
-    );
-    if (!ok) return;
-    try {
-        const res = await fetch(ADMIN_PATH + '/clear-cache', { method: 'POST' });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Error');
-        toast('Cleared ' + data.cleared + ' cached subscription(s)');
-    } catch (e) {
-        toast('Error clearing cache: ' + e.message, 'error');
-    }
+    if (!(await confirmDelete('Clear Subscription Cache', 'All cached external subscription responses will be cleared and fetched fresh on the next request.', 'KV Cache Prefix: sub_cache:*', 'Clear Cache', 'primary'))) return;
+    try { const data = await api.json('/clear-cache'); toast('Cleared ' + data.cleared + ' cached subscription(s)'); }
+    catch (e) { toast('Error clearing cache: ' + e.message, 'error'); }
 };
 
 function showLogin() {
