@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.5.0';
+const APP_VERSION = 'v3.5.1';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -2840,7 +2840,7 @@ async function tgSendPhoto(token, chatId, filename, pngBytes, caption = '', repl
     return tgApiMultipart(token, 'sendPhoto', form);
 }
 
-async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') {
+async function tgRegisterWebhook(token, webhookUrl, secretToken) {
     const res = await tgApi(token, 'setWebhook', {
         url: webhookUrl,
         ...(secretToken ? { secret_token: secretToken } : {}),
@@ -2848,7 +2848,7 @@ async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') 
         drop_pending_updates: true
     });
     if (res?.ok) {
-        const tasks = [
+        await Promise.all([
             tgApi(token, 'setMyCommands', {
                 commands: [
                     { command: 'start', description: 'Open EdgeRelay Dashboard' },
@@ -2860,14 +2860,9 @@ async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') 
                     { command: 'tools', description: 'Cache, Snapshots & Updates' },
                     { command: 'cancel', description: 'Cancel current input prompt' }
                 ]
-            }).catch(() => {})
-        ];
-        if (panelUrl && panelUrl.startsWith('https://')) {
-            tasks.push(tgApi(token, 'setChatMenuButton', {
-                menu_button: { type: 'web_app', text: 'Open Panel', web_app: { url: panelUrl } }
-            }).catch(() => {}));
-        }
-        await Promise.all(tasks);
+            }).catch(() => {}),
+            tgApi(token, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {})
+        ]);
     }
     return res;
 }
@@ -3048,7 +3043,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
     };
 }
 
-function tgBuildConvertView(config) {
+function tgBuildConvertView(config, hasLast = false) {
     const { presetSub, prefs, options } = tgResolveConvertOptions(config);
     const modeName = presetSub
         ? `Sub Preset: ${presetSub.name} (${presetSub.coreType === 'xray' ? 'Xray' : 'Sing-box'})`
@@ -3065,9 +3060,10 @@ function tgBuildConvertView(config) {
         `📦 Output: <b>${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}</b> · ` +
         `🚩 Flag: <b>${prefs.autoFlag ? 'ON' : 'OFF'}</b> · ` +
         `🧹 Dedupe: <b>${prefs.dedupe ? 'ON' : 'OFF'}</b>\n\n` +
-        `<i>Saved permanently — paste any WS server link, subscription URL, Base64, or JSON anywhere in chat to convert instantly!</i>`;
+        `<i>Saved permanently — paste any link, subscription URL, Base64, or JSON anywhere in chat to convert instantly!</i>`;
 
     const rows = [
+        ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
         [{ text: '📌 Select Preset', callback_data: 'conv_presets' }, { text: '⚙️ Custom Settings', callback_data: 'conv_cfg' }],
         [{ text: '🔑 Proxy Token', callback_data: 'conv_tok' }, { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }],
         [
@@ -3105,7 +3101,7 @@ function tgBuildConvertPresetsView(config) {
     return { text: '<b>📌 Quick Convert Preset</b>\nChoose a saved preset (persists across sessions):', kb: { inline_keyboard: rows } };
 }
 
-function tgBuildConvertSettingsView(config) {
+function tgBuildConvertSettingsView(config, hasLast = false) {
     const p = tgGetConvertPrefs(config);
     const fragLabel = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Rec Frag', fnf: 'F&F' }[p.fragmentMode] || 'None';
     const text =
@@ -3115,6 +3111,7 @@ function tgBuildConvertSettingsView(config) {
         `Method: <b>${fragLabel}</b> · Modes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
 
     const rows = [
+        ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
         [
             { text: `IP: ${p.ipPoolMode === 'direct' ? 'Orig' : 'Pool'}`, callback_data: 'conv_t:ipPoolMode' },
             { text: `Dom: ${p.domainsMode === 'direct' ? 'Direct' : 'Relay'}`, callback_data: 'conv_t:domainsMode' },
@@ -3331,7 +3328,7 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
         firstTag: res.items[0]?.tag || '',
         geoItems: uniqueServers
     };
-    ctx.waitUntil(env.KV.put(`tg_last_conv:${chatId}`, JSON.stringify(lastPayload), { expirationTtl: 600 }));
+    ctx.waitUntil(env.KV.put(`tg_last_conv:${chatId}`, JSON.stringify(lastPayload), { expirationTtl: 1800 }));
 
     const isBase64 = prefs.outputFormat === 'base64';
     const outText = isBase64 ? res.base64All : res.plainAll;
@@ -3356,7 +3353,7 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
     const rows = [];
     if (row1.length) rows.push(row1);
     rows.push(row2);
-    rows.push([{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    rows.push([{ text: '⚙️ Convert Settings', callback_data: 'conv_open' }, { text: '🏠 Menu', callback_data: 'menu_open' }]);
     const kb = { inline_keyboard: rows };
 
     if (sendInline) {
@@ -3380,10 +3377,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     if (await handleManageCallback(cb, env, ctx, config)) return;
     if (await handleSubEditorCallback(cb, env, config)) return;
 
-    if (data === 'menu') {
+    if (data === 'menu' || data === 'menu_open') {
         await tgClearState(env, chatId).catch(() => {});
         const v = tgBuildMainView(config, host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        if (data === 'menu_open') await tgSend(token, chatId, v.text, v.kb);
+        else await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
     }
     if (data === 'subs' || data.startsWith('subs:')) {
@@ -3488,10 +3486,19 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const png = encodeQrPng(fullUrl);
         return tgSendPhoto(token, chatId, 'subscription-qr.png', png, `<b>${tgEscapeHtml(sub.name)}</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`);
     }
-    if (data === 'conv') {
-        const v = tgBuildConvertView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
+    const tgHasLastConv = async () => !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
+    if (data === 'conv' || data === 'conv_open') {
+        const v = tgBuildConvertView(config, await tgHasLastConv());
+        if (data === 'conv_open') await tgSend(token, chatId, v.text, v.kb);
+        else await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_rerun') {
+        const rawLast = await env.KV.get(`tg_last_conv:${chatId}`);
+        if (!rawLast) return tgAnswer(token, cb.id, 'Last input expired (30m). Paste links again.', true);
+        const last = JSON.parse(rawLast);
+        await tgAnswer(token, cb.id, 'Re-converting with current settings...');
+        return tgRunConvertAndReply(token, chatId, last.rawInput, env, ctx, config, host);
     }
     if (data === 'conv_presets') {
         const v = tgBuildConvertPresetsView(config);
@@ -3499,7 +3506,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         return tgAnswer(token, cb.id);
     }
     if (data === 'conv_cfg') {
-        const v = tgBuildConvertSettingsView(config);
+        const v = tgBuildConvertSettingsView(config, await tgHasLastConv());
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
     }
@@ -3546,7 +3553,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         }
         config.telegramConvertPrefs = prefs;
         config = await saveConfig(env, config);
-        const v = tgBuildConvertView(config);
+        const v = tgBuildConvertView(config, await tgHasLastConv());
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, 'Convert token updated!');
     }
@@ -3556,7 +3563,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         prefs.presetSubId = id === 'custom' ? '' : id;
         config.telegramConvertPrefs = prefs;
         config = await saveConfig(env, config);
-        const v = tgBuildConvertView(config);
+        const v = tgBuildConvertView(config, await tgHasLastConv());
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, 'Preset saved permanently!');
     }
@@ -3581,7 +3588,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         }
         config.telegramConvertPrefs = prefs;
         config = await saveConfig(env, config);
-        const v = isCustomOnly ? tgBuildConvertSettingsView(config) : tgBuildConvertView(config);
+        const hasL = await tgHasLastConv(); const v = isCustomOnly ? tgBuildConvertSettingsView(config, hasL) : tgBuildConvertView(config, hasL);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, 'Saved!');
     }
@@ -3742,10 +3749,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     }
     if (data.startsWith('tok_ip:')) {
         const idx = parseInt(data.slice(7), 10);
+        const curIps = (config.proxyTokens || [])[idx]?.maxIps || 0;
         const st = await tgGetState(env, chatId);
         st.mode = 'tok_ip'; st.targetIdx = idx;
         await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, '👥 Send Soft Max IPs per edge (<code>0</code> = Unlimited, e.g. <code>2</code>).\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `tok_v:${idx}` }]] });
+        await tgEdit(token, chatId, msgId, `👥 Current Soft Max IPs: <code>${curIps}</code>${curIps === 0 ? ' (Unlimited)' : ''}\n\nSend new value (<code>0</code> = Unlimited, e.g. <code>2</code>) or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `tok_v:${idx}` }]] });
         return tgAnswer(token, cb.id);
     }
     if (data.startsWith('tok_rot:')) {
@@ -4509,10 +4517,12 @@ async function handleManageCallback(cb, env, ctx, config) {
             host: 'WS Host (send - to clear)', path: 'WS Path (e.g. /ws)', sni: 'TLS SNI (send - to clear)'
         };
         if (!labels[field]) { await tgAnswer(token, cb.id); return true; }
+        const curMeta = tgParseCustomMeta((config.customServers || [])[idx]);
+        const curVal = curMeta ? (curMeta[field] || '') : '';
         const st = await tgGetState(env, chatId);
         st.mode = 'cs_field'; st.targetIdx = idx; st.targetField = field;
         await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, `✏️ Send new <b>${labels[field]}</b> for Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, {
+        await tgEdit(token, chatId, msgId, `✏️ Server <b>#${idx + 1}</b> — <b>${labels[field]}</b>\nCurrent: <code>${tgEscapeHtml(curVal || '(empty)')}</code>\n\nSend the new value or /cancel:`, {
             inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_flds:${idx}` }]]
         });
         await tgAnswer(token, cb.id);
@@ -4574,14 +4584,16 @@ async function handleManageCallback(cb, env, ctx, config) {
             await tgEdit(token, chatId, msgId, '📝 Send one or more <b>WebSocket</b> server links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>) to add.\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'cs:0' }]] });
         } else if (data.startsWith('cs_ed:')) {
             const idx = parseInt(data.slice(6), 10);
+            const curRaw = (config.customServers || [])[idx] || '';
             st.mode = 'ed_srv'; st.targetIdx = idx;
             await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `✏️ Send the new <b>WebSocket</b> link to replace Custom Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
+            await tgEdit(token, chatId, msgId, `✏️ Replace Custom Server <b>#${idx + 1}</b>\nCurrent:\n<code>${tgEscapeHtml(tgShort(curRaw, 450))}</code>\n\nSend the new link or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
         } else {
             const idx = parseInt(data.slice(7), 10);
+            const curName = tgParseCustomMeta((config.customServers || [])[idx])?.name || '';
             st.mode = 'ren_srv'; st.targetIdx = idx;
             await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `🏷 Send the new name/remarks for Custom Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
+            await tgEdit(token, chatId, msgId, `🏷 Rename Custom Server <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curName || '(none)')}</code>\n\nSend the new name or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
         }
         await tgAnswer(token, cb.id);
         return true;
@@ -4658,9 +4670,11 @@ async function handleManageCallback(cb, env, ctx, config) {
             await tgEdit(token, chatId, msgId, '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'sl:0' }]] });
         } else {
             const idx = parseInt(data.slice(7), 10);
+            const subUrl = (config.defaultSublink || [])[idx] || '';
+            const curLbl = (config.sublinkNames || {})[subUrl] || '';
             st.mode = 'ren_sub'; st.targetIdx = idx;
             await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `🏷 Send a new label for External Sub Link <b>#${idx + 1}</b> (send <code>-</code> to clear).\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `sl_v:${idx}` }]] });
+            await tgEdit(token, chatId, msgId, `🏷 Rename External Sub Link <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curLbl || '(unnamed)')}</code>\n\nSend a new label (or <code>-</code> to clear, /cancel to abort):`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `sl_v:${idx}` }]] });
         }
         await tgAnswer(token, cb.id);
         return true;
@@ -5332,17 +5346,18 @@ async function handleSubEditorCallback(cb, env, config) {
         return true;
     }
 
+    const curEch = [sub.echConfig, sub.echDns].filter(Boolean).join('+');
     const promptMap = {
-        se_ren: { mode: 'se_ren', back: `se:${idx}`, msg: `🏷 Send new profile name for <b>${tgEscapeHtml(sub.name)}</b>:` },
+        se_ren: { mode: 'se_ren', back: `se:${idx}`, msg: `🏷 Current name: <code>${tgEscapeHtml(sub.name)}</code>\nSend new profile name:` },
         se_path: { mode: 'se_path', back: `se:${idx}`, msg: `🔗 Current path: <code>${tgEscapeHtml(sub.path)}</code>\nSend new endpoint path (e.g. <code>/my-sub</code>):` },
-        se_extra: { mode: 'se_extra', back: `se:${idx}`, msg: `➕ Send Extra Servers (one <code>IP:Port</code> per line, or send <code>-</code> to clear):` },
-        se_fdel: { mode: 'se_fdel', back: `se_frag:${idx}`, msg: `⏱ Send TLS Fragment Fallback Delay (e.g. <code>450ms</code>):` },
-        se_echc: { mode: 'se_echc', back: `se_ech:${idx}`, msg: `🔒 Send ECH shorthand (e.g. <code>crypto.cloudflare.com+udp://1.1.1.1</code>) or <code>-</code> to disable:` },
-        se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Send custom IP/CIDR/Domain list for this subscription (comma/newline separated, or <code>-</code> to clear):` },
-        se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Send custom Worker domains for this subscription (comma/newline separated, or <code>-</code> to clear):` },
-        se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Send custom Pages domains for this subscription (comma/newline separated, or <code>-</code> to clear):` }
-        , se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Send Profile Website URL override (<code>https://...</code>, or <code>-</code> to use global default):` },
-        se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Send Support URL override (<code>https://...</code>, or <code>-</code> to use global default):` }
+        se_extra: { mode: 'se_extra', back: `se:${idx}`, msg: `➕ Current Extra Servers:\n<code>${tgEscapeHtml(tgShort(sub.extraServers || '(empty)', 350))}</code>\nSend new lines (<code>IP:Port</code>, or <code>-</code> to clear):` },
+        se_fdel: { mode: 'se_fdel', back: `se_frag:${idx}`, msg: `⏱ Current delay: <code>${tgEscapeHtml(sub.fragmentFallbackDelay || '450ms')}</code>\nSend new Fallback Delay (e.g. <code>450ms</code>):` },
+        se_echc: { mode: 'se_echc', back: `se_ech:${idx}`, msg: `🔒 Current ECH: <code>${tgEscapeHtml(curEch || '(disabled)')}</code>\nSend ECH shorthand (e.g. <code>crypto.cloudflare.com+udp://1.1.1.1</code>) or <code>-</code> to disable:` },
+        se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Current Custom IPs:\n<code>${tgEscapeHtml(tgShort((sub.customIpList || []).join(', ') || '(empty)', 350))}</code>\nSend new list (or <code>-</code> to clear):` },
+        se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Current Worker Domains:\n<code>${tgEscapeHtml(tgShort((sub.customDomainsWorker || []).join(', ') || '(empty)', 350))}</code>\nSend new list (or <code>-</code> to clear):` },
+        se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Current Pages Domains:\n<code>${tgEscapeHtml(tgShort((sub.customDomainsPages || []).join(', ') || '(empty)', 350))}</code>\nSend new list (or <code>-</code> to clear):` },
+        se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Current Website URL: <code>${tgEscapeHtml(sub.profileWebPageUrl || '(global default)')}</code>\nSend override URL (or <code>-</code> for global default):` },
+        se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Current Support URL: <code>${tgEscapeHtml(sub.supportUrl || '(global default)')}</code>\nSend override URL (or <code>-</code> for global default):` }
     };
     if (promptMap[cmd]) {
         const p = promptMap[cmd];
@@ -5783,8 +5798,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             const whPath = normalizePath(body.webhookPath || config.telegramWebhookPath, '/tg-webhook');
             const whSecret = cleanStr(body.webhookSecret !== undefined ? body.webhookSecret : config.telegramWebhookSecret);
             const webhookUrl = `https://${url.host}${whPath}`;
-            const panelUrl = `https://${url.host}${adminPath}`;
-            const res = await tgRegisterWebhook(token, webhookUrl, whSecret, panelUrl);
+            const res = await tgRegisterWebhook(token, webhookUrl, whSecret);
             return new Response(JSON.stringify({ ok: !!res?.ok, webhookUrl, description: res?.description || '' }), {
                 headers: { 'Content-Type': 'application/json' }
             });
@@ -5966,7 +5980,7 @@ body {
     transition: background-color 0.18s, color 0.18s;
 }
 h1, h2, h3 { letter-spacing: -0.02em; }
-.tab-count, .sb-count, .bnav-badge, .mini-stat-val { font-variant-numeric: tabular-nums; }
+.sb-count, .bnav-badge, .mini-stat-val { font-variant-numeric: tabular-nums; }
 .hidden { display: none !important; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 
@@ -6071,20 +6085,6 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .brand-sub { font-size: 11px; color: var(--text-muted); }
 .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-.tabs-bar { max-width: 1240px; margin: 0 auto; padding: 0 20px; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-.tabs-bar::-webkit-scrollbar { display: none; }
-.tab-btn {
-    border: none; background: transparent; color: var(--text-muted); font-size: 13.5px; font-weight: 600;
-    padding: 12px 16px; cursor: pointer; border-bottom: 2px solid transparent;
-    display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; transition: all 0.15s;
-}
-.tab-btn:hover { color: var(--text); }
-.tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); }
-.tab-count {
-    font-size: 11px; padding: 1px 7px; border-radius: 999px;
-    background: var(--surface-alt); border: 1px solid var(--border); color: var(--text-muted);
-}
-.tab-btn.active .tab-count { background: var(--primary-soft); border-color: transparent; color: var(--primary); }
 
 .main-container { max-width: 1320px; width: 100%; margin: 0 auto; padding: 24px 24px 80px; }
 .seg-bar-wrap { margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
@@ -6541,8 +6541,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
 
 @media (min-width: 960px) {
     .app-header .hdr-mobile-brand,
-    .app-header .hdr-mobile-only,
-    .app-header .tabs-bar { display: none !important; }
+    .app-header .hdr-mobile-only { display: none !important; }
 }
 @media (max-width: 959px) {
     .desktop-sidebar { display: none; }
@@ -6550,14 +6549,12 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     .hdr-desktop-title { display: none; }
     .hdr-mobile-brand { display: flex; }
     .hdr-mobile-only { display: inline-flex; }
-    .tabs-bar { display: flex; }
+    .bottom-nav { display: grid; }
     .header-inner { padding: 10px 18px; }
-    .main-container { padding: 20px 18px 80px; }
+    .main-container { padding: 20px 18px calc(112px + env(safe-area-inset-bottom, 0px)); }
 }
 
 @media (max-width: 760px) {
-    .tabs-bar { display: none; }
-    .bottom-nav { display: grid; }
     .brand-sub { display: none; }
     #unsaved-pill, #save-all-btn { display: none !important; }
     .header-inner { padding: 9px 14px; flex-wrap: nowrap; }
@@ -6730,14 +6727,6 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <button id="logout-btn" class="btn btn-danger btn-sm hdr-mobile-only" type="button">Logout</button>
             </div>
         </div>
-        <nav class="tabs-bar">
-            <button class="tab-btn active" data-tab="subscriptions">Subscriptions <span id="cnt-subs" class="tab-count">0</span></button>
-            <button class="tab-btn" data-tab="convert">Quick Convert</button>
-            <button class="tab-btn" data-tab="sources">Sources <span id="cnt-sources" class="tab-count">0</span></button>
-            <button class="tab-btn" data-tab="network">Network &amp; Pools</button>
-            <button class="tab-btn" data-tab="fnf">F&amp;F Presets <span id="cnt-fnf" class="tab-count">0</span></button>
-            <button class="tab-btn" data-tab="settings">Settings</button>
-        </nav>
     </header>
 
     <main class="main-container">
@@ -8968,7 +8957,7 @@ const cycleTheme = () => applyTheme(THEME_ORDER[(THEME_ORDER.indexOf(currentThem
 ['theme-btn', 'sb-theme-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.onclick = cycleTheme; });
 
 function switchTab(target) {
-    document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(b => {
+    document.querySelectorAll('.bnav-btn, .sb-item').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === target);
     });
     ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
@@ -8987,7 +8976,7 @@ function switchTab(target) {
     }
     if (window.innerWidth <= 959) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(btn => {
+document.querySelectorAll('.bnav-btn, .sb-item').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
@@ -9387,7 +9376,7 @@ function updateCounts() {
     const fnfTotal = (state.csPresets || []).length + (state.fmPresets || []).length;
     const tokTotal = (state.proxyTokens || []).length;
     const geoTotal = (state.geoProviders || []).length;
-    [['cnt-subs', subs.length], ['sb-cnt-subs', subs.length], ['cnt-sources', srcTotal], ['sb-cnt-sources', srcTotal], ['cnt-fnf', fnfTotal], ['sb-cnt-fnf', fnfTotal], ['scnt-tokens', tokTotal], ['scnt-geo', geoTotal]].forEach(([id, val]) => {
+    [['sb-cnt-subs', subs.length], ['sb-cnt-sources', srcTotal], ['sb-cnt-fnf', fnfTotal], ['scnt-tokens', tokTotal], ['scnt-geo', geoTotal]].forEach(([id, val]) => {
         const el = document.getElementById(id);
         if (el) el.textContent = val;
     });

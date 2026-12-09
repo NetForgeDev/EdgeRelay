@@ -404,7 +404,7 @@ const cycleTheme = () => applyTheme(THEME_ORDER[(THEME_ORDER.indexOf(currentThem
 ['theme-btn', 'sb-theme-btn'].forEach(id => { const b = document.getElementById(id); if (b) b.onclick = cycleTheme; });
 
 function switchTab(target) {
-    document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(b => {
+    document.querySelectorAll('.bnav-btn, .sb-item').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === target);
     });
     ['subscriptions', 'convert', 'sources', 'network', 'fnf', 'settings'].forEach(t => {
@@ -423,7 +423,7 @@ function switchTab(target) {
     }
     if (window.innerWidth <= 959) window.scrollTo({ top: 0, behavior: 'smooth' });
 }
-document.querySelectorAll('.tab-btn, .bnav-btn, .sb-item').forEach(btn => {
+document.querySelectorAll('.bnav-btn, .sb-item').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
 });
 
@@ -823,7 +823,7 @@ function updateCounts() {
     const fnfTotal = (state.csPresets || []).length + (state.fmPresets || []).length;
     const tokTotal = (state.proxyTokens || []).length;
     const geoTotal = (state.geoProviders || []).length;
-    [['cnt-subs', subs.length], ['sb-cnt-subs', subs.length], ['cnt-sources', srcTotal], ['sb-cnt-sources', srcTotal], ['cnt-fnf', fnfTotal], ['sb-cnt-fnf', fnfTotal], ['scnt-tokens', tokTotal], ['scnt-geo', geoTotal]].forEach(([id, val]) => {
+    [['sb-cnt-subs', subs.length], ['sb-cnt-sources', srcTotal], ['sb-cnt-fnf', fnfTotal], ['scnt-tokens', tokTotal], ['scnt-geo', geoTotal]].forEach(([id, val]) => {
         const el = document.getElementById(id);
         if (el) el.textContent = val;
     });

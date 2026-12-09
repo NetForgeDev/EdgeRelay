@@ -419,10 +419,12 @@ async function handleManageCallback(cb, env, ctx, config) {
             host: 'WS Host (send - to clear)', path: 'WS Path (e.g. /ws)', sni: 'TLS SNI (send - to clear)'
         };
         if (!labels[field]) { await tgAnswer(token, cb.id); return true; }
+        const curMeta = tgParseCustomMeta((config.customServers || [])[idx]);
+        const curVal = curMeta ? (curMeta[field] || '') : '';
         const st = await tgGetState(env, chatId);
         st.mode = 'cs_field'; st.targetIdx = idx; st.targetField = field;
         await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, `✏️ Send new <b>${labels[field]}</b> for Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, {
+        await tgEdit(token, chatId, msgId, `✏️ Server <b>#${idx + 1}</b> — <b>${labels[field]}</b>\nCurrent: <code>${tgEscapeHtml(curVal || '(empty)')}</code>\n\nSend the new value or /cancel:`, {
             inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_flds:${idx}` }]]
         });
         await tgAnswer(token, cb.id);
@@ -484,14 +486,16 @@ async function handleManageCallback(cb, env, ctx, config) {
             await tgEdit(token, chatId, msgId, '📝 Send one or more <b>WebSocket</b> server links (<code>vless://</code>, <code>vmess://</code>, <code>trojan://</code>) to add.\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'cs:0' }]] });
         } else if (data.startsWith('cs_ed:')) {
             const idx = parseInt(data.slice(6), 10);
+            const curRaw = (config.customServers || [])[idx] || '';
             st.mode = 'ed_srv'; st.targetIdx = idx;
             await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `✏️ Send the new <b>WebSocket</b> link to replace Custom Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
+            await tgEdit(token, chatId, msgId, `✏️ Replace Custom Server <b>#${idx + 1}</b>\nCurrent:\n<code>${tgEscapeHtml(tgShort(curRaw, 450))}</code>\n\nSend the new link or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
         } else {
             const idx = parseInt(data.slice(7), 10);
+            const curName = tgParseCustomMeta((config.customServers || [])[idx])?.name || '';
             st.mode = 'ren_srv'; st.targetIdx = idx;
             await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `🏷 Send the new name/remarks for Custom Server <b>#${idx + 1}</b>.\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
+            await tgEdit(token, chatId, msgId, `🏷 Rename Custom Server <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curName || '(none)')}</code>\n\nSend the new name or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `cs_v:${idx}` }]] });
         }
         await tgAnswer(token, cb.id);
         return true;
@@ -568,9 +572,11 @@ async function handleManageCallback(cb, env, ctx, config) {
             await tgEdit(token, chatId, msgId, '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'sl:0' }]] });
         } else {
             const idx = parseInt(data.slice(7), 10);
+            const subUrl = (config.defaultSublink || [])[idx] || '';
+            const curLbl = (config.sublinkNames || {})[subUrl] || '';
             st.mode = 'ren_sub'; st.targetIdx = idx;
             await tgSetState(env, chatId, st);
-            await tgEdit(token, chatId, msgId, `🏷 Send a new label for External Sub Link <b>#${idx + 1}</b> (send <code>-</code> to clear).\n\nSend /cancel to abort.`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `sl_v:${idx}` }]] });
+            await tgEdit(token, chatId, msgId, `🏷 Rename External Sub Link <b>#${idx + 1}</b>\nCurrent: <code>${tgEscapeHtml(curLbl || '(unnamed)')}</code>\n\nSend a new label (or <code>-</code> to clear, /cancel to abort):`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `sl_v:${idx}` }]] });
         }
         await tgAnswer(token, cb.id);
         return true;

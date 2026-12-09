@@ -329,8 +329,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             const whPath = normalizePath(body.webhookPath || config.telegramWebhookPath, '/tg-webhook');
             const whSecret = cleanStr(body.webhookSecret !== undefined ? body.webhookSecret : config.telegramWebhookSecret);
             const webhookUrl = `https://${url.host}${whPath}`;
-            const panelUrl = `https://${url.host}${adminPath}`;
-            const res = await tgRegisterWebhook(token, webhookUrl, whSecret, panelUrl);
+            const res = await tgRegisterWebhook(token, webhookUrl, whSecret);
             return new Response(JSON.stringify({ ok: !!res?.ok, webhookUrl, description: res?.description || '' }), {
                 headers: { 'Content-Type': 'application/json' }
             });

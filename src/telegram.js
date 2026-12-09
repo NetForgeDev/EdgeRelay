@@ -220,7 +220,7 @@ async function tgSendPhoto(token, chatId, filename, pngBytes, caption = '', repl
     return tgApiMultipart(token, 'sendPhoto', form);
 }
 
-async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') {
+async function tgRegisterWebhook(token, webhookUrl, secretToken) {
     const res = await tgApi(token, 'setWebhook', {
         url: webhookUrl,
         ...(secretToken ? { secret_token: secretToken } : {}),
@@ -228,7 +228,7 @@ async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') 
         drop_pending_updates: true
     });
     if (res?.ok) {
-        const tasks = [
+        await Promise.all([
             tgApi(token, 'setMyCommands', {
                 commands: [
                     { command: 'start', description: 'Open EdgeRelay Dashboard' },
@@ -240,14 +240,9 @@ async function tgRegisterWebhook(token, webhookUrl, secretToken, panelUrl = '') 
                     { command: 'tools', description: 'Cache, Snapshots & Updates' },
                     { command: 'cancel', description: 'Cancel current input prompt' }
                 ]
-            }).catch(() => {})
-        ];
-        if (panelUrl && panelUrl.startsWith('https://')) {
-            tasks.push(tgApi(token, 'setChatMenuButton', {
-                menu_button: { type: 'web_app', text: 'Open Panel', web_app: { url: panelUrl } }
-            }).catch(() => {}));
-        }
-        await Promise.all(tasks);
+            }).catch(() => {}),
+            tgApi(token, 'setChatMenuButton', { menu_button: { type: 'commands' } }).catch(() => {})
+        ]);
     }
     return res;
 }
@@ -428,7 +423,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
     };
 }
 
-function tgBuildConvertView(config) {
+function tgBuildConvertView(config, hasLast = false) {
     const { presetSub, prefs, options } = tgResolveConvertOptions(config);
     const modeName = presetSub
         ? `Sub Preset: ${presetSub.name} (${presetSub.coreType === 'xray' ? 'Xray' : 'Sing-box'})`
@@ -445,9 +440,10 @@ function tgBuildConvertView(config) {
         `📦 Output: <b>${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}</b> · ` +
         `🚩 Flag: <b>${prefs.autoFlag ? 'ON' : 'OFF'}</b> · ` +
         `🧹 Dedupe: <b>${prefs.dedupe ? 'ON' : 'OFF'}</b>\n\n` +
-        `<i>Saved permanently — paste any WS server link, subscription URL, Base64, or JSON anywhere in chat to convert instantly!</i>`;
+        `<i>Saved permanently — paste any link, subscription URL, Base64, or JSON anywhere in chat to convert instantly!</i>`;
 
     const rows = [
+        ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
         [{ text: '📌 Select Preset', callback_data: 'conv_presets' }, { text: '⚙️ Custom Settings', callback_data: 'conv_cfg' }],
         [{ text: '🔑 Proxy Token', callback_data: 'conv_tok' }, { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }],
         [
@@ -485,7 +481,7 @@ function tgBuildConvertPresetsView(config) {
     return { text: '<b>📌 Quick Convert Preset</b>\nChoose a saved preset (persists across sessions):', kb: { inline_keyboard: rows } };
 }
 
-function tgBuildConvertSettingsView(config) {
+function tgBuildConvertSettingsView(config, hasLast = false) {
     const p = tgGetConvertPrefs(config);
     const fragLabel = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Rec Frag', fnf: 'F&F' }[p.fragmentMode] || 'None';
     const text =
@@ -495,6 +491,7 @@ function tgBuildConvertSettingsView(config) {
         `Method: <b>${fragLabel}</b> · Modes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
 
     const rows = [
+        ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
         [
             { text: `IP: ${p.ipPoolMode === 'direct' ? 'Orig' : 'Pool'}`, callback_data: 'conv_t:ipPoolMode' },
             { text: `Dom: ${p.domainsMode === 'direct' ? 'Direct' : 'Relay'}`, callback_data: 'conv_t:domainsMode' },
@@ -711,7 +708,7 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
         firstTag: res.items[0]?.tag || '',
         geoItems: uniqueServers
     };
-    ctx.waitUntil(env.KV.put(`tg_last_conv:${chatId}`, JSON.stringify(lastPayload), { expirationTtl: 600 }));
+    ctx.waitUntil(env.KV.put(`tg_last_conv:${chatId}`, JSON.stringify(lastPayload), { expirationTtl: 1800 }));
 
     const isBase64 = prefs.outputFormat === 'base64';
     const outText = isBase64 ? res.base64All : res.plainAll;
@@ -736,7 +733,7 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
     const rows = [];
     if (row1.length) rows.push(row1);
     rows.push(row2);
-    rows.push([{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]);
+    rows.push([{ text: '⚙️ Convert Settings', callback_data: 'conv_open' }, { text: '🏠 Menu', callback_data: 'menu_open' }]);
     const kb = { inline_keyboard: rows };
 
     if (sendInline) {
@@ -760,10 +757,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     if (await handleManageCallback(cb, env, ctx, config)) return;
     if (await handleSubEditorCallback(cb, env, config)) return;
 
-    if (data === 'menu') {
+    if (data === 'menu' || data === 'menu_open') {
         await tgClearState(env, chatId).catch(() => {});
         const v = tgBuildMainView(config, host);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
+        if (data === 'menu_open') await tgSend(token, chatId, v.text, v.kb);
+        else await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
     }
     if (data === 'subs' || data.startsWith('subs:')) {
@@ -868,10 +866,19 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const png = encodeQrPng(fullUrl);
         return tgSendPhoto(token, chatId, 'subscription-qr.png', png, `<b>${tgEscapeHtml(sub.name)}</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`);
     }
-    if (data === 'conv') {
-        const v = tgBuildConvertView(config);
-        await tgEdit(token, chatId, msgId, v.text, v.kb);
+    const tgHasLastConv = async () => !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
+    if (data === 'conv' || data === 'conv_open') {
+        const v = tgBuildConvertView(config, await tgHasLastConv());
+        if (data === 'conv_open') await tgSend(token, chatId, v.text, v.kb);
+        else await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
+    }
+    if (data === 'conv_rerun') {
+        const rawLast = await env.KV.get(`tg_last_conv:${chatId}`);
+        if (!rawLast) return tgAnswer(token, cb.id, 'Last input expired (30m). Paste links again.', true);
+        const last = JSON.parse(rawLast);
+        await tgAnswer(token, cb.id, 'Re-converting with current settings...');
+        return tgRunConvertAndReply(token, chatId, last.rawInput, env, ctx, config, host);
     }
     if (data === 'conv_presets') {
         const v = tgBuildConvertPresetsView(config);
@@ -879,7 +886,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         return tgAnswer(token, cb.id);
     }
     if (data === 'conv_cfg') {
-        const v = tgBuildConvertSettingsView(config);
+        const v = tgBuildConvertSettingsView(config, await tgHasLastConv());
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id);
     }
@@ -926,7 +933,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         }
         config.telegramConvertPrefs = prefs;
         config = await saveConfig(env, config);
-        const v = tgBuildConvertView(config);
+        const v = tgBuildConvertView(config, await tgHasLastConv());
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, 'Convert token updated!');
     }
@@ -936,7 +943,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         prefs.presetSubId = id === 'custom' ? '' : id;
         config.telegramConvertPrefs = prefs;
         config = await saveConfig(env, config);
-        const v = tgBuildConvertView(config);
+        const v = tgBuildConvertView(config, await tgHasLastConv());
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, 'Preset saved permanently!');
     }
@@ -961,7 +968,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         }
         config.telegramConvertPrefs = prefs;
         config = await saveConfig(env, config);
-        const v = isCustomOnly ? tgBuildConvertSettingsView(config) : tgBuildConvertView(config);
+        const hasL = await tgHasLastConv(); const v = isCustomOnly ? tgBuildConvertSettingsView(config, hasL) : tgBuildConvertView(config, hasL);
         await tgEdit(token, chatId, msgId, v.text, v.kb);
         return tgAnswer(token, cb.id, 'Saved!');
     }
@@ -1122,10 +1129,11 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     }
     if (data.startsWith('tok_ip:')) {
         const idx = parseInt(data.slice(7), 10);
+        const curIps = (config.proxyTokens || [])[idx]?.maxIps || 0;
         const st = await tgGetState(env, chatId);
         st.mode = 'tok_ip'; st.targetIdx = idx;
         await tgSetState(env, chatId, st);
-        await tgEdit(token, chatId, msgId, '👥 Send Soft Max IPs per edge (<code>0</code> = Unlimited, e.g. <code>2</code>).\n\nSend /cancel to abort.', { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `tok_v:${idx}` }]] });
+        await tgEdit(token, chatId, msgId, `👥 Current Soft Max IPs: <code>${curIps}</code>${curIps === 0 ? ' (Unlimited)' : ''}\n\nSend new value (<code>0</code> = Unlimited, e.g. <code>2</code>) or /cancel:`, { inline_keyboard: [[{ text: '✖ Cancel', callback_data: `tok_v:${idx}` }]] });
         return tgAnswer(token, cb.id);
     }
     if (data.startsWith('tok_rot:')) {

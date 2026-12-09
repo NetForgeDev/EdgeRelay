@@ -406,17 +406,18 @@ async function handleSubEditorCallback(cb, env, config) {
         return true;
     }
 
+    const curEch = [sub.echConfig, sub.echDns].filter(Boolean).join('+');
     const promptMap = {
-        se_ren: { mode: 'se_ren', back: `se:${idx}`, msg: `🏷 Send new profile name for <b>${tgEscapeHtml(sub.name)}</b>:` },
+        se_ren: { mode: 'se_ren', back: `se:${idx}`, msg: `🏷 Current name: <code>${tgEscapeHtml(sub.name)}</code>\nSend new profile name:` },
         se_path: { mode: 'se_path', back: `se:${idx}`, msg: `🔗 Current path: <code>${tgEscapeHtml(sub.path)}</code>\nSend new endpoint path (e.g. <code>/my-sub</code>):` },
-        se_extra: { mode: 'se_extra', back: `se:${idx}`, msg: `➕ Send Extra Servers (one <code>IP:Port</code> per line, or send <code>-</code> to clear):` },
-        se_fdel: { mode: 'se_fdel', back: `se_frag:${idx}`, msg: `⏱ Send TLS Fragment Fallback Delay (e.g. <code>450ms</code>):` },
-        se_echc: { mode: 'se_echc', back: `se_ech:${idx}`, msg: `🔒 Send ECH shorthand (e.g. <code>crypto.cloudflare.com+udp://1.1.1.1</code>) or <code>-</code> to disable:` },
-        se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Send custom IP/CIDR/Domain list for this subscription (comma/newline separated, or <code>-</code> to clear):` },
-        se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Send custom Worker domains for this subscription (comma/newline separated, or <code>-</code> to clear):` },
-        se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Send custom Pages domains for this subscription (comma/newline separated, or <code>-</code> to clear):` }
-        , se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Send Profile Website URL override (<code>https://...</code>, or <code>-</code> to use global default):` },
-        se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Send Support URL override (<code>https://...</code>, or <code>-</code> to use global default):` }
+        se_extra: { mode: 'se_extra', back: `se:${idx}`, msg: `➕ Current Extra Servers:\n<code>${tgEscapeHtml(tgShort(sub.extraServers || '(empty)', 350))}</code>\nSend new lines (<code>IP:Port</code>, or <code>-</code> to clear):` },
+        se_fdel: { mode: 'se_fdel', back: `se_frag:${idx}`, msg: `⏱ Current delay: <code>${tgEscapeHtml(sub.fragmentFallbackDelay || '450ms')}</code>\nSend new Fallback Delay (e.g. <code>450ms</code>):` },
+        se_echc: { mode: 'se_echc', back: `se_ech:${idx}`, msg: `🔒 Current ECH: <code>${tgEscapeHtml(curEch || '(disabled)')}</code>\nSend ECH shorthand (e.g. <code>crypto.cloudflare.com+udp://1.1.1.1</code>) or <code>-</code> to disable:` },
+        se_ips: { mode: 'se_ips', back: `se_adv:${idx}`, msg: `🌐 Current Custom IPs:\n<code>${tgEscapeHtml(tgShort((sub.customIpList || []).join(', ') || '(empty)', 350))}</code>\nSend new list (or <code>-</code> to clear):` },
+        se_dw: { mode: 'se_dw', back: `se_adv:${idx}`, msg: `☁️ Current Worker Domains:\n<code>${tgEscapeHtml(tgShort((sub.customDomainsWorker || []).join(', ') || '(empty)', 350))}</code>\nSend new list (or <code>-</code> to clear):` },
+        se_dp: { mode: 'se_dp', back: `se_adv:${idx}`, msg: `☁️ Current Pages Domains:\n<code>${tgEscapeHtml(tgShort((sub.customDomainsPages || []).join(', ') || '(empty)', 350))}</code>\nSend new list (or <code>-</code> to clear):` },
+        se_web: { mode: 'se_web', back: `se_adv:${idx}`, msg: `🌐 Current Website URL: <code>${tgEscapeHtml(sub.profileWebPageUrl || '(global default)')}</code>\nSend override URL (or <code>-</code> for global default):` },
+        se_sup: { mode: 'se_sup', back: `se_adv:${idx}`, msg: `💬 Current Support URL: <code>${tgEscapeHtml(sub.supportUrl || '(global default)')}</code>\nSend override URL (or <code>-</code> for global default):` }
     };
     if (promptMap[cmd]) {
         const p = promptMap[cmd];

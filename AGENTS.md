@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.5.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.5.1)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -42,7 +42,7 @@ Binding name MUST remain `env.KV`:
 - `geo_cache_map` — Single compact JSON map (capped at 500 entries, 7-day TTL per entry) so batch GeoIP lookups use 1 KV read + 1 KV write instead of N writes.
 - `sub_meta_map` — Single compact JSON map (capped at 100 entries, 24h TTL per entry) storing upstream External Subscription Links' detected titles and `Subscription-Userinfo` traffic/expiry metadata (`upload`, `download`, `total`, `expire`).
 - `tg_state:<chatId>` — Ephemeral Telegram Bot conversation state (`expirationTtl: 300`, 5 min; only created during interactive Quick Add / Quick Convert preset selection).
-- `tg_last_conv:<chatId>` — Short-lived cache (`expirationTtl: 600`, 10 min) of the latest Telegram Quick Convert result to power instant post-convert actions (File, Base64, GeoIP details, QR, Re-run + Flag). Persistent Quick Convert preset & settings live in `config.telegramConvertPrefs`.
+- `tg_last_conv:<chatId>` — Short-lived cache (`expirationTtl: 1800`, 30 min) of the latest Telegram Quick Convert result to power instant post-convert actions (File, Base64, GeoIP details, QR, Re-run + Flag, and `🔄 Re-convert Last Input` after changing settings). Persistent Quick Convert preset & settings live in `config.telegramConvertPrefs`.
 
 ---
 
@@ -59,7 +59,7 @@ Requests are routed strictly in this order:
    - Only active when `config.telegramEnabled && config.telegramBotToken` (zero overhead when disabled).
    - Always reads fresh config (`getConfig(env, true)`) before handling webhook updates so multiple Workers/Pages sharing the same KV never suffer stale-cache overwrites.
    - Verifies `X-Telegram-Bot-Api-Secret-Token` against `config.telegramWebhookSecret` and enforces `config.telegramAllowedChatIds` allowlist (fails closed; allows `/id` only when allowlist is empty for initial setup).
-   - `tgRegisterWebhook` automatically sets Telegram's persistent `Open Panel` Chat Menu Button (`setChatMenuButton` web_app) and bot commands.
+   - `tgRegisterWebhook` registers bot commands and keeps Telegram's Chat Menu Button on `{ type: 'commands' }` so `/commands` remain accessible while Mini App launches via the Dashboard button or BotFather's `OPEN` button.
 4. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
    - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath` (no `/64` or `/raw` URL suffixes; each profile defines its own `coreType` and `outputFormat`). Optional `?sublink=` query param supported.
    - Response headers include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url`, `Support-Url` (configurable globally + per-subscription overrides, default `GITHUB_REPO_URL`), and `Subscription-Userinfo: upload=0; download=0; total=0; expire=<unix_sec>` whenever an expiry is configured (on the subscription or its assigned Managed Token). Expired/disabled subscriptions return `403`.
@@ -102,7 +102,7 @@ Other built-in UI components:
 - **Stacked Modal Scroll Lock, Backdrop Click-to-Close & Anti-Auto-Keyboard:** `openModal`/`closeModal` + `syncBodyScrollLock()`, backdrop outside-click closing (guarded against drag-select via `mousedown`) + `Escape` close, and touch-aware `focusDesktopOnly` + `blur()` so mobile/Mini App keyboards never pop up automatically on modal open.
 - **Geist / Linear Design System & Responsive App Shell (`v3.5.0`, Zero-CDN, Emoji-Free UI Chrome):**
   - **Desktop (`>= 960px`):** Fixed `248px` Left Sidebar (`.desktop-sidebar`) with grouped navigation (`Core`, `Infrastructure`, `System`), crisp monochrome stroke SVG icons, live `tabular-nums` counters, auth status indicator, utility footer (Theme, GitHub, Logout, Update pill), and single-row sticky Top Bar (`58px`).
-  - **Mobile & Telegram Mini App (`< 960px` / `<= 760px`):** Compact sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, strictly inside `#app-view`), mobile-only **Floating Save Bar** (`.floating-save-bar`), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs, `safe-area-inset` padding, native Zero-CDN `tgPostEvent` frame theming, and passwordless HMAC Mini App auto-login.
+  - **Mobile & Telegram Mini App (`< 960px`):** Compact sticky header, fixed 6-tab **Bottom Navigation Bar** (`.bottom-nav`, strictly inside `#app-view`, active at `< 960px`; legacy `.tabs-bar` removed), mobile-only **Floating Save Bar** (`.floating-save-bar`), native **Bottom-Sheet Modals** (`<= 640px`, keeping `#confirm-modal` centered), `16px` mobile inputs, `safe-area-inset` padding, native Zero-CDN `tgPostEvent` frame theming, and passwordless HMAC Mini App auto-login.
   - **Segmented Sub-Tabs (`.seg-tabs`):** 5-subtab `Settings` (`General`, `Proxy Tokens`, `Telegram Bot`, `GeoIP`, `Backups`) and 4-tab `#sub-modal` (`General`, `Routing & Sources` with `CF Domains` directly above `Allowed Transports`, `Bypass & ECH`, `TLS & Headers`).
   - **3-Mode Theme Switcher:** **True Black Geist** (default) / **Midnight Linear** / **Zinc Light**, plus declarative `CFG_STR_FIELDS` / `CFG_BOOL_FIELDS` binding tables in `src/ui/app.js` and shared `tgBuildToggleRows` in `src/telegram*.js`.
 
