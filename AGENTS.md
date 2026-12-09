@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.6.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.7.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -74,7 +74,7 @@ Requests are routed strictly in this order:
   - Packet format: `[nonce (6B, byte0 != 0) || maskedScopeTag (2B XOR SHA256(nonce)[0..1]) || hmac8 (8B over nonce+scopeTag+encodedTarget) || randomPad (0..5B)]` → pure `[0-9A-Za-z]` Base62 (`21–29` chars). Zero fixed prefixes, zero dots, variable length.
   - Unified **Proxy Token Manager (`config.proxyTokens` + `config.defaultProxyTokenId`)**: single source of truth for ALL revocable & time-limited proxy tokens (`{ id, name, token, enabled, expiresAt, maxIps, note }`) across Global Auth (`★ Default`), Subscriptions (`inherit`/`disabled`/`token`), and Quick Convert — no separate Global Proxy Token field or duplicate Subscription Expiry field. Legacy `proxyAuthToken` auto-migrates to `id: '__global__'` (`scopeTag: [0, 0]`) and legacy per-sub `custom` tokens preserve exact `scopeTag` bytes. Supports optional RAM-only **Soft Edge IP Limit** (`maxIps`, 90s sliding window, 0 KV writes).
 - **Universal Config Parser:**
-  - `extractOutboundFromJson` (Sing-box JSON, Xray 25.9+/26+ flat & legacy JSON) + `parseConfigSource(rawText, depth, allowedTransports)` (raw URIs, Base64, `http/https` subLinks). Supports `ws`, `httpupgrade`, `xhttp` (`splithttp`), and `grpc` when `domainsMode === 'direct'` (Worker Relay enforces `ws`-only), and captures original `fp`, `alpn`, `allowInsecure`, `ech`, `headers`, `packetEncoding`, `earlyData`, `serviceName`, `mode`, `extra`, and `authority` for **Keep Original** mode.
+  - `extractOutboundFromJson` (Sing-box JSON, Xray 25.9+/26+ flat & legacy JSON) + `parseConfigSource(rawText, depth, allowedTransports)` (raw URIs, Base64, `http/https` subLinks). Supports `ws`, `httpupgrade`, `xhttp` (`splithttp`), `grpc`, and `tcp` (`raw`) when `domainsMode === 'direct'` (Worker Relay enforces `ws`-only), and captures original `fp`, `alpn`, `allowInsecure`, `ech`, `headers`, `packetEncoding`, `earlyData`, `serviceName`, `mode`, `extra`, and `authority` for **Keep Original** mode.
 - **Address & Variant Engine:**
   - `addressSelector` (IPv4, IPv4 CIDR, IPv6, IPv6 CIDR via `BigInt`, domains).
   - `resolveSubResources` (supports Global or per-subscription Custom `ipPoolMode`, `domainsMode`, `portsMode`; Pages domains excluded from No-TLS).

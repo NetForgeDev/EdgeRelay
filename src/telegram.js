@@ -167,7 +167,7 @@ const TG_GEN_MODE_ITEMS = [
     ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
     ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
 ];
-const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC']];
+const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC'], ['tcp', 'TCP']];
 
 function tgBuildToggleRows(items, activeSet, cbPrefix, cols = 2) {
     const rows = [];

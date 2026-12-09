@@ -173,7 +173,9 @@ function toSingboxOutbound(v, hasDnsBlock = false) {
     }
 
     const tr = v.transport || 'ws';
-    if (tr === 'grpc') {
+    if (tr === 'tcp') {
+        return outbound;
+    } else if (tr === 'grpc') {
         outbound.transport = { type: 'grpc', service_name: v.serviceName || '' };
     } else if (tr === 'httpupgrade') {
         outbound.transport = { type: 'httpupgrade', host: v.host || '', path: v.path || '/', headers: { ...v.headers } };
@@ -213,7 +215,7 @@ function buildXrayUriParams(v) {
         if (v.serviceName) params.push(`serviceName=${encodeURIComponent(v.serviceName)}`);
         if (v.grpcAuthority || v.host) params.push(`authority=${encodeURIComponent(v.grpcAuthority || v.host)}`);
         if (v.transportMode) params.push(`mode=${encodeURIComponent(v.transportMode)}`);
-    } else {
+    } else if (tr !== 'tcp') {
         if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
         params.push(`path=${encodeURIComponent(v.path)}`);
         if (tr === 'xhttp') {
@@ -244,16 +246,16 @@ function buildXrayUriParams(v) {
 
     params.push('headerType=none');
 
-    if (v.headers) {
+    if (tr !== 'tcp' && v.headers) {
         const hPairs = Object.entries(v.headers)
             .filter(([k, val]) => k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '')
             .map(([k, val]) => `${k}|${val}`);
         if (hPairs.length) params.push(`headers=${encodeURIComponent(hPairs.join('|')).replace(/%7C/g, '|')}`);
     }
-    if (v.earlyDataLength) {
+    if (tr === 'ws' && v.earlyDataLength) {
         params.push(`max_early_data=${encodeURIComponent(v.earlyDataLength)}`, `ed=${encodeURIComponent(v.earlyDataLength)}`, `early_data_length=${encodeURIComponent(v.earlyDataLength)}`);
     }
-    if (v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
+    if (tr === 'ws' && v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
     if (v.serverType === 'vless' && v.packetEncoding && v.packetEncoding !== 'none') {
         params.push(`packetEncoding=${encodeURIComponent(v.packetEncoding)}`);
     }
@@ -270,8 +272,8 @@ function toStandardUri(v) {
         const vmessObj = {
             v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
             aid: 0, scy: "auto", net: tr, type: tr === 'grpc' ? (v.transportMode || "gun") : "none",
-            host: tr === 'grpc' ? (v.grpcAuthority || v.host || "") : (v.host || ""),
-            path: tr === 'grpc' ? (v.serviceName || "") : (v.path || "/"),
+            host: tr === 'tcp' ? "" : (tr === 'grpc' ? (v.grpcAuthority || v.host || "") : (v.host || "")),
+            path: tr === 'tcp' ? "" : (tr === 'grpc' ? (v.serviceName || "") : (v.path || "/")),
             tls: v.tlsEnabled ? "tls" : ""
         };
         if (v.tlsEnabled) {
@@ -293,12 +295,12 @@ function toStandardUri(v) {
         if (v.packetEncoding && v.packetEncoding !== 'none') {
             vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
         }
-        if (v.earlyDataLength) {
+        if (tr === 'ws' && v.earlyDataLength) {
             const ed = parseInt(v.earlyDataLength, 10) || 2560;
             vmessObj.max_early_data = ed; vmessObj.ed = ed; vmessObj.early_data_length = ed;
         }
-        if (v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
-        if (v.headers) {
+        if (tr === 'ws' && v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
+        if (tr !== 'tcp' && v.headers) {
             const extraH = Object.fromEntries(Object.entries(v.headers).filter(([k]) => k.toLowerCase() !== 'host'));
             if (Object.keys(extraH).length) vmessObj.headers = extraH;
         }
@@ -525,14 +527,14 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (serverLink.startsWith('vmess://')) {
                     parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
                     type = 'vmess';
-                    parsed.transport = normalizeTransportType(parsed.net);
+                    parsed.transport = normalizeTransportType(parsed.net || 'tcp');
                     if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                 } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
                     parsed = decodeUriConfig(serverLink);
                     type = parsed.protocol;
                 } else continue;
 
-                const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                const tr = parsed.transport || normalizeTransportType((type === 'vmess' ? parsed.net : parsed.type) || 'tcp');
                 if (!tr || !effTrSet.has(tr)) continue;
                 parsed.transport = tr;
 

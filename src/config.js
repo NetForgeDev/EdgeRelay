@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.6.0';
+const APP_VERSION = 'v3.7.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -225,7 +225,7 @@ function normalizePoolMode(val, legacyDirect = false) {
     return ['global', 'custom', 'direct'].includes(val) ? val : 'global';
 }
 
-const ALL_TRANSPORTS = ['ws', 'httpupgrade', 'xhttp', 'grpc'];
+const ALL_TRANSPORTS = ['ws', 'httpupgrade', 'xhttp', 'grpc', 'tcp'];
 function normalizeTransports(arr) {
     const list = (Array.isArray(arr) ? arr : []).map(x => cleanStr(x).toLowerCase()).filter(x => ALL_TRANSPORTS.includes(x));
     return list.length ? [...new Set(list)] : ['ws'];

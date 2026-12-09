@@ -832,8 +832,17 @@ function composeServerLink(o) {
 function isWebSocketLink(l) {
     const p = parseServerLink(l);
     if (!p) return false;
-    const tr = String(p.protocol === 'vmess' ? p.net : p.type).toLowerCase();
-    return ['ws', 'httpupgrade', 'xhttp', 'splithttp', 'grpc'].includes(tr);
+    const tr = String((p.protocol === 'vmess' ? p.net : p.type) || 'tcp').toLowerCase();
+    return ['ws', 'httpupgrade', 'xhttp', 'splithttp', 'grpc', 'tcp', 'raw'].includes(tr);
+}
+
+function syncTransportChecks(containerId, directDom) {
+    document.querySelectorAll('#' + containerId + ' input').forEach(cb => {
+        if (cb.value !== 'ws') {
+            cb.disabled = !directDom;
+            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
+        }
+    });
 }
 
 function updateCounts() {
@@ -2064,12 +2073,7 @@ function syncSubModalVisibility() {
     document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-headersMode').value !== 'custom');
 
     const directDom = document.getElementById('sm-domainsMode').value === 'direct';
-    document.querySelectorAll('#sm-allowedTransports input').forEach(cb => {
-        if (cb.value !== 'ws') {
-            cb.disabled = !directDom;
-            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
-        }
-    });
+    syncTransportChecks('sm-allowedTransports', directDom);
     const directIp = document.getElementById('sm-ipPoolMode').value === 'direct';
     const showTokenPick = !directDom && document.getElementById('sm-proxyAuthMode').value === 'token';
     document.getElementById('sm-proxy-auth-row').classList.toggle('hidden', directDom);
@@ -3003,12 +3007,7 @@ function syncQcOptionsVisibility() {
     document.getElementById('qc-proxy-token-wrap').classList.toggle('hidden', !showQcTok);
     document.getElementById('qc-proxy-mode-field').classList.toggle('span-full', !showQcTok);
     document.getElementById('qc-genmodes-wrap').classList.toggle('hidden', directIp && directDom);
-    document.querySelectorAll('#qc-allowedTransports input').forEach(cb => {
-        if (cb.value !== 'ws') {
-            cb.disabled = !directDom;
-            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
-        }
-    });
+    syncTransportChecks('qc-allowedTransports', directDom);
     const { customIp, customDom, customPorts } = syncPoolOverrideVisibility('qc');
 
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;

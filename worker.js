@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.6.0';
+const APP_VERSION = 'v3.7.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -226,7 +226,7 @@ function normalizePoolMode(val, legacyDirect = false) {
     return ['global', 'custom', 'direct'].includes(val) ? val : 'global';
 }
 
-const ALL_TRANSPORTS = ['ws', 'httpupgrade', 'xhttp', 'grpc'];
+const ALL_TRANSPORTS = ['ws', 'httpupgrade', 'xhttp', 'grpc', 'tcp'];
 function normalizeTransports(arr) {
     const list = (Array.isArray(arr) ? arr : []).map(x => cleanStr(x).toLowerCase()).filter(x => ALL_TRANSPORTS.includes(x));
     return list.length ? [...new Set(list)] : ['ws'];
@@ -1167,8 +1167,8 @@ async function verifyTelegramInitData(initData, botToken, allowedChatIds) {
 function normalizeTransportType(raw) {
     const t = cleanStr(raw).toLowerCase();
     if (t === 'splithttp') return 'xhttp';
-    if (['ws', 'httpupgrade', 'xhttp', 'grpc'].includes(t)) return t;
-    return '';
+    if (t === 'raw') return 'tcp';
+    return ALL_TRANSPORTS.includes(t) ? t : '';
 }
 
 function extractEdFromPath(pathStr) {
@@ -1225,7 +1225,7 @@ function decodeUriConfig(conf) {
             if (key === 'early_data_header_name') result.earlyDataName = val;
         });
     }
-    result.transport = normalizeTransportType(result.type);
+    result.transport = normalizeTransportType(result.type || 'tcp');
     result.address = result.add;
     if (!result.earlyDataLength && result.path) result.earlyDataLength = extractEdFromPath(result.path);
     return cleanParsedServer(result);
@@ -1235,7 +1235,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
     if (!out || typeof out !== 'object') return { status: 'ignore' };
     if (out.type) {
         if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        const tr = normalizeTransportType(out.transport?.type);
+        const tr = normalizeTransportType(out.transport?.type || 'tcp');
         if (['vless', 'vmess', 'trojan'].includes(out.type) && tr && allowedSet.has(tr) && !out.tls?.reality?.enabled) {
             const rawH = out.transport?.headers || {};
             const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
@@ -1264,7 +1264,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
     if (out.protocol) {
         if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
         const stream = out.streamSettings || {};
-        const tr = normalizeTransportType(stream.network);
+        const tr = normalizeTransportType(stream.network || 'tcp');
         if (['vless', 'vmess', 'trojan'].includes(out.protocol) && tr && allowedSet.has(tr) && stream.security !== 'reality') {
             const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
             const tlsSet = stream.tlsSettings || {};
@@ -1346,7 +1346,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                     if (link.toLowerCase().startsWith('vmess://')) {
                         parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
                         type = 'vmess';
-                        parsed.transport = normalizeTransportType(parsed.net);
+                        parsed.transport = normalizeTransportType(parsed.net || 'tcp');
                         if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                         if (parsed.headers && typeof parsed.headers === 'object') parsed.origHeaders = parsed.headers;
                         if (!parsed.earlyDataLength && parsed.path) parsed.earlyDataLength = extractEdFromPath(parsed.path);
@@ -1354,7 +1354,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
                     }
-                    const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                    const tr = parsed.transport || normalizeTransportType((type === 'vmess' ? parsed.net : parsed.type) || 'tcp');
                     if (tr && allowedSet.has(tr) && parsed.security !== 'reality') {
                         parsed.transport = tr;
                         tunnelable.push({ parsed, type });
@@ -1829,7 +1829,9 @@ function toSingboxOutbound(v, hasDnsBlock = false) {
     }
 
     const tr = v.transport || 'ws';
-    if (tr === 'grpc') {
+    if (tr === 'tcp') {
+        return outbound;
+    } else if (tr === 'grpc') {
         outbound.transport = { type: 'grpc', service_name: v.serviceName || '' };
     } else if (tr === 'httpupgrade') {
         outbound.transport = { type: 'httpupgrade', host: v.host || '', path: v.path || '/', headers: { ...v.headers } };
@@ -1869,7 +1871,7 @@ function buildXrayUriParams(v) {
         if (v.serviceName) params.push(`serviceName=${encodeURIComponent(v.serviceName)}`);
         if (v.grpcAuthority || v.host) params.push(`authority=${encodeURIComponent(v.grpcAuthority || v.host)}`);
         if (v.transportMode) params.push(`mode=${encodeURIComponent(v.transportMode)}`);
-    } else {
+    } else if (tr !== 'tcp') {
         if (v.host) params.push(`host=${encodeURIComponent(v.host)}`);
         params.push(`path=${encodeURIComponent(v.path)}`);
         if (tr === 'xhttp') {
@@ -1900,16 +1902,16 @@ function buildXrayUriParams(v) {
 
     params.push('headerType=none');
 
-    if (v.headers) {
+    if (tr !== 'tcp' && v.headers) {
         const hPairs = Object.entries(v.headers)
             .filter(([k, val]) => k.toLowerCase() !== 'host' && val !== undefined && val !== null && val !== '')
             .map(([k, val]) => `${k}|${val}`);
         if (hPairs.length) params.push(`headers=${encodeURIComponent(hPairs.join('|')).replace(/%7C/g, '|')}`);
     }
-    if (v.earlyDataLength) {
+    if (tr === 'ws' && v.earlyDataLength) {
         params.push(`max_early_data=${encodeURIComponent(v.earlyDataLength)}`, `ed=${encodeURIComponent(v.earlyDataLength)}`, `early_data_length=${encodeURIComponent(v.earlyDataLength)}`);
     }
-    if (v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
+    if (tr === 'ws' && v.earlyDataName) params.push(`early_data_header_name=${encodeURIComponent(v.earlyDataName)}`);
     if (v.serverType === 'vless' && v.packetEncoding && v.packetEncoding !== 'none') {
         params.push(`packetEncoding=${encodeURIComponent(v.packetEncoding)}`);
     }
@@ -1926,8 +1928,8 @@ function toStandardUri(v) {
         const vmessObj = {
             v: "2", ps: v.tag, add: v.server.replace(/[\[\]]/g, ''), port: v.port, id: v.uuidOrPassword,
             aid: 0, scy: "auto", net: tr, type: tr === 'grpc' ? (v.transportMode || "gun") : "none",
-            host: tr === 'grpc' ? (v.grpcAuthority || v.host || "") : (v.host || ""),
-            path: tr === 'grpc' ? (v.serviceName || "") : (v.path || "/"),
+            host: tr === 'tcp' ? "" : (tr === 'grpc' ? (v.grpcAuthority || v.host || "") : (v.host || "")),
+            path: tr === 'tcp' ? "" : (tr === 'grpc' ? (v.serviceName || "") : (v.path || "/")),
             tls: v.tlsEnabled ? "tls" : ""
         };
         if (v.tlsEnabled) {
@@ -1949,12 +1951,12 @@ function toStandardUri(v) {
         if (v.packetEncoding && v.packetEncoding !== 'none') {
             vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
         }
-        if (v.earlyDataLength) {
+        if (tr === 'ws' && v.earlyDataLength) {
             const ed = parseInt(v.earlyDataLength, 10) || 2560;
             vmessObj.max_early_data = ed; vmessObj.ed = ed; vmessObj.early_data_length = ed;
         }
-        if (v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
-        if (v.headers) {
+        if (tr === 'ws' && v.earlyDataName) vmessObj.early_data_header_name = v.earlyDataName;
+        if (tr !== 'tcp' && v.headers) {
             const extraH = Object.fromEntries(Object.entries(v.headers).filter(([k]) => k.toLowerCase() !== 'host'));
             if (Object.keys(extraH).length) vmessObj.headers = extraH;
         }
@@ -2181,14 +2183,14 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (serverLink.startsWith('vmess://')) {
                     parsed = cleanParsedServer(JSON.parse(Base64.decode(serverLink.replace('vmess://', ''))));
                     type = 'vmess';
-                    parsed.transport = normalizeTransportType(parsed.net);
+                    parsed.transport = normalizeTransportType(parsed.net || 'tcp');
                     if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                 } else if (serverLink.startsWith('vless://') || serverLink.startsWith('trojan://')) {
                     parsed = decodeUriConfig(serverLink);
                     type = parsed.protocol;
                 } else continue;
 
-                const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                const tr = parsed.transport || normalizeTransportType((type === 'vmess' ? parsed.net : parsed.type) || 'tcp');
                 if (!tr || !effTrSet.has(tr)) continue;
                 parsed.transport = tr;
 
@@ -2812,7 +2814,7 @@ const TG_GEN_MODE_ITEMS = [
     ['ipv6_tls', 'IPv6 TLS'], ['ipv6_notls', 'IPv6 No-TLS'],
     ['domain_tls', 'Domain TLS'], ['domain_notls', 'Domain No-TLS']
 ];
-const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC']];
+const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC'], ['tcp', 'TCP']];
 
 function tgBuildToggleRows(items, activeSet, cbPrefix, cols = 2) {
     const rows = [];
@@ -6361,7 +6363,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                 <label class="check-pill"><input type="checkbox" value="ws" checked> WS</label>
                                 <label class="check-pill"><input type="checkbox" value="httpupgrade"> HTTPUpgrade</label>
                                 <label class="check-pill"><input type="checkbox" value="xhttp"> XHTTP</label>
-                                <label class="check-pill"><input type="checkbox" value="grpc"> gRPC</label>
+                                <label class="check-pill"><input type="checkbox" value="grpc"> gRPC</label> <label class="check-pill"><input type="checkbox" value="tcp"> TCP</label>
                             </div>
                         </div>
 
@@ -6501,7 +6503,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                     <div class="card-header">
                         <div>
                             <h3 class="card-title">Custom Servers</h3>
-                            <div class="card-subtitle">VMess, VLESS, Trojan (WS for Relay; WS / HTTPUpgrade / XHTTP / gRPC for Direct)</div>
+                            <div class="card-subtitle">VMess, VLESS, Trojan (WS for Relay; WS / HTTPUpgrade / XHTTP / gRPC / TCP for Direct)</div>
                         </div>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
                             <button id="btn-expand-custom" class="btn btn-sm hidden" type="button" onclick="toggleSourceExpand('custom')">Show All</button>
@@ -7053,7 +7055,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <label class="check-pill"><input type="checkbox" value="ws" checked> WS</label>
                             <label class="check-pill"><input type="checkbox" value="httpupgrade"> HTTPUpgrade</label>
                             <label class="check-pill"><input type="checkbox" value="xhttp"> XHTTP</label>
-                            <label class="check-pill"><input type="checkbox" value="grpc"> gRPC</label>
+                            <label class="check-pill"><input type="checkbox" value="grpc"> gRPC</label> <label class="check-pill"><input type="checkbox" value="tcp"> TCP</label>
                         </div>
                     </div>
 
@@ -8861,8 +8863,17 @@ function composeServerLink(o) {
 function isWebSocketLink(l) {
     const p = parseServerLink(l);
     if (!p) return false;
-    const tr = String(p.protocol === 'vmess' ? p.net : p.type).toLowerCase();
-    return ['ws', 'httpupgrade', 'xhttp', 'splithttp', 'grpc'].includes(tr);
+    const tr = String((p.protocol === 'vmess' ? p.net : p.type) || 'tcp').toLowerCase();
+    return ['ws', 'httpupgrade', 'xhttp', 'splithttp', 'grpc', 'tcp', 'raw'].includes(tr);
+}
+
+function syncTransportChecks(containerId, directDom) {
+    document.querySelectorAll('#' + containerId + ' input').forEach(cb => {
+        if (cb.value !== 'ws') {
+            cb.disabled = !directDom;
+            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
+        }
+    });
 }
 
 function updateCounts() {
@@ -10093,12 +10104,7 @@ function syncSubModalVisibility() {
     document.getElementById('sm-custom-header-wrap').classList.toggle('hidden', document.getElementById('sm-headersMode').value !== 'custom');
 
     const directDom = document.getElementById('sm-domainsMode').value === 'direct';
-    document.querySelectorAll('#sm-allowedTransports input').forEach(cb => {
-        if (cb.value !== 'ws') {
-            cb.disabled = !directDom;
-            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
-        }
-    });
+    syncTransportChecks('sm-allowedTransports', directDom);
     const directIp = document.getElementById('sm-ipPoolMode').value === 'direct';
     const showTokenPick = !directDom && document.getElementById('sm-proxyAuthMode').value === 'token';
     document.getElementById('sm-proxy-auth-row').classList.toggle('hidden', directDom);
@@ -11032,12 +11038,7 @@ function syncQcOptionsVisibility() {
     document.getElementById('qc-proxy-token-wrap').classList.toggle('hidden', !showQcTok);
     document.getElementById('qc-proxy-mode-field').classList.toggle('span-full', !showQcTok);
     document.getElementById('qc-genmodes-wrap').classList.toggle('hidden', directIp && directDom);
-    document.querySelectorAll('#qc-allowedTransports input').forEach(cb => {
-        if (cb.value !== 'ws') {
-            cb.disabled = !directDom;
-            cb.closest('.check-pill').style.opacity = directDom ? '1' : '0.45';
-        }
-    });
+    syncTransportChecks('qc-allowedTransports', directDom);
     const { customIp, customDom, customPorts } = syncPoolOverrideVisibility('qc');
 
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;

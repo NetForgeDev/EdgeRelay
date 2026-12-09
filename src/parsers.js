@@ -1,8 +1,8 @@
 function normalizeTransportType(raw) {
     const t = cleanStr(raw).toLowerCase();
     if (t === 'splithttp') return 'xhttp';
-    if (['ws', 'httpupgrade', 'xhttp', 'grpc'].includes(t)) return t;
-    return '';
+    if (t === 'raw') return 'tcp';
+    return ALL_TRANSPORTS.includes(t) ? t : '';
 }
 
 function extractEdFromPath(pathStr) {
@@ -59,7 +59,7 @@ function decodeUriConfig(conf) {
             if (key === 'early_data_header_name') result.earlyDataName = val;
         });
     }
-    result.transport = normalizeTransportType(result.type);
+    result.transport = normalizeTransportType(result.type || 'tcp');
     result.address = result.add;
     if (!result.earlyDataLength && result.path) result.earlyDataLength = extractEdFromPath(result.path);
     return cleanParsedServer(result);
@@ -69,7 +69,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
     if (!out || typeof out !== 'object') return { status: 'ignore' };
     if (out.type) {
         if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        const tr = normalizeTransportType(out.transport?.type);
+        const tr = normalizeTransportType(out.transport?.type || 'tcp');
         if (['vless', 'vmess', 'trojan'].includes(out.type) && tr && allowedSet.has(tr) && !out.tls?.reality?.enabled) {
             const rawH = out.transport?.headers || {};
             const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
@@ -98,7 +98,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
     if (out.protocol) {
         if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
         const stream = out.streamSettings || {};
-        const tr = normalizeTransportType(stream.network);
+        const tr = normalizeTransportType(stream.network || 'tcp');
         if (['vless', 'vmess', 'trojan'].includes(out.protocol) && tr && allowedSet.has(tr) && stream.security !== 'reality') {
             const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
             const tlsSet = stream.tlsSettings || {};
@@ -180,7 +180,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                     if (link.toLowerCase().startsWith('vmess://')) {
                         parsed = cleanParsedServer(JSON.parse(Base64.decode(link.slice(8))));
                         type = 'vmess';
-                        parsed.transport = normalizeTransportType(parsed.net);
+                        parsed.transport = normalizeTransportType(parsed.net || 'tcp');
                         if (parsed.transport === 'grpc' && !parsed.serviceName && parsed.path) parsed.serviceName = parsed.path;
                         if (parsed.headers && typeof parsed.headers === 'object') parsed.origHeaders = parsed.headers;
                         if (!parsed.earlyDataLength && parsed.path) parsed.earlyDataLength = extractEdFromPath(parsed.path);
@@ -188,7 +188,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
                     }
-                    const tr = parsed.transport || normalizeTransportType(type === 'vmess' ? parsed.net : parsed.type);
+                    const tr = parsed.transport || normalizeTransportType((type === 'vmess' ? parsed.net : parsed.type) || 'tcp');
                     if (tr && allowedSet.has(tr) && parsed.security !== 'reality') {
                         parsed.transport = tr;
                         tunnelable.push({ parsed, type });
