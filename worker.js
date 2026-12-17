@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.8.0';
+const APP_VERSION = 'v3.9.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -120,6 +120,7 @@ const DEFAULT_GEO_PROVIDERS = [
 
 const DEFAULT_TG_CONVERT_PREFS = {
     presetSubId: '',
+    spoofUa: '',
     coreType: 'singbox',
     outputFormat: 'plain',
     fragmentMode: 'none',
@@ -501,6 +502,7 @@ function migrateLegacyConfig(config) {
             portsMode: normalizePoolMode(p.portsMode, p.relayEnabled === false),
             proxyAuthMode: ['inherit', 'disabled', 'token'].includes(p.proxyAuthMode) ? p.proxyAuthMode : 'inherit',
             proxyTokenId: cleanStr(p.proxyTokenId),
+            spoofUa: cleanStr(p.spoofUa),
             autoFlag: p.autoFlag !== false,
             dedupe: p.dedupe !== false,
             allowInsecure: p.allowInsecure !== false,
@@ -2566,18 +2568,17 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
 
     const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
     if (uniqueSubLinks.length) {
+        const overrideSpoof = cleanStr(options?.spoofUa) || null;
         const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
-            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
             try {
-                const cached = await env.KV.get(cacheKey);
-                if (cached) return cached;
-            } catch {}
-            try {
-                const resp = await fetchWithTimeout(subLink, 2500);
-                if (!resp.ok) return null;
-                const txt = await resp.text();
-                ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
-                return txt;
+                const res = await fetchSublinkRaw(subLink, config, overrideSpoof, false, env, ctx, 2500);
+                if (!res.ok) return null;
+                if (res.headers) {
+                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
+                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
+                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
+                }
+                return res.text;
             } catch { return null; }
         }));
         for (const body of fetched) {
@@ -3258,7 +3259,7 @@ function tgBuildSubDetailView(config, idx, host) {
     const text =
         `<b>📋 ${tgEscapeHtml(sub.name)}</b>\n` +
         `Status: <b>${status}</b> · Expiry: <b>${expStr}</b>\n` +
-        `Core: <b>${sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)')}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `Core: <b>${sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)')}</b> · Format: <b>${sub.coreType === 'auto' ? 'Adaptive' : sub.outputFormat}</b>\n` +
         `Pools: <code>${routeStr}</code>\n` +
         `Auth: <b>${tgEscapeHtml(tokStr)}</b> · Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b>\n\n` +
         `🔗 <b>Subscription URL:</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`;
@@ -3306,14 +3307,18 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
     const prefs = tgGetConvertPrefs(config);
     const presetSub = prefs.presetSubId ? (config.subscriptions || []).find(s => s.id === prefs.presetSubId) : null;
     const autoFlag = forceAutoFlag !== null ? forceAutoFlag : (prefs.autoFlag !== false);
+    const spoofUa = cleanStr(prefs.spoofUa);
     const tokOverride = prefs.proxyAuthMode === 'token' && prefs.proxyTokenId
         ? { proxyAuthMode: 'token', proxyTokenId: prefs.proxyTokenId }
         : (prefs.proxyAuthMode && prefs.proxyAuthMode !== 'inherit' ? { proxyAuthMode: prefs.proxyAuthMode, proxyTokenId: '' } : {});
     if (presetSub) {
+        const effCore = presetSub.coreType === 'auto'
+            ? (presetSub.fragmentMode === 'fnf' ? 'xray' : (presetSub.autoFallback === 'singbox' ? 'singbox' : 'xray'))
+            : presetSub.coreType;
         return {
             presetSub,
             prefs,
-            options: { ...presetSub, ...tokOverride, autoFlag, dedupe: prefs.dedupe !== false, outputFormat: prefs.outputFormat || presetSub.outputFormat || 'plain' }
+            options: { ...presetSub, coreType: effCore, ...tokOverride, spoofUa, autoFlag, dedupe: prefs.dedupe !== false, outputFormat: prefs.outputFormat || presetSub.outputFormat || 'plain' }
         };
     }
     const isFnf = prefs.fragmentMode === 'fnf';
@@ -3334,6 +3339,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             portsMode: prefs.portsMode || 'global',
             proxyAuthMode: prefs.proxyAuthMode || 'inherit',
             proxyTokenId: prefs.proxyTokenId || '',
+            spoofUa,
             autoFlag,
             dedupe: prefs.dedupe !== false,
             allowInsecure: prefs.allowInsecure !== false,
@@ -3345,18 +3351,22 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
 
 function tgBuildConvertView(config, hasLast = false) {
     const { presetSub, prefs, options } = tgResolveConvertOptions(config);
+    const presetTag = presetSub ? (presetSub.coreType === 'auto' ? 'Auto' : (presetSub.coreType === 'xray' ? 'Xray' : 'Sing-box')) : '';
     const modeName = presetSub
-        ? `Sub Preset: ${presetSub.name} (${presetSub.coreType === 'xray' ? 'Xray' : 'Sing-box'})`
+        ? `Sub Preset: ${presetSub.name} (${presetTag})`
         : `Custom (${options.coreType === 'xray' ? 'Xray' : 'Sing-box'} · ${options.fragmentMode})`;
     const tokObj = options.proxyAuthMode === 'token' ? (config.proxyTokens || []).find(t => t.id === options.proxyTokenId) : null;
     const tokName = options.domainsMode === 'direct' ? 'N/A (Direct)' : (tokObj ? `${tokObj.name} (${tgFormatExpiryShort(tokObj.expiresAt)})` : (options.proxyAuthMode || 'inherit'));
     const poolSummary = `IP=${options.ipPoolMode || 'global'} · Dom=${options.domainsMode === 'direct' ? 'Direct' : (options.domainsMode || 'global')} · Port=${options.portsMode || 'global'}`;
+    const globSpoof = resolveSpoofUa(config.defaultSublinkSpoof);
+    const spLabel = prefs.spoofUa === '__none__' ? 'Disabled' : (prefs.spoofUa ? resolveSpoofUa(prefs.spoofUa) : `Inherit (${globSpoof || 'None'})`);
     const text =
         `<b>⚡ Quick Convert (Saved)</b>\n` +
         `───────────────────\n` +
         `📌 Mode: <b>${tgEscapeHtml(modeName)}</b>\n` +
         `🌐 Pools: <code>${poolSummary}</code>\n` +
         `🔑 Token: <b>${tgEscapeHtml(tokName)}</b>\n` +
+        `🎭 Sub Spoof: <code>${tgEscapeHtml(spLabel)}</code>\n` +
         `📦 Output: <b>${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}</b> · ` +
         `🚩 Flag: <b>${prefs.autoFlag ? 'ON' : 'OFF'}</b> · ` +
         `🧹 Dedupe: <b>${prefs.dedupe ? 'ON' : 'OFF'}</b>\n\n` +
@@ -3365,12 +3375,15 @@ function tgBuildConvertView(config, hasLast = false) {
     const rows = [
         ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
         [{ text: '📌 Select Preset', callback_data: 'conv_presets' }, { text: '⚙️ Custom Settings', callback_data: 'conv_cfg' }],
-        [{ text: '🔑 Proxy Token', callback_data: 'conv_tok' }, { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' }],
+        [{ text: '🔑 Proxy Token', callback_data: 'conv_tok' }, { text: '🎭 Input Spoof UA', callback_data: 'conv_spoof' }],
         [
-            { text: `🚩 Auto Flag: ${prefs.autoFlag ? 'ON' : 'OFF'}`, callback_data: 'conv_t:autoFlag' },
-            { text: `🧹 Dedupe: ${prefs.dedupe ? 'ON' : 'OFF'}`, callback_data: 'conv_t:dedupe' }
+            { text: `📦 Output: ${prefs.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: 'conv_t:outputFormat' },
+            { text: `🚩 Auto Flag: ${prefs.autoFlag ? 'ON' : 'OFF'}`, callback_data: 'conv_t:autoFlag' }
         ],
-        [{ text: '🏠 Menu', callback_data: 'menu' }]
+        [
+            { text: `🧹 Dedupe: ${prefs.dedupe ? 'ON' : 'OFF'}`, callback_data: 'conv_t:dedupe' },
+            { text: '🏠 Menu', callback_data: 'menu' }
+        ]
     ];
     return { text, kb: { inline_keyboard: rows } };
 }
@@ -3395,7 +3408,8 @@ function tgBuildConvertPresetsView(config) {
     const subs = config.subscriptions || [];
     const rows = [[{ text: `${!prefs.presetSubId ? '✓ ' : ''}⚙️ Custom Settings`, callback_data: 'conv_set:custom' }]];
     subs.slice(0, 10).forEach(s => {
-        rows.push([{ text: `${prefs.presetSubId === s.id ? '✓ ' : ''}📋 ${tgShort(s.name, 26)} (${s.coreType === 'xray' ? 'Xray' : 'SB'})`, callback_data: `conv_set:${s.id}` }]);
+        const cTag = s.coreType === 'auto' ? 'Auto' : (s.coreType === 'xray' ? 'Xray' : 'SB');
+        rows.push([{ text: `${prefs.presetSubId === s.id ? '✓ ' : ''}📋 ${tgShort(s.name, 26)} (${cTag})`, callback_data: `conv_set:${s.id}` }]);
     });
     rows.push([{ text: '« Quick Convert', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]);
     return { text: '<b>📌 Quick Convert Preset</b>\nChoose a saved preset (persists across sessions):', kb: { inline_keyboard: rows } };
@@ -3598,8 +3612,12 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
     const res = await runQuickConvertPipeline(rawInput, options, env, ctx, config, host);
 
     if (!res.convertedCount) {
-        return tgSend(token, chatId, `ℹ️ No tunnelable WebSocket servers found (${res.skippedCount} non-WS/unsupported skipped).`, {
-            inline_keyboard: [[{ text: '⚙️ Convert Settings', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]]
+        const notes = [];
+        if (res.failedSubsCount) notes.push(`${res.failedSubsCount} sub fetch failed`);
+        if (res.skippedCount) notes.push(`${res.skippedCount} skipped`);
+        const hint = (res.failedSubsCount || res.fetchedSubsCount) ? '\n<i>Tip: Try changing 🎭 Input Spoof UA or Allowed Transports.</i>' : '';
+        return tgSend(token, chatId, `ℹ️ No matching servers found${notes.length ? ` (${notes.join(' · ')})` : ''}.${hint}`, {
+            inline_keyboard: [[{ text: '🎭 Input Spoof UA', callback_data: 'conv_spoof' }, { text: '⚙️ Convert Settings', callback_data: 'conv' }], [{ text: '🏠 Menu', callback_data: 'menu' }]]
         });
     }
 
@@ -3635,6 +3653,7 @@ async function tgRunConvertAndReply(token, chatId, rawInput, env, ctx, config, h
     const sendInline = (res.coreType === 'xray' || isBase64) && outText.length <= 3200;
     const parts = [`<b>⚡ Converted ${res.convertedCount}</b> from ${res.tunnelableCount} WS server(s)`];
     if (res.fetchedSubsCount) parts.push(`${res.fetchedSubsCount} sub(s) fetched`);
+    if (res.failedSubsCount) parts.push(`${res.failedSubsCount} sub(s) failed`);
     if (res.dedupedCount) parts.push(`${res.dedupedCount} dup(s) removed`);
     if (res.skippedCount) parts.push(`${res.skippedCount} skipped`);
     const summary = parts.join(' · ') +
@@ -3748,6 +3767,7 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     if (data === 'conv_modes') return t.show(tgBuildConvertModesView(config));
     if (data === 'conv_trs') return t.show(tgBuildConvertTransportsView(config));
     if (data === 'conv_tok') return t.show(tgBuildConvertTokenView(config));
+    if (data === 'conv_spoof') return t.show(tgBuildSpoofPickerView(config, 'qc', 'conv'));
     if (data === 'conv_reset') return t.confirm('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
     if (data === 'conv_reset_ok') {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
@@ -4240,11 +4260,16 @@ function tgBuildSourcesHub(config) {
 
 function tgBuildSpoofPickerView(config, targetKey, backCb) {
     const isGlobal = targetKey === 'global';
-    const idx = isGlobal ? -1 : parseInt(targetKey, 10);
-    const urlStr = isGlobal ? '' : ((config.defaultSublink || [])[idx] || '');
+    const isQc = targetKey === 'qc';
+    const idx = (isGlobal || isQc) ? -1 : parseInt(targetKey, 10);
+    const urlStr = (isGlobal || isQc) ? '' : ((config.defaultSublink || [])[idx] || '');
     const map = config.sublinkSpoof || {};
-    const curRaw = isGlobal ? cleanStr(config.defaultSublinkSpoof) : (urlStr in map ? cleanStr(map[urlStr]) : '');
-    const effUa = isGlobal ? resolveSpoofUa(curRaw) : getSublinkEffectiveUa(urlStr, config);
+    const curRaw = isGlobal
+        ? cleanStr(config.defaultSublinkSpoof)
+        : (isQc ? cleanStr(config.telegramConvertPrefs?.spoofUa) : (urlStr in map ? cleanStr(map[urlStr]) : ''));
+    const effUa = isGlobal
+        ? resolveSpoofUa(curRaw)
+        : (isQc ? (curRaw === '__none__' ? '' : (curRaw ? resolveSpoofUa(curRaw) : resolveSpoofUa(config.defaultSublinkSpoof))) : getSublinkEffectiveUa(urlStr, config));
 
     const rows = [];
     if (!isGlobal) {
@@ -4265,9 +4290,10 @@ function tgBuildSpoofPickerView(config, targetKey, backCb) {
     }
     rows.push([{ text: '✏️ Custom User-Agent...', callback_data: `spf_cust:${targetKey}` }, { text: '« Back', callback_data: backCb }]);
 
+    const title = isGlobal ? 'Global Input Spoof UA' : (isQc ? 'Quick Convert — Input Spoof UA' : `Spoof UA — Sub Link #${idx + 1}`);
     return {
         text:
-            `<b>🎭 ${isGlobal ? 'Global Input Spoof UA' : `Spoof UA — Sub Link #${idx + 1}`}</b>\n` +
+            `<b>🎭 ${title}</b>\n` +
             `Effective UA: <code>${tgEscapeHtml(effUa || 'None (Default)')}</code>\n\n` +
             `Choose a client identity to send when fetching upstream subscription(s):`,
         kb: { inline_keyboard: rows }
@@ -4556,8 +4582,14 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
         const [, targetKey, val] = data.split(':');
         if (targetKey === 'global') {
             config.defaultSublinkSpoof = val === '__none__' ? '' : val;
-            config = await saveConfig(env, config);
-            return t.show(tgBuildSpoofPickerView(config, 'global', 'src'), 'Global Spoof UA saved!');
+            return t.show(tgBuildSpoofPickerView(await saveConfig(env, config), 'global', 'src'), 'Global Spoof UA saved!');
+        }
+        if (targetKey === 'qc') {
+            const prefs = tgGetConvertPrefs(config);
+            prefs.spoofUa = val === '__inherit__' ? '' : val;
+            config.telegramConvertPrefs = prefs;
+            const hasLast = !!(await env.KV.get(`tg_last_conv:${t.chatId}`).catch(() => null));
+            return t.show(tgBuildConvertView(await saveConfig(env, config), hasLast), 'Quick Convert Spoof UA saved!');
         }
         const idx = parseInt(targetKey, 10), urlStr = (config.defaultSublink || [])[idx];
         if (!urlStr) return t.done('Not found', true);
@@ -4568,9 +4600,11 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
         return t.show(tgBuildSubLinkDetail(config, idx, (await readSubMetaMap(env))[urlStr] || null), 'Spoof UA updated!');
     }
     if (data.startsWith('spf_cust:')) {
-        const targetKey = data.slice(9), isGlobal = targetKey === 'global';
-        const curUa = isGlobal ? resolveSpoofUa(config.defaultSublinkSpoof) : getSublinkEffectiveUa((config.defaultSublink || [])[parseInt(targetKey, 10)] || '', config);
-        const back = isGlobal ? 'src_spoof' : `sl_spoof:${targetKey}`;
+        const targetKey = data.slice(9), isGlobal = targetKey === 'global', isQc = targetKey === 'qc';
+        const curUa = isGlobal
+            ? resolveSpoofUa(config.defaultSublinkSpoof)
+            : (isQc ? (resolveSpoofUa(config.telegramConvertPrefs?.spoofUa) || resolveSpoofUa(config.defaultSublinkSpoof)) : getSublinkEffectiveUa((config.defaultSublink || [])[parseInt(targetKey, 10)] || '', config));
+        const back = isGlobal ? 'src_spoof' : (isQc ? 'conv_spoof' : `sl_spoof:${targetKey}`);
         return t.prompt('spf_cust', `🎭 Current UA: <code>${tgEscapeHtml(curUa || 'None')}</code>\n\nSend custom <b>User-Agent</b> string (or <code>-</code> to clear):`, back, { targetKey });
     }
 
@@ -4756,9 +4790,18 @@ async function handleManageTextInput(st, text, chatId, env, config) {
         if (key === 'global') {
             config.defaultSublinkSpoof = nextVal;
             await clearMode();
-            config = await saveConfig(env, config);
-            const v = tgBuildSpoofPickerView(config, 'global', 'src');
+            const v = tgBuildSpoofPickerView(await saveConfig(env, config), 'global', 'src');
             await tgSend(token, chatId, '✅ Global Spoof UA updated!\n\n' + v.text, v.kb);
+            return true;
+        }
+        if (key === 'qc') {
+            const prefs = tgGetConvertPrefs(config);
+            prefs.spoofUa = nextVal;
+            config.telegramConvertPrefs = prefs;
+            await clearMode();
+            const hasLast = !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
+            const v = tgBuildConvertView(await saveConfig(env, config), hasLast);
+            await tgSend(token, chatId, '✅ Quick Convert Spoof UA updated!\n\n' + v.text, v.kb);
             return true;
         }
         const idx = parseInt(key, 10), urlStr = (config.defaultSublink || [])[idx];
@@ -6741,7 +6784,12 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                 <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
                             </div>
                         </div>
-                        <div style="margin-top: 10px;">
+                        <div class="field" style="margin: 10px 0 8px;">
+                            <label class="field-label" for="qc-spoof-select">Sub Link Spoof User-Agent (if input contains URLs)</label>
+                            <select id="qc-spoof-select"></select>
+                            <input type="text" id="qc-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
+                        </div>
+                        <div style="margin-top: 8px;">
                             <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
                         </div>
                     </div>
@@ -9673,6 +9721,7 @@ function populateSpoofSelect(selId, allowInherit) {
 }
 populateSpoofSelect('cfg-defaultSublinkSpoofSelect', false);
 populateSpoofSelect('sln-spoof-select', true);
+populateSpoofSelect('qc-spoof-select', true);
 
 function loadSpoofInputs(selId, custId, rawVal) {
     const sel = document.getElementById(selId), cust = document.getElementById(custId);
@@ -9694,14 +9743,16 @@ function readSpoofInputs(selId, custId) {
     return sel.value === '__custom__' ? cust.value.trim() : sel.value;
 }
 
-[['cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', true], ['sln-spoof-select', 'sln-spoof-custom', false]].forEach(([sId, cId, isGlobal]) => {
+[['cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', true, null], ['sln-spoof-select', 'sln-spoof-custom', false, null], ['qc-spoof-select', 'qc-spoof-custom', false, () => syncQcOptionsVisibility()]].forEach(([sId, cId, isGlobal, onChg]) => {
     const sel = document.getElementById(sId), cust = document.getElementById(cId);
     sel.addEventListener('change', () => {
         cust.classList.toggle('hidden', sel.value !== '__custom__');
         if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+        if (onChg) onChg();
     });
     cust.addEventListener('input', () => {
         if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+        if (onChg) onChg();
     });
 });
 
@@ -11683,12 +11734,14 @@ function syncQcOptionsVisibility() {
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;
     const fragMap = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Record Frag', fnf: 'F&F' };
     const hasExtra = !!document.getElementById('qc-extraServers').value.trim();
+    const hasSpoof = !!readSpoofInputs('qc-spoof-select', 'qc-spoof-custom');
     const ov = [
         directDom ? 'Direct' : (customDom ? 'Custom Dom' : ''),
         directIp ? 'Orig IP' : (customIp ? 'Custom IPs' : ''),
         portMode === 'direct' ? 'Orig Port' : (customPorts ? 'Custom Ports' : ''),
         hasExtra ? 'Extra' : '',
-        showQcTok ? 'Timed Token' : ''
+        showQcTok ? 'Timed Token' : '',
+        hasSpoof ? 'Spoof UA' : ''
     ].filter(Boolean);
     document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
@@ -11719,6 +11772,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
     if (v === '') {
         qcActivePresetSub = null;
         document.getElementById('qc-coreType').value = 'singbox';
+        loadSpoofInputs('qc-spoof-select', 'qc-spoof-custom', '');
         document.getElementById('qc-proxyAuthMode').value = 'inherit';
         document.getElementById('qc-proxyTokenId').value = '';
         document.getElementById('qc-fragmentMode').value = 'none';
@@ -11746,7 +11800,10 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         const sub = state.subscriptions[parseInt(v, 10)];
         if (!sub) return;
         qcActivePresetSub = sub;
-        document.getElementById('qc-coreType').value = sub.coreType || 'singbox';
+        document.getElementById('qc-coreType').value = sub.coreType === 'auto'
+            ? (sub.fragmentMode === 'fnf' ? 'xray' : (sub.autoFallback === 'singbox' ? 'singbox' : 'xray'))
+            : (sub.coreType || 'singbox');
+        loadSpoofInputs('qc-spoof-select', 'qc-spoof-custom', '');
         document.getElementById('qc-proxyAuthMode').value = ['inherit', 'disabled', 'token'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit';
         populateTokenSelects(null, sub.proxyTokenId || '');
         document.getElementById('qc-fragmentMode').value = sub.fragmentMode || 'none';
@@ -11802,6 +11859,7 @@ window.runQuickConvert = async () => {
         extraServers,
         proxyAuthMode,
         proxyTokenId,
+        spoofUa: readSpoofInputs('qc-spoof-select', 'qc-spoof-custom'),
         coreType: frag === 'fnf' ? 'xray' : document.getElementById('qc-coreType').value,
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
@@ -11859,7 +11917,7 @@ window.runQuickConvert = async () => {
         }
         qcResult = data;
         renderQcResults(data);
-        if (!data.tunnelableCount) toast('No tunnelable WebSocket servers found in input', 'info');
+        if (!data.tunnelableCount) toast('No matching servers found (check Allowed Transports or Sub Link Spoof UA)', 'info');
     } catch (e) {
         toast('Convert error: ' + e.message, 'error');
     } finally {

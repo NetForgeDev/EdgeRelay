@@ -69,7 +69,7 @@ Create as many independent subscription endpoints as needed, each with its own U
 
 ### 7. Quick Convert (Instant Server Converter)
 - Paste single or multiple links (`VMess`, `VLESS`, `Trojan`, `http/https` subscription URLs, Base64, Sing-box JSON, or Xray JSON) to automatically isolate tunnelable WebSocket servers, deduplicate entries, and auto-prefix country flags.
-- Convert instantly using default settings, any existing subscription preset, per-conversion **Global / Custom / Direct** network overrides, or a **time-limited Managed Token**, with Plain, Base64, and QR outputs both in bulk and per server.
+- Convert instantly using default settings, any existing subscription preset, per-conversion **Global / Custom / Direct** network overrides, **Client Spoof User-Agent** overrides (inheriting Global/per-link Spoof by default when fetching subscription URLs), or a **time-limited Managed Token**, with Plain, Base64, and QR outputs both in bulk and per server.
 
 ### 8. Optional Telegram Bot & Mini App (24/7 Webhook)
 Disabled by default (zero overhead until enabled in **General & Security**):

@@ -109,11 +109,16 @@ function tgBuildSourcesHub(config) {
 
 function tgBuildSpoofPickerView(config, targetKey, backCb) {
     const isGlobal = targetKey === 'global';
-    const idx = isGlobal ? -1 : parseInt(targetKey, 10);
-    const urlStr = isGlobal ? '' : ((config.defaultSublink || [])[idx] || '');
+    const isQc = targetKey === 'qc';
+    const idx = (isGlobal || isQc) ? -1 : parseInt(targetKey, 10);
+    const urlStr = (isGlobal || isQc) ? '' : ((config.defaultSublink || [])[idx] || '');
     const map = config.sublinkSpoof || {};
-    const curRaw = isGlobal ? cleanStr(config.defaultSublinkSpoof) : (urlStr in map ? cleanStr(map[urlStr]) : '');
-    const effUa = isGlobal ? resolveSpoofUa(curRaw) : getSublinkEffectiveUa(urlStr, config);
+    const curRaw = isGlobal
+        ? cleanStr(config.defaultSublinkSpoof)
+        : (isQc ? cleanStr(config.telegramConvertPrefs?.spoofUa) : (urlStr in map ? cleanStr(map[urlStr]) : ''));
+    const effUa = isGlobal
+        ? resolveSpoofUa(curRaw)
+        : (isQc ? (curRaw === '__none__' ? '' : (curRaw ? resolveSpoofUa(curRaw) : resolveSpoofUa(config.defaultSublinkSpoof))) : getSublinkEffectiveUa(urlStr, config));
 
     const rows = [];
     if (!isGlobal) {
@@ -134,9 +139,10 @@ function tgBuildSpoofPickerView(config, targetKey, backCb) {
     }
     rows.push([{ text: '✏️ Custom User-Agent...', callback_data: `spf_cust:${targetKey}` }, { text: '« Back', callback_data: backCb }]);
 
+    const title = isGlobal ? 'Global Input Spoof UA' : (isQc ? 'Quick Convert — Input Spoof UA' : `Spoof UA — Sub Link #${idx + 1}`);
     return {
         text:
-            `<b>🎭 ${isGlobal ? 'Global Input Spoof UA' : `Spoof UA — Sub Link #${idx + 1}`}</b>\n` +
+            `<b>🎭 ${title}</b>\n` +
             `Effective UA: <code>${tgEscapeHtml(effUa || 'None (Default)')}</code>\n\n` +
             `Choose a client identity to send when fetching upstream subscription(s):`,
         kb: { inline_keyboard: rows }
@@ -425,8 +431,14 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
         const [, targetKey, val] = data.split(':');
         if (targetKey === 'global') {
             config.defaultSublinkSpoof = val === '__none__' ? '' : val;
-            config = await saveConfig(env, config);
-            return t.show(tgBuildSpoofPickerView(config, 'global', 'src'), 'Global Spoof UA saved!');
+            return t.show(tgBuildSpoofPickerView(await saveConfig(env, config), 'global', 'src'), 'Global Spoof UA saved!');
+        }
+        if (targetKey === 'qc') {
+            const prefs = tgGetConvertPrefs(config);
+            prefs.spoofUa = val === '__inherit__' ? '' : val;
+            config.telegramConvertPrefs = prefs;
+            const hasLast = !!(await env.KV.get(`tg_last_conv:${t.chatId}`).catch(() => null));
+            return t.show(tgBuildConvertView(await saveConfig(env, config), hasLast), 'Quick Convert Spoof UA saved!');
         }
         const idx = parseInt(targetKey, 10), urlStr = (config.defaultSublink || [])[idx];
         if (!urlStr) return t.done('Not found', true);
@@ -437,9 +449,11 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
         return t.show(tgBuildSubLinkDetail(config, idx, (await readSubMetaMap(env))[urlStr] || null), 'Spoof UA updated!');
     }
     if (data.startsWith('spf_cust:')) {
-        const targetKey = data.slice(9), isGlobal = targetKey === 'global';
-        const curUa = isGlobal ? resolveSpoofUa(config.defaultSublinkSpoof) : getSublinkEffectiveUa((config.defaultSublink || [])[parseInt(targetKey, 10)] || '', config);
-        const back = isGlobal ? 'src_spoof' : `sl_spoof:${targetKey}`;
+        const targetKey = data.slice(9), isGlobal = targetKey === 'global', isQc = targetKey === 'qc';
+        const curUa = isGlobal
+            ? resolveSpoofUa(config.defaultSublinkSpoof)
+            : (isQc ? (resolveSpoofUa(config.telegramConvertPrefs?.spoofUa) || resolveSpoofUa(config.defaultSublinkSpoof)) : getSublinkEffectiveUa((config.defaultSublink || [])[parseInt(targetKey, 10)] || '', config));
+        const back = isGlobal ? 'src_spoof' : (isQc ? 'conv_spoof' : `sl_spoof:${targetKey}`);
         return t.prompt('spf_cust', `🎭 Current UA: <code>${tgEscapeHtml(curUa || 'None')}</code>\n\nSend custom <b>User-Agent</b> string (or <code>-</code> to clear):`, back, { targetKey });
     }
 
@@ -625,9 +639,18 @@ async function handleManageTextInput(st, text, chatId, env, config) {
         if (key === 'global') {
             config.defaultSublinkSpoof = nextVal;
             await clearMode();
-            config = await saveConfig(env, config);
-            const v = tgBuildSpoofPickerView(config, 'global', 'src');
+            const v = tgBuildSpoofPickerView(await saveConfig(env, config), 'global', 'src');
             await tgSend(token, chatId, '✅ Global Spoof UA updated!\n\n' + v.text, v.kb);
+            return true;
+        }
+        if (key === 'qc') {
+            const prefs = tgGetConvertPrefs(config);
+            prefs.spoofUa = nextVal;
+            config.telegramConvertPrefs = prefs;
+            await clearMode();
+            const hasLast = !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
+            const v = tgBuildConvertView(await saveConfig(env, config), hasLast);
+            await tgSend(token, chatId, '✅ Quick Convert Spoof UA updated!\n\n' + v.text, v.kb);
             return true;
         }
         const idx = parseInt(key, 10), urlStr = (config.defaultSublink || [])[idx];

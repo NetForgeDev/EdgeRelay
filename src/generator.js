@@ -837,18 +837,17 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
 
     const uniqueSubLinks = [...new Set(parsedDirect.subLinks)].slice(0, 15);
     if (uniqueSubLinks.length) {
+        const overrideSpoof = cleanStr(options?.spoofUa) || null;
         const fetched = await Promise.all(uniqueSubLinks.map(async (subLink) => {
-            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
             try {
-                const cached = await env.KV.get(cacheKey);
-                if (cached) return cached;
-            } catch {}
-            try {
-                const resp = await fetchWithTimeout(subLink, 2500);
-                if (!resp.ok) return null;
-                const txt = await resp.text();
-                ctx.waitUntil(env.KV.put(cacheKey, txt, { expirationTtl: 900 }));
-                return txt;
+                const res = await fetchSublinkRaw(subLink, config, overrideSpoof, false, env, ctx, 2500);
+                if (!res.ok) return null;
+                if (res.headers) {
+                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
+                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
+                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
+                }
+                return res.text;
             } catch { return null; }
         }));
         for (const body of fetched) {

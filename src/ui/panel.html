@@ -253,7 +253,12 @@
                                 <input type="text" id="qc-echDns" class="mono" placeholder="udp://1.1.1.1">
                             </div>
                         </div>
-                        <div style="margin-top: 10px;">
+                        <div class="field" style="margin: 10px 0 8px;">
+                            <label class="field-label" for="qc-spoof-select">Sub Link Spoof User-Agent (if input contains URLs)</label>
+                            <select id="qc-spoof-select"></select>
+                            <input type="text" id="qc-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
+                        </div>
+                        <div style="margin-top: 8px;">
                             <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
                         </div>
                     </div>

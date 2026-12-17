@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.8.0';
+const APP_VERSION = 'v3.9.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -119,6 +119,7 @@ const DEFAULT_GEO_PROVIDERS = [
 
 const DEFAULT_TG_CONVERT_PREFS = {
     presetSubId: '',
+    spoofUa: '',
     coreType: 'singbox',
     outputFormat: 'plain',
     fragmentMode: 'none',
@@ -500,6 +501,7 @@ function migrateLegacyConfig(config) {
             portsMode: normalizePoolMode(p.portsMode, p.relayEnabled === false),
             proxyAuthMode: ['inherit', 'disabled', 'token'].includes(p.proxyAuthMode) ? p.proxyAuthMode : 'inherit',
             proxyTokenId: cleanStr(p.proxyTokenId),
+            spoofUa: cleanStr(p.spoofUa),
             autoFlag: p.autoFlag !== false,
             dedupe: p.dedupe !== false,
             allowInsecure: p.allowInsecure !== false,

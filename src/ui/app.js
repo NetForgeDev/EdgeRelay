@@ -1156,6 +1156,7 @@ function populateSpoofSelect(selId, allowInherit) {
 }
 populateSpoofSelect('cfg-defaultSublinkSpoofSelect', false);
 populateSpoofSelect('sln-spoof-select', true);
+populateSpoofSelect('qc-spoof-select', true);
 
 function loadSpoofInputs(selId, custId, rawVal) {
     const sel = document.getElementById(selId), cust = document.getElementById(custId);
@@ -1177,14 +1178,16 @@ function readSpoofInputs(selId, custId) {
     return sel.value === '__custom__' ? cust.value.trim() : sel.value;
 }
 
-[['cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', true], ['sln-spoof-select', 'sln-spoof-custom', false]].forEach(([sId, cId, isGlobal]) => {
+[['cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', true, null], ['sln-spoof-select', 'sln-spoof-custom', false, null], ['qc-spoof-select', 'qc-spoof-custom', false, () => syncQcOptionsVisibility()]].forEach(([sId, cId, isGlobal, onChg]) => {
     const sel = document.getElementById(sId), cust = document.getElementById(cId);
     sel.addEventListener('change', () => {
         cust.classList.toggle('hidden', sel.value !== '__custom__');
         if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+        if (onChg) onChg();
     });
     cust.addEventListener('input', () => {
         if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+        if (onChg) onChg();
     });
 });
 
@@ -3166,12 +3169,14 @@ function syncQcOptionsVisibility() {
     const modes = document.querySelectorAll('#qc-genModes input:checked').length;
     const fragMap = { none: 'None', tls_fragment: 'TLS Frag', tls_record_fragment: 'Record Frag', fnf: 'F&F' };
     const hasExtra = !!document.getElementById('qc-extraServers').value.trim();
+    const hasSpoof = !!readSpoofInputs('qc-spoof-select', 'qc-spoof-custom');
     const ov = [
         directDom ? 'Direct' : (customDom ? 'Custom Dom' : ''),
         directIp ? 'Orig IP' : (customIp ? 'Custom IPs' : ''),
         portMode === 'direct' ? 'Orig Port' : (customPorts ? 'Custom Ports' : ''),
         hasExtra ? 'Extra' : '',
-        showQcTok ? 'Timed Token' : ''
+        showQcTok ? 'Timed Token' : '',
+        hasSpoof ? 'Spoof UA' : ''
     ].filter(Boolean);
     document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
@@ -3202,6 +3207,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
     if (v === '') {
         qcActivePresetSub = null;
         document.getElementById('qc-coreType').value = 'singbox';
+        loadSpoofInputs('qc-spoof-select', 'qc-spoof-custom', '');
         document.getElementById('qc-proxyAuthMode').value = 'inherit';
         document.getElementById('qc-proxyTokenId').value = '';
         document.getElementById('qc-fragmentMode').value = 'none';
@@ -3229,7 +3235,10 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         const sub = state.subscriptions[parseInt(v, 10)];
         if (!sub) return;
         qcActivePresetSub = sub;
-        document.getElementById('qc-coreType').value = sub.coreType || 'singbox';
+        document.getElementById('qc-coreType').value = sub.coreType === 'auto'
+            ? (sub.fragmentMode === 'fnf' ? 'xray' : (sub.autoFallback === 'singbox' ? 'singbox' : 'xray'))
+            : (sub.coreType || 'singbox');
+        loadSpoofInputs('qc-spoof-select', 'qc-spoof-custom', '');
         document.getElementById('qc-proxyAuthMode').value = ['inherit', 'disabled', 'token'].includes(sub.proxyAuthMode) ? sub.proxyAuthMode : 'inherit';
         populateTokenSelects(null, sub.proxyTokenId || '');
         document.getElementById('qc-fragmentMode').value = sub.fragmentMode || 'none';
@@ -3285,6 +3294,7 @@ window.runQuickConvert = async () => {
         extraServers,
         proxyAuthMode,
         proxyTokenId,
+        spoofUa: readSpoofInputs('qc-spoof-select', 'qc-spoof-custom'),
         coreType: frag === 'fnf' ? 'xray' : document.getElementById('qc-coreType').value,
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
@@ -3342,7 +3352,7 @@ window.runQuickConvert = async () => {
         }
         qcResult = data;
         renderQcResults(data);
-        if (!data.tunnelableCount) toast('No tunnelable WebSocket servers found in input', 'info');
+        if (!data.tunnelableCount) toast('No matching servers found (check Allowed Transports or Sub Link Spoof UA)', 'info');
     } catch (e) {
         toast('Convert error: ' + e.message, 'error');
     } finally {
