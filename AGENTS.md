@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.7.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.8.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -36,7 +36,7 @@ Source code is organized modularly under `src/` and compiled into a single self-
 ## 2. Cloudflare KV Keys & Caching Strategy
 Binding name MUST remain `env.KV`:
 - `worker_config` — Full config stored as `Base64(JSON)`. Cached in isolate RAM (`cachedConfig`, `CACHE_TTL = 30000ms` for admin/sub routes; `PROXY_CACHE_TTL = 300000ms` (5 min) for `handleWebSocketProxy` with a 30s-cooldown `FORCE_REFRESH_COOLDOWN` automatic KV refresh on auth mismatch so newly rotated tokens work immediately across isolates without brute-force abuse).
-- `sub_cache:<Base64(url)>` — External subscription cache (`expirationTtl: 900`, 15 min).
+- `sub_cache:<Base64(url|ua)>` — External subscription cache (`expirationTtl: 900`, 15 min), isolated per effective spoofed User-Agent via `buildSubCacheKey`.
 - `gh_update_cache` — GitHub latest release cache (`UPDATE_CACHE_TTL = 14400`, 4 hours; 15 min backoff on 403/429; 60s manual re-check cooldown).
 - `edgerelay_backups` — Single key holding up to 10 KV snapshots (excludes `adminPassword`).
 - `geo_cache_map` — Single compact JSON map (capped at 500 entries, 7-day TTL per entry) so batch GeoIP lookups use 1 KV read + 1 KV write instead of N writes.
@@ -54,14 +54,14 @@ Requests are routed strictly in this order:
    - Strips `pathSegments[0]`, decodes target, and forwards WS stream to origin (`0%` throughput impact; `<0.2ms` warm handshake overhead via isolate-cached `CryptoKey` in `hmacKeyCache`).
 2. **Admin Panel (`config.adminPath`, default `/panel`) → `handleAdminPanel(...)`:**
    - Authenticated via stateless **HMAC-SHA256 `HttpOnly` cookie (`cf_sub_auth`)** signed with `config.adminPassword` (password rotation invalidates all old sessions).
-   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`, `POST /telegram/set-webhook`, `POST /telegram/remove-webhook`, `POST /telegram/status`, `POST /telegram/miniapp-auth`, `POST /sublink-meta`.
+   - Endpoints: `POST /login`, `POST /logout`, `GET /session`, `GET/POST /config`, `POST /preview`, `POST /convert`, `POST /geo-lookup` (supports `{ hosts, draftProviders, cacheOnly }`), `POST /geo-test`, `POST /clear-geo-cache`, `POST /clear-cache`, `GET/POST/DELETE /backups`, `GET /backups/download`, `POST /backups/restore`, `GET /check-update`, `POST /telegram/set-webhook`, `POST /telegram/remove-webhook`, `POST /telegram/status`, `POST /telegram/miniapp-auth`, `POST /sublink-meta`, `POST /sublink-inspect`.
 3. **Optional Telegram Webhook (`POST config.telegramWebhookPath`, default `/tg-webhook`) → `handleTelegramWebhook(...)`:**
    - Only active when `config.telegramEnabled && config.telegramBotToken` (zero overhead when disabled).
    - Always reads fresh config (`getConfig(env, true)`) before handling webhook updates so multiple Workers/Pages sharing the same KV never suffer stale-cache overwrites.
    - Verifies `X-Telegram-Bot-Api-Secret-Token` against `config.telegramWebhookSecret` and enforces `config.telegramAllowedChatIds` allowlist (fails closed; allows `/id` only when allowlist is empty for initial setup).
    - `tgRegisterWebhook` registers bot commands and keeps Telegram's Chat Menu Button on `{ type: 'commands' }` so `/commands` remain accessible while Mini App launches via the Dashboard button or BotFather's `OPEN` button.
 4. **Subscription Profiles (`config.subscriptions`) → `handleSubscriptionRequest(...)`:**
-   - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath` (no `/64` or `/raw` URL suffixes; each profile defines its own `coreType` and `outputFormat`). Optional `?sublink=` query param supported.
+   - Exact match on `sub.enabled !== false && normalizePath(sub.path) === reqPath`. Each profile supports `singbox`, `xray`, or **`auto` (Client UA Auto-Detect)** via `detectClientTarget` (supporting `?target=` query overrides: `singbox`, `singbox-full`, `xray`, `fnf`, `base64`, `plain`), `Vary: User-Agent`, and Sing-box 1.12–1.15+ Full Profile wrapping (`wrapSingboxFullProfile` for `SFA`/`SFI`/`SFM`/`SFT`/`sing-box` apps). Optional `?sublink=` query param supported.
    - Response headers include: `Content-Type`, `Profile-Title: base64:<UTF-8>`, `Content-Disposition` (ASCII fallback + RFC 5987 `filename*=UTF-8''`), `Profile-Web-Page-Url`, `Support-Url` (configurable globally + per-subscription overrides, default `GITHUB_REPO_URL`), and `Subscription-Userinfo: upload=0; download=0; total=0; expire=<unix_sec>` whenever an expiry is configured (on the subscription or its assigned Managed Token). Expired/disabled subscriptions return `403`.
 5. **Fallback Masquerade Website:** Any unmatched normal HTTP request is proxied to `config.defaultWebsite` (never affected by Proxy Access Token).
 
@@ -90,7 +90,7 @@ Requests are routed strictly in this order:
 Six top-level tabs:
 1. **Subscriptions:** Search bar, profile cards (Copy URL with `#Name`, offline QR Code modal, Live Preview, Duplicate, Delete), rich modal editor with selective source picker (`#source-picker-modal`, matched by entry string not index), Fragment/F&F method, ECH+DNS, Proxy Access Token, Random Path generator, and Network & Pools Override.
 2. **Quick Convert:** Universal input (URIs, Base64, Sing-box/Xray JSON, up to 15 `http/https` subLinks), visible `Auto Country Flag` toggle (default ON), collapsible Settings (`Remove Duplicates`, `Extra Servers`, Network & Pools Override, load preset from any Subscription), automatic 15-host GeoIP chunk hydration, bulk & per-item Copy/Base64/QR/Geo Inspect.
-3. **Sources:** Custom Servers (WS) & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`, live search bars, unified mouse/touch **Pointer-Events Drag-and-Drop** reordering via `.drag-handle`), auto-detected & customizable labels (`config.sublinkNames` via URL `#fragment`, `Profile-Title`, or `Content-Disposition` via `POST /sublink-meta`), per-sublink dedupe control (`config.sublinkDedupe`) paired with per-output-sub `dedupeServers` + port-aware `makeServerDupKey` and switchable `subPrefixMode` (`[1/1]` vs `[SubName/1]`), visual WS server editor, Bulk import, per-row GeoIP inspect + prepend flag, persistent country/flag badges hydrated on panel load, and batch **Auto Flag**.
+3. **Sources:** Custom Servers & External Subscription Links (collapsible > 6 items, auto-expand + auto-focus on `+ Add`, live search bars, unified mouse/touch **Pointer-Events Drag-and-Drop** reordering via `.drag-handle`), Global & per-link **Client Spoof User-Agent** (`config.defaultSublinkSpoof` + `config.sublinkSpoof` with isolated KV caching), built-in **Sub-Link Inspector (`POST /sublink-inspect`)** showing HTTP status, latency, detected payload format (`Clash YAML` / `HTML` warnings), and filtered counts by protocol/transport, auto-detected labels & `Subscription-Userinfo` traffic/expiry badges, per-sublink dedupe (`config.sublinkDedupe`) + port-aware `makeServerDupKey`, switchable `subPrefixMode`, visual server editor with GeoIP & Flag, and batch **Auto Flag**.
 4. **Network & Pools:** IP/CIDR/Domain Pool (live `All / IPv4 / IPv6 / Domains` filter preserving hidden items & order), `Sep: ,` / `Sep: ↵` toggle, `Expand/Collapse`, `+ Add` modal (with optional duplicate skip), interactive **Duplicate Manager (`Dups` → `#dedupe-modal`)** across all 9 global & override pools, Worker/Pages domains, compact port grids, interactive ALPN/FP toggle chips.
 5. **F&F Presets:** Cipher Suites (`cs`) & Final Masks (`fm`) library (collapsible > 4 items, `Fragment v1` & `v2` defaults, live JSON validator + Format/Minify).
 6. **General & Security:** Fallback Masquerade URL, global Subscription Website & Support URLs, randomizable Admin Panel Path, password change, Global Proxy Access Token, 6-tile live System Overview, Clear Sub Cache + Update Checker, **Unified Proxy Token Manager** (Search + All/Active/Expiring/Expired/Disabled filters, Create/Edit/Extend `+7d/+30d`/Rotate/Soft IP Limit/Delete — shared across Subscriptions & Quick Convert), **Telegram Bot & Mini App (Optional)**, **GeoIP API Providers**, and **Backup & Restore**.
@@ -122,7 +122,6 @@ Other built-in UI components:
 
 ## 7. Potential Future Roadmap Ideas
 - Optional **Clash / Mihomo (YAML)** output core per subscription profile.
-- Optional **Sub-Link Health / Server Count Inspector** in Sources tab.
 - Optional **build-time minification (`esbuild`)** inside `.github/workflows/release.yml` for smaller release bundles while keeping repo `worker.js` readable.
 - Optional **Subscription Traffic / Expiry / Update-Interval** custom headers (`Subscription-Userinfo`, `Profile-Update-Interval`).
 

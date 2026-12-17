@@ -319,7 +319,9 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         subscriptions: src.subscriptions || [],
         geoProviders: src.geoProviders || [],
         sublinkNames: src.sublinkNames || {},
-        sublinkDedupe: src.sublinkDedupe || {}
+        sublinkDedupe: src.sublinkDedupe || {},
+        defaultSublinkSpoof: String(readFromDom ? readSpoofInputs('cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom') : (src.defaultSublinkSpoof || '')).trim(),
+        sublinkSpoof: src.sublinkSpoof || {}
     });
 }
 
@@ -907,12 +909,12 @@ function renderSubscriptions() {
         const card = document.createElement('div');
         card.className = 'sub-card' + (sub.enabled ? '' : ' disabled');
         const fullUrl = 'https://' + location.host + sub.path + (sub.name ? '#' + encodeURIComponent(sub.name) : '');
-        const coreBadge = sub.coreType === 'xray'
-            ? '<span class="badge badge-info">Xray</span>'
-            : '<span class="badge badge-primary">Sing-box</span>';
-        const fmtBadge = sub.outputFormat === 'base64'
-            ? '<span class="badge badge-neutral">Base64</span>'
-            : '<span class="badge badge-neutral">Plain</span>';
+        const coreBadge = sub.coreType === 'auto'
+            ? '<span class="badge badge-success">Auto (Client UA)</span>'
+            : (sub.coreType === 'xray' ? '<span class="badge badge-info">Xray</span>' : '<span class="badge badge-primary">Sing-box</span>');
+        const fmtBadge = sub.coreType === 'auto'
+            ? '<span class="badge badge-neutral">Adaptive</span>'
+            : (sub.outputFormat === 'base64' ? '<span class="badge badge-neutral">Base64</span>' : '<span class="badge badge-neutral">Plain</span>');
         const methodBadge = sub.fragmentMode === 'fnf'
             ? '<span class="badge badge-warning">F&amp;F (cs + fm)</span>'
             : '<span class="badge badge-neutral">' + (fragLabels[sub.fragmentMode] || 'None') + '</span>';
@@ -1122,6 +1124,70 @@ function extractHashTitle(urlStr) {
     } catch { return ''; }
 }
 
+const UA_SPOOF_OPTIONS = [
+    ['v2rayng', 'v2rayNG (v2rayNG/1.10.16)'],
+    ['v2rayn', 'v2rayN (v2rayN/7.12.0)'],
+    ['singbox', 'sing-box (sing-box/1.12.0)'],
+    ['sfa', 'SFA Official (SFA/1.12.0)'],
+    ['hiddify', 'HiddifyNext (HiddifyNext/2.5.7)'],
+    ['karing', 'Karing (Karing/1.2.0)'],
+    ['nekobox', 'NekoBox (NekoBox/Android/1.4.1)'],
+    ['throne', 'Throne (Throne/1.1.2)'],
+    ['happ', 'Happ (Happ/4.7.0)'],
+    ['streisand', 'Streisand (Streisand/1.10)'],
+    ['shadowrocket', 'Shadowrocket (Shadowrocket/2.2.65)'],
+    ['v2box', 'V2Box (V2Box/10.0)']
+];
+
+function populateSpoofSelect(selId, allowInherit) {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    sel.innerHTML = allowInherit
+        ? '<option value="">Inherit Global Spoof Setting</option><option value="__none__">No Spoof (Default Worker UA)</option>'
+        : '<option value="">Global Spoof: None (Default Worker UA)</option>';
+    UA_SPOOF_OPTIONS.forEach(([k, lbl]) => {
+        const o = document.createElement('option');
+        o.value = k; o.textContent = allowInherit ? lbl : ('Global Spoof: ' + lbl);
+        sel.appendChild(o);
+    });
+    const cust = document.createElement('option');
+    cust.value = '__custom__'; cust.textContent = allowInherit ? 'Custom User-Agent...' : 'Global Spoof: Custom...';
+    sel.appendChild(cust);
+}
+populateSpoofSelect('cfg-defaultSublinkSpoofSelect', false);
+populateSpoofSelect('sln-spoof-select', true);
+
+function loadSpoofInputs(selId, custId, rawVal) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    const v = cleanStr(rawVal);
+    if (!v || v === '__none__' || UA_SPOOF_OPTIONS.some(([k]) => k === v.toLowerCase())) {
+        sel.value = v.toLowerCase() || '';
+        cust.value = '';
+        cust.classList.add('hidden');
+    } else {
+        sel.value = '__custom__';
+        cust.value = v;
+        cust.classList.remove('hidden');
+    }
+}
+
+function readSpoofInputs(selId, custId) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    if (!sel) return '';
+    return sel.value === '__custom__' ? cust.value.trim() : sel.value;
+}
+
+[['cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', true], ['sln-spoof-select', 'sln-spoof-custom', false]].forEach(([sId, cId, isGlobal]) => {
+    const sel = document.getElementById(sId), cust = document.getElementById(cId);
+    sel.addEventListener('change', () => {
+        cust.classList.toggle('hidden', sel.value !== '__custom__');
+        if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+    });
+    cust.addEventListener('input', () => {
+        if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+    });
+});
+
 let subMetaCache = {};
 
 function formatBytesShort(bytes) {
@@ -1226,7 +1292,7 @@ async function autoDetectSublinkNames(urls, showToast = false) {
             const res = await fetch(ADMIN_PATH + '/sublink-meta', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ urls: needFetch.slice(0, 10) })
+                body: JSON.stringify({ urls: needFetch.slice(0, 10), draftConfig: state })
             });
             if (res.ok) {
                 const data = await res.json();
@@ -1304,11 +1370,13 @@ function renderSourceList(containerId, items, kind) {
         } else if (kind === 'sublink' && val) {
             const slName = (state.sublinkNames || {})[val] || '';
             const noDedupe = state.sublinkDedupe?.[val] === false;
+            const spVal = (state.sublinkSpoof || {})[val];
+            const spoofBadge = spVal ? '<span class="badge badge-info" style="font-size:10px; padding:0 6px;">' + escapeHtml(spVal === '__none__' ? 'No Spoof' : ('UA: ' + spVal)) + '</span>' : '';
             const uiHtml = formatSubUserinfoBadges(subMetaCache[val]?.userinfo);
-            if (slName || noDedupe || uiHtml) {
+            if (slName || noDedupe || spoofBadge || uiHtml) {
                 meta = '<div class="item-meta" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
                     (slName ? '<span style="color:var(--primary); font-weight:600; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(slName) + '</span>' : '') +
-                    uiHtml +
+                    uiHtml + spoofBadge +
                     (noDedupe ? '<span class="badge badge-warning" style="font-size:10px; padding:0 6px;">No-Dedupe</span>' : '') +
                 '</div>';
             }
@@ -1346,6 +1414,10 @@ function renderSourceList(containerId, items, kind) {
                     if (state.sublinkDedupe && prevVal in state.sublinkDedupe) {
                         if (nextVal) state.sublinkDedupe[nextVal] = state.sublinkDedupe[prevVal];
                         delete state.sublinkDedupe[prevVal];
+                    }
+                    if (state.sublinkSpoof && prevVal in state.sublinkSpoof) {
+                        if (nextVal) state.sublinkSpoof[nextVal] = state.sublinkSpoof[prevVal];
+                        delete state.sublinkSpoof[prevVal];
                     }
                 }
             }
@@ -1402,6 +1474,9 @@ window.deleteSourceItem = async (kind, idx) => {
     if (kind === 'sublink' && val && state.sublinkDedupe && (val in state.sublinkDedupe) && !arr.includes(val)) {
         delete state.sublinkDedupe[val];
     }
+    if (kind === 'sublink' && val && state.sublinkSpoof && (val in state.sublinkSpoof) && !arr.includes(val)) {
+        delete state.sublinkSpoof[val];
+    }
     markDirty(true);
     updateCounts();
     renderSources();
@@ -1417,6 +1492,18 @@ window.openSublinkNameModal = (idx) => {
     const inp = document.getElementById('sln-name');
     inp.value = (state.sublinkNames || {})[url] || '';
     document.getElementById('sln-dedupe').checked = state.sublinkDedupe?.[url] !== false;
+    loadSpoofInputs('sln-spoof-select', 'sln-spoof-custom', (state.sublinkSpoof || {})[url] || '');
+    const inspSel = document.getElementById('sln-inspect-sub');
+    inspSel.innerHTML = '<option value="">Filter: All Transports (WS / HTTPUpgrade / XHTTP / gRPC / TCP)</option>';
+    (state.subscriptions || []).forEach(s => {
+        const o = document.createElement('option');
+        o.value = s.id;
+        o.textContent = 'Profile: ' + s.name + ' (' + (s.domainsMode === 'direct' ? 'Direct' : 'Relay') + ')';
+        inspSel.appendChild(o);
+    });
+    const inspRes = document.getElementById('sln-inspect-result');
+    inspRes.classList.add('hidden');
+    inspRes.innerHTML = '';
     const uiBox = document.getElementById('sln-userinfo-box');
     const ui = subMetaCache[url]?.userinfo;
     if (ui) {
@@ -1444,7 +1531,7 @@ window.detectSublinkNameInModal = async () => {
     }
     await api.withBtn(document.getElementById('sln-detect-btn'), '...', async () => {
         try {
-            const data = await api.json('/sublink-meta', { urls: [url] });
+            const data = await api.json('/sublink-meta', { urls: [url], spoofUa: readSpoofInputs('sln-spoof-select', 'sln-spoof-custom') || null, draftConfig: state });
             if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
             const found = data.names?.[url] || '';
             if (found) { document.getElementById('sln-name').value = found; toast('Detected name: ' + found); }
@@ -1461,13 +1548,63 @@ window.saveSublinkNameModal = () => {
     const dedupeOn = document.getElementById('sln-dedupe').checked;
     if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
     if (!state.sublinkDedupe || typeof state.sublinkDedupe !== 'object') state.sublinkDedupe = {};
+    if (!state.sublinkSpoof || typeof state.sublinkSpoof !== 'object') state.sublinkSpoof = {};
+    const spoofUa = readSpoofInputs('sln-spoof-select', 'sln-spoof-custom');
     if (name) state.sublinkNames[url] = name;
     else delete state.sublinkNames[url];
     if (dedupeOn) delete state.sublinkDedupe[url];
     else state.sublinkDedupe[url] = false;
+    if (spoofUa) state.sublinkSpoof[url] = spoofUa;
+    else delete state.sublinkSpoof[url];
     markDirty(true);
     renderSources();
     closeModal('sublink-name-modal');
+};
+
+window.inspectSublinkInModal = async () => {
+    const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
+    if (!url) return;
+    const out = document.getElementById('sln-inspect-result');
+    out.classList.remove('hidden');
+    out.textContent = 'Fetching & inspecting upstream subscription...';
+    await api.withBtn(document.getElementById('sln-inspect-btn'), 'Testing...', async () => {
+        try {
+            syncNetworkAndSettingsToState();
+            const r = await api.json('/sublink-inspect', {
+                url,
+                options: {
+                    subId: document.getElementById('sln-inspect-sub').value,
+                    allowedTransports: ['ws', 'httpupgrade', 'xhttp', 'grpc', 'tcp'],
+                    dedupe: document.getElementById('sln-dedupe').checked,
+                    spoofUa: readSpoofInputs('sln-spoof-select', 'sln-spoof-custom') || null
+                },
+                draftConfig: state
+            });
+            if (!r.ok) {
+                out.innerHTML = '<span class="badge badge-danger">HTTP ' + (r.status || 'Error') + ' (' + r.ms + ' ms)</span> <span>UA: ' + escapeHtml(r.ua || 'None') + '</span>';
+                return;
+            }
+            if (r.name && !document.getElementById('sln-name').value.trim()) document.getElementById('sln-name').value = r.name;
+            if (r.name || r.userinfo) { subMetaCache[url] = { name: r.name, userinfo: r.userinfo }; renderSources(); }
+            const fmtWarn = r.format === 'clash_yaml'
+                ? ' <span class="badge badge-warning">Clash YAML — Spoof v2rayNG or sing-box</span>'
+                : (r.format === 'html_blocked' ? ' <span class="badge badge-danger">HTML Page — Try Spoof UA</span>' : '');
+            const protos = Object.entries(r.protocols || {}).map(([k, v]) => k.toUpperCase() + ': ' + v).join(', ') || 'none';
+            const trs = Object.entries(r.transports || {}).map(([k, v]) => k.toUpperCase() + ': ' + v).join(', ') || 'none';
+            out.innerHTML =
+                '<div style="display:flex; gap:5px; flex-wrap:wrap; margin-bottom:4px;">' +
+                    '<span class="badge badge-success">HTTP ' + r.status + ' (' + r.ms + ' ms)</span>' +
+                    '<span class="badge badge-info">' + escapeHtml(r.format) + '</span>' +
+                    '<span class="badge badge-primary">Matched: ' + r.matchedCount + ' / ' + r.totalFound + ' (Unique: ' + r.uniqueCount + ')</span>' +
+                    (r.dupCount ? '<span class="badge badge-neutral">Dups: ' + r.dupCount + '</span>' : '') +
+                    (r.skippedCount ? '<span class="badge badge-warning">Skipped: ' + r.skippedCount + '</span>' : '') +
+                    fmtWarn +
+                '</div>' +
+                '<div class="mono" style="font-size:11px;">Filter: ' + escapeHtml(r.filterLabel) + ' · UA: ' + escapeHtml(r.ua || 'Default') + '<br>Protocols: ' + escapeHtml(protos) + ' · Transports: ' + escapeHtml(trs) + '</div>';
+        } catch (e) {
+            out.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(e.message);
+        }
+    });
 };
 
 document.getElementById('sln-name').addEventListener('keypress', e => {
@@ -2056,16 +2193,24 @@ function syncSubModalVisibility() {
 
     const coreSel = document.getElementById('sm-coreType');
     const lockHint = document.getElementById('sm-core-lock-hint');
+    const sbOption = coreSel.querySelector('option[value="singbox"]');
+    coreSel.disabled = false;
     if (method === 'fnf') {
-        coreSel.value = 'xray';
-        coreSel.disabled = true;
+        if (coreSel.value === 'singbox') coreSel.value = 'xray';
+        if (sbOption) sbOption.disabled = true;
         lockHint.classList.remove('hidden');
     } else {
-        coreSel.disabled = false;
+        if (sbOption) sbOption.disabled = false;
         lockHint.classList.add('hidden');
     }
 
-    document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
+    const isAuto = coreSel.value === 'auto';
+    document.getElementById('sm-auto-opts-wrap').classList.toggle('hidden', !isAuto);
+    const sbFullWrap = document.getElementById('sm-sb-full-wrap');
+    sbFullWrap.classList.toggle('hidden', coreSel.value === 'xray');
+    sbFullWrap.classList.toggle('span-full', coreSel.value === 'singbox');
+    document.getElementById('sm-outputFormat').closest('.field').classList.toggle('hidden', isAuto);
+    document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value === 'xray');
     document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
     document.getElementById('sm-earlyDataLength').classList.toggle('hidden', document.getElementById('sm-earlyDataLengthMode').value !== 'custom');
@@ -2279,7 +2424,7 @@ const SUB_VAL_DEFAULTS = {
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
     proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index',
-    allowInsecure: 'true', headersMode: 'random'
+    allowInsecure: 'true', headersMode: 'random', autoFallback: 'xray_plain', autoDualCore: 'xray', singboxFullMode: 'auto'
 };
 const SUB_BOOL_MAP = [
     ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'], ['dedupeServers', 'dedupeServers'],
@@ -2370,7 +2515,7 @@ function collectSubFromModal() {
     if (!out.name) out.name = 'Untitled Subscription';
     if (!out.path.startsWith('/')) out.path = '/' + out.path;
     if (out.path.length > 1) out.path = out.path.replace(/\/+$/, '');
-    if (out.fragmentMode === 'fnf') out.coreType = 'xray';
+    if (out.fragmentMode === 'fnf' && out.coreType !== 'auto') out.coreType = 'xray';
     if (!out.fragmentFallbackDelay) out.fragmentFallbackDelay = '450ms';
     SUB_BOOL_MAP.forEach(([domKey, prop]) => {
         out[prop] = document.getElementById('sm-' + domKey).checked;
@@ -2429,6 +2574,7 @@ function syncNetworkAndSettingsToState() {
     state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
     state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
     CFG_STR_FIELDS.forEach(([k, domId, def]) => { state[k] = document.getElementById(domId).value.trim() || def; });
+    state.defaultSublinkSpoof = readSpoofInputs('cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom');
     CFG_BOOL_FIELDS.forEach(([k, domId]) => { state[k] = document.getElementById(domId).checked; });
 
     renderIpPoolTextarea();
@@ -2437,25 +2583,31 @@ function syncNetworkAndSettingsToState() {
     ['cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
 }
 
-async function runPreview(sub) {
+let pvTargetSub = null;
+document.getElementById('pv-sim-ua').addEventListener('change', () => {
+    if (pvTargetSub) runPreview(pvTargetSub, false);
+});
+
+async function runPreview(sub, open = true) {
+    pvTargetSub = sub;
     syncNetworkAndSettingsToState();
+    const isAuto = sub.coreType === 'auto';
+    document.getElementById('pv-ua-bar').classList.toggle('hidden', !isAuto);
     document.getElementById('pv-title').textContent = 'Preview: ' + sub.name + ' (' + sub.path + ')';
     document.getElementById('pv-meta').textContent = 'Generating live output...';
     document.getElementById('pv-output').value = '';
     document.getElementById('pv-decoded-wrap').classList.add('hidden');
-    openModal('preview-modal');
+    if (open) openModal('preview-modal');
 
     try {
-        const res = await fetch(ADMIN_PATH + '/preview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ subscription: sub, draftConfig: state })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
-        document.getElementById('pv-meta').textContent = 'Generated ' + data.count + ' server node(s) · ' + (sub.coreType === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + sub.outputFormat;
+        const previewUa = isAuto ? document.getElementById('pv-sim-ua').value : '';
+        const data = await api.json('/preview', { subscription: sub, draftConfig: state, previewUa });
+        const effCore = data.effectiveCore || sub.coreType;
+        const effFmt = data.outputFormat || sub.outputFormat;
+        const extra = (data.isSingboxFull ? ' (Full Profile)' : '') + (data.clientLabel && isAuto ? (' · ' + data.clientLabel) : '');
+        document.getElementById('pv-meta').textContent = 'Generated ' + data.count + ' node(s) · ' + (effCore === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + effFmt + extra;
         document.getElementById('pv-output').value = data.output || '(empty output)';
-        if (sub.outputFormat === 'base64') {
+        if (effFmt === 'base64') {
             document.getElementById('pv-decoded').value = data.plainText || '';
             document.getElementById('pv-decoded-wrap').classList.remove('hidden');
         }
@@ -2475,6 +2627,7 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-alpnList').value = (state.alpnList || []).join('; ');
     document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
     document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
+    loadSpoofInputs('cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', state.defaultSublinkSpoof || '');
     CFG_STR_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).value = state[k] || def; });
     CFG_BOOL_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).checked = state[k] !== undefined ? !!state[k] : def; });
 

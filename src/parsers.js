@@ -65,77 +65,85 @@ function decodeUriConfig(conf) {
     return cleanParsedServer(result);
 }
 
-function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
+function recordParseSkip(stats, reason, tr = '') {
+    if (!stats) return;
+    stats[reason] = (stats[reason] || 0) + 1;
+    if (reason === 'transport' && tr) stats.skipTransports[tr] = (stats.skipTransports[tr] || 0) + 1;
+}
+
+function extractOutboundFromJson(out, allowedSet = new Set(['ws']), stats = null) {
     if (!out || typeof out !== 'object') return { status: 'ignore' };
     if (out.type) {
         if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        const tr = normalizeTransportType(out.transport?.type || 'tcp');
-        if (['vless', 'vmess', 'trojan'].includes(out.type) && tr && allowedSet.has(tr) && !out.tls?.reality?.enabled) {
-            const rawH = out.transport?.headers || {};
-            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
-            const parsed = {
-                add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
-                path: out.transport?.path || '',
-                host: out.transport?.host || rawH.Host || rawH.host || '',
-                serviceName: out.transport?.service_name || '',
-                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '',
-                fp: out.tls?.utls?.fingerprint || '',
-                alpn: Array.isArray(out.tls?.alpn) ? out.tls.alpn.join(',') : '',
-                allowInsecure: !!out.tls?.insecure,
-                ech: out.tls?.ech?.query_server_name || (Array.isArray(out.tls?.ech?.config) ? out.tls.ech.config.join('\n') : ''),
-                packetEncoding: out.packet_encoding || '',
-                earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
-                earlyDataName: out.transport?.early_data_header_name || '',
-                origHeaders,
-                net: tr, type: tr, transport: tr
-            };
-            if (out.type === 'vmess') parsed.ps = out.tag || '';
-            else parsed.name = out.tag || '';
-            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
-        }
-        return { status: 'skip' };
+        if (!['vless', 'vmess', 'trojan'].includes(out.type)) { recordParseSkip(stats, 'protocol'); return { status: 'skip' }; }
+        if (out.tls?.reality?.enabled) { recordParseSkip(stats, 'reality'); return { status: 'skip' }; }
+        const rawTr = cleanStr(out.transport?.type || 'tcp').toLowerCase();
+        const tr = normalizeTransportType(rawTr);
+        if (!tr || !allowedSet.has(tr)) { recordParseSkip(stats, 'transport', tr || rawTr); return { status: 'skip' }; }
+        const rawH = out.transport?.headers || {};
+        const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
+        const parsed = {
+            add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
+            path: out.transport?.path || '',
+            host: out.transport?.host || rawH.Host || rawH.host || '',
+            serviceName: out.transport?.service_name || '',
+            tls: out.tls?.enabled || false, sni: out.tls?.server_name || '',
+            fp: out.tls?.utls?.fingerprint || '',
+            alpn: Array.isArray(out.tls?.alpn) ? out.tls.alpn.join(',') : '',
+            allowInsecure: !!out.tls?.insecure,
+            ech: out.tls?.ech?.query_server_name || (Array.isArray(out.tls?.ech?.config) ? out.tls.ech.config.join('\n') : ''),
+            packetEncoding: out.packet_encoding || '',
+            earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
+            earlyDataName: out.transport?.early_data_header_name || '',
+            origHeaders,
+            net: tr, type: tr, transport: tr
+        };
+        if (out.type === 'vmess') parsed.ps = out.tag || '';
+        else parsed.name = out.tag || '';
+        return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
     }
     if (out.protocol) {
         if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
+        if (!['vless', 'vmess', 'trojan'].includes(out.protocol)) { recordParseSkip(stats, 'protocol'); return { status: 'skip' }; }
         const stream = out.streamSettings || {};
-        const tr = normalizeTransportType(stream.network || 'tcp');
-        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && tr && allowedSet.has(tr) && stream.security !== 'reality') {
-            const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
-            const tlsSet = stream.tlsSettings || {};
-            const flat = out.settings?.address ? out.settings : null;
-            const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
-            const cred = flat
-                ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
-                : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
-            if (!target?.address || !target?.port || !cred) return { status: 'skip' };
-            const rawH = trSet.headers || {};
-            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
-            const host = trSet.host || trSet.authority || rawH.Host || rawH.host || '';
-            const parsed = {
-                add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
-                path: trSet.path || '', host,
-                serviceName: trSet.serviceName || '',
-                mode: trSet.mode || (trSet.multiMode ? 'multi' : ''),
-                authority: trSet.authority || '',
-                extra: trSet.extra ? (typeof trSet.extra === 'string' ? trSet.extra : JSON.stringify(trSet.extra)) : '',
-                tls: stream.security === 'tls', sni: tlsSet.serverName || host || '',
-                fp: tlsSet.fingerprint || '',
-                alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
-                allowInsecure: !!tlsSet.allowInsecure,
-                ech: tlsSet.echConfigList || '',
-                origHeaders,
-                net: tr, type: tr, transport: tr
-            };
-            if (out.protocol === 'vmess') parsed.ps = out.tag || '';
-            else parsed.name = out.tag || '';
-            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
-        }
-        return { status: 'skip' };
+        if (stream.security === 'reality') { recordParseSkip(stats, 'reality'); return { status: 'skip' }; }
+        const rawTr = cleanStr(stream.network || 'tcp').toLowerCase();
+        const tr = normalizeTransportType(rawTr);
+        if (!tr || !allowedSet.has(tr)) { recordParseSkip(stats, 'transport', tr || rawTr); return { status: 'skip' }; }
+        const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
+        const tlsSet = stream.tlsSettings || {};
+        const flat = out.settings?.address ? out.settings : null;
+        const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
+        const cred = flat
+            ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
+            : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
+        if (!target?.address || !target?.port || !cred) { recordParseSkip(stats, 'invalid'); return { status: 'skip' }; }
+        const rawH = trSet.headers || {};
+        const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
+        const host = trSet.host || trSet.authority || rawH.Host || rawH.host || '';
+        const parsed = {
+            add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
+            path: trSet.path || '', host,
+            serviceName: trSet.serviceName || '',
+            mode: trSet.mode || (trSet.multiMode ? 'multi' : ''),
+            authority: trSet.authority || '',
+            extra: trSet.extra ? (typeof trSet.extra === 'string' ? trSet.extra : JSON.stringify(trSet.extra)) : '',
+            tls: stream.security === 'tls', sni: tlsSet.serverName || host || '',
+            fp: tlsSet.fingerprint || '',
+            alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
+            allowInsecure: !!tlsSet.allowInsecure,
+            ech: tlsSet.echConfigList || '',
+            origHeaders,
+            net: tr, type: tr, transport: tr
+        };
+        if (out.protocol === 'vmess') parsed.ps = out.tag || '';
+        else parsed.name = out.tag || '';
+        return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
     }
     return { status: 'ignore' };
 }
 
-function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
+function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws'], stats = null) {
     const allowedSet = new Set((Array.isArray(allowedTransports) ? allowedTransports : ['ws']).map(normalizeTransportType).filter(Boolean));
     if (!allowedSet.size) allowedSet.add('ws');
     let text = String(rawText || '').trim();
@@ -158,7 +166,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
             if (list) {
                 isJsonInput = true;
                 for (const out of list) {
-                    const res = extractOutboundFromJson(out, allowedSet);
+                    const res = extractOutboundFromJson(out, allowedSet, stats);
                     if (res.status === 'ok') tunnelable.push(res.item);
                     else if (res.status === 'skip') skippedCount++;
                 }
@@ -188,19 +196,19 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
                     }
-                    const tr = parsed.transport || normalizeTransportType((type === 'vmess' ? parsed.net : parsed.type) || 'tcp');
-                    if (tr && allowedSet.has(tr) && parsed.security !== 'reality') {
-                        parsed.transport = tr;
-                        tunnelable.push({ parsed, type });
-                    } else skippedCount++;
-                } catch { skippedCount++; }
+                    const rawTr = cleanStr(type === 'vmess' ? parsed.net : parsed.type || 'tcp').toLowerCase();
+                    const tr = parsed.transport || normalizeTransportType(rawTr || 'tcp');
+                    if (parsed.security === 'reality') { recordParseSkip(stats, 'reality'); skippedCount++; }
+                    else if (!tr || !allowedSet.has(tr)) { recordParseSkip(stats, 'transport', tr || rawTr); skippedCount++; }
+                    else { parsed.transport = tr; tunnelable.push({ parsed, type }); }
+                } catch { recordParseSkip(stats, 'invalid'); skippedCount++; }
                 continue;
             }
             if (depth < 2 && !rawLine.includes(' ') && /^[A-Za-z0-9+/\-_]{20,}={0,2}$/.test(rawLine)) {
                 try {
                     const decoded = Base64.decode(rawLine);
                     if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
-                        const subRes = parseConfigSource(decoded, depth + 1, allowedTransports);
+                        const subRes = parseConfigSource(decoded, depth + 1, allowedTransports, stats);
                         tunnelable.push(...subRes.tunnelable);
                         subLinks.push(...subRes.subLinks);
                         skippedCount += subRes.skippedCount;
@@ -208,7 +216,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                     }
                 } catch {}
             }
-            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) skippedCount++;
+            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) { recordParseSkip(stats, 'protocol'); skippedCount++; }
         }
     }
     return { tunnelable, skippedCount, subLinks };

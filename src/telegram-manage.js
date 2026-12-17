@@ -87,20 +87,59 @@ function tgPagerRow(page, totalPages, prefix) {
 function tgBuildSourcesHub(config) {
     const csCount = (config.customServers || []).length;
     const slCount = (config.defaultSublink || []).length;
+    const defSpoof = resolveSpoofUa(config.defaultSublinkSpoof);
     return {
         text:
             `<b>🔌 Input Sources</b>\n` +
             `───────────────────\n` +
-            `📝 Custom Servers (WS): <b>${csCount}</b>\n` +
-            `🔗 External Sub Links: <b>${slCount}</b>\n\n` +
+            `📝 Custom Servers: <b>${csCount}</b>\n` +
+            `🔗 External Sub Links: <b>${slCount}</b>\n` +
+            `🎭 Global Sub Spoof UA: <code>${tgEscapeHtml(defSpoof || 'None (Default)')}</code>\n\n` +
             `Select a category to view, add, edit, or delete:`,
         kb: {
             inline_keyboard: [
                 [{ text: `📝 Custom Servers (${csCount})`, callback_data: 'cs:0' }],
                 [{ text: `🔗 External Sub Links (${slCount})`, callback_data: 'sl:0' }],
+                [{ text: `🎭 Global Input Spoof: ${tgShort(defSpoof || 'None', 18)}`, callback_data: 'src_spoof' }],
                 [{ text: '🏠 Menu', callback_data: 'menu' }]
             ]
         }
+    };
+}
+
+function tgBuildSpoofPickerView(config, targetKey, backCb) {
+    const isGlobal = targetKey === 'global';
+    const idx = isGlobal ? -1 : parseInt(targetKey, 10);
+    const urlStr = isGlobal ? '' : ((config.defaultSublink || [])[idx] || '');
+    const map = config.sublinkSpoof || {};
+    const curRaw = isGlobal ? cleanStr(config.defaultSublinkSpoof) : (urlStr in map ? cleanStr(map[urlStr]) : '');
+    const effUa = isGlobal ? resolveSpoofUa(curRaw) : getSublinkEffectiveUa(urlStr, config);
+
+    const rows = [];
+    if (!isGlobal) {
+        rows.push([
+            { text: `${!curRaw ? '✓ ' : ''}Inherit Global`, callback_data: `spf_set:${targetKey}:__inherit__` },
+            { text: `${curRaw === '__none__' ? '✓ ' : ''}No Spoof`, callback_data: `spf_set:${targetKey}:__none__` }
+        ]);
+    } else {
+        rows.push([{ text: `${!curRaw ? '✓ ' : ''}None (Default Worker UA)`, callback_data: `spf_set:global:__none__` }]);
+    }
+
+    const keys = Object.keys(UA_SPOOF_PRESETS);
+    for (let i = 0; i < keys.length; i += 2) {
+        rows.push(keys.slice(i, i + 2).map(k => ({
+            text: `${curRaw.toLowerCase() === k || curRaw === UA_SPOOF_PRESETS[k] ? '✓ ' : ''}${UA_SPOOF_PRESETS[k].split('/')[0]}`,
+            callback_data: `spf_set:${targetKey}:${k}`
+        })));
+    }
+    rows.push([{ text: '✏️ Custom User-Agent...', callback_data: `spf_cust:${targetKey}` }, { text: '« Back', callback_data: backCb }]);
+
+    return {
+        text:
+            `<b>🎭 ${isGlobal ? 'Global Input Spoof UA' : `Spoof UA — Sub Link #${idx + 1}`}</b>\n` +
+            `Effective UA: <code>${tgEscapeHtml(effUa || 'None (Default)')}</code>\n\n` +
+            `Choose a client identity to send when fetching upstream subscription(s):`,
+        kb: { inline_keyboard: rows }
     };
 }
 
@@ -213,6 +252,9 @@ function tgBuildSubLinkDetail(config, idx, meta = null) {
     if (!urlStr) return tgBuildSubLinksView(config, 0);
     const label = (config.sublinkNames || {})[urlStr] || '';
     const dedupeOn = config.sublinkDedupe?.[urlStr] !== false;
+    const rawSpoof = (config.sublinkSpoof || {})[urlStr];
+    const effUa = getSublinkEffectiveUa(urlStr, config);
+    const spoofLabel = rawSpoof === '__none__' ? 'Disabled' : (rawSpoof ? effUa : `Inherit (${effUa || 'None'})`);
     const page = Math.floor(idx / TG_PAGE_SIZE);
     let infoLines = '';
     const ui = meta?.userinfo;
@@ -226,10 +268,12 @@ function tgBuildSubLinkDetail(config, idx, meta = null) {
         text:
             `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
             `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n` +
+            `Spoof UA: <code>${tgEscapeHtml(spoofLabel)}</code>\n` +
             `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n` +
             infoLines + `\nURL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
         kb: {
             inline_keyboard: [
+                [{ text: '🩺 Inspect Link', callback_data: `sl_insp:${idx}` }, { text: '🎭 Spoof UA', callback_data: `sl_spoof:${idx}` }],
                 [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Info', callback_data: `sl_det:${idx}` }],
                 [{ text: `🧹 Dedupe: ${dedupeOn ? 'ON' : 'OFF'}`, callback_data: `sl_dedup:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
                 [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
@@ -372,6 +416,32 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
     if (data === 'noop') return t.done();
     const hubMap = { src: tgBuildSourcesHub, net: tgBuildNetworkHub, dom: tgBuildDomainsHub, ports: tgBuildPortsView };
     if (hubMap[data]) return t.show(hubMap[data](config));
+    if (data === 'src_spoof') return t.show(tgBuildSpoofPickerView(config, 'global', 'src'));
+    if (data.startsWith('sl_spoof:')) {
+        const idx = parseInt(data.slice(9), 10);
+        return t.show(tgBuildSpoofPickerView(config, String(idx), `sl_v:${idx}`));
+    }
+    if (data.startsWith('spf_set:')) {
+        const [, targetKey, val] = data.split(':');
+        if (targetKey === 'global') {
+            config.defaultSublinkSpoof = val === '__none__' ? '' : val;
+            config = await saveConfig(env, config);
+            return t.show(tgBuildSpoofPickerView(config, 'global', 'src'), 'Global Spoof UA saved!');
+        }
+        const idx = parseInt(targetKey, 10), urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) return t.done('Not found', true);
+        if (!config.sublinkSpoof || typeof config.sublinkSpoof !== 'object') config.sublinkSpoof = {};
+        if (val === '__inherit__') delete config.sublinkSpoof[urlStr];
+        else config.sublinkSpoof[urlStr] = val;
+        config = await saveConfig(env, config);
+        return t.show(tgBuildSubLinkDetail(config, idx, (await readSubMetaMap(env))[urlStr] || null), 'Spoof UA updated!');
+    }
+    if (data.startsWith('spf_cust:')) {
+        const targetKey = data.slice(9), isGlobal = targetKey === 'global';
+        const curUa = isGlobal ? resolveSpoofUa(config.defaultSublinkSpoof) : getSublinkEffectiveUa((config.defaultSublink || [])[parseInt(targetKey, 10)] || '', config);
+        const back = isGlobal ? 'src_spoof' : `sl_spoof:${targetKey}`;
+        return t.prompt('spf_cust', `🎭 Current UA: <code>${tgEscapeHtml(curUa || 'None')}</code>\n\nSend custom <b>User-Agent</b> string (or <code>-</code> to clear):`, back, { targetKey });
+    }
 
     if (data.startsWith('cs:')) return t.show(tgBuildCustomServersView(config, parseInt(data.slice(3), 10) || 0));
     if (data.startsWith('cs_v:')) return t.show(tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10)));
@@ -449,10 +519,29 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
         const idx = parseInt(data.slice(7), 10), urlStr = (config.defaultSublink || [])[idx];
         if (!urlStr) return t.done('Not found', true);
         await t.done('Fetching title & traffic info...');
-        const meta = await detectSubLinkMeta(urlStr, env, ctx, true);
+        const meta = await detectSubLinkMeta(urlStr, env, ctx, true, config);
         if (meta.name) { if (!config.sublinkNames) config.sublinkNames = {}; config.sublinkNames[urlStr] = meta.name; config = await saveConfig(env, config); }
         const v = tgBuildSubLinkDetail(config, idx, meta);
         await tgEdit(t.token, t.chatId, t.msgId, ((meta.name || meta.userinfo) ? '✅ Updated subscription info!\n\n' : 'ℹ️ No title or traffic headers found.\n\n') + v.text, v.kb);
+        return true;
+    }
+    if (data.startsWith('sl_insp:')) {
+        const idx = parseInt(data.slice(8), 10), urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) return t.done('Not found', true);
+        await t.done('Inspecting subscription link...');
+        const r = await inspectSubLink(urlStr, { allowedTransports: ALL_TRANSPORTS }, env, ctx, config);
+        const fmtHint = r.format === 'clash_yaml' ? ' ⚠️ <i>Clash YAML — try spoofing v2rayNG or sing-box!</i>'
+            : (r.format === 'html_blocked' ? ' ⚠️ <i>Returned HTML page — try spoofing a client UA!</i>' : '');
+        const pStr = Object.entries(r.protocols || {}).map(([k, v]) => `${k.toUpperCase()}: ${v}`).join(' · ') || '-';
+        const tStr = Object.entries(r.transports || {}).map(([k, v]) => `${k.toUpperCase()}: ${v}`).join(' · ') || '-';
+        const msg = r.ok
+            ? `<b>🩺 Sub Link #${idx + 1} Inspection</b>\n` +
+              `HTTP: <b>${r.status}</b> (${r.ms} ms) · Format: <code>${tgEscapeHtml(r.format)}</code>${fmtHint}\n` +
+              `Spoof UA: <code>${tgEscapeHtml(r.ua || 'None')}</code>\n` +
+              `Found: <b>${r.totalFound}</b> → Tunnelable: <b>${r.matchedCount}</b> (Unique: <b>${r.uniqueCount}</b>, Dups: ${r.dupCount}, Skipped: ${r.skippedCount})\n` +
+              `Protocols: <code>${tgEscapeHtml(pStr)}</code>\nTransports: <code>${tgEscapeHtml(tStr)}</code>`
+            : `<b>🩺 Sub Link #${idx + 1} Inspection Failed</b>\nHTTP: <b>${r.status || 'Timeout/Error'}</b> (${r.ms} ms) · Spoof UA: <code>${tgEscapeHtml(r.ua || 'None')}</code>`;
+        await tgEdit(t.token, t.chatId, t.msgId, msg, { inline_keyboard: [[{ text: '🔄 Re-test', callback_data: `sl_insp:${idx}` }, { text: '🎭 Spoof UA', callback_data: `sl_spoof:${idx}` }], [{ text: '« Back', callback_data: `sl_v:${idx}` }]] });
         return true;
     }
     if (data === 'sl_add') return t.prompt('add_sub', '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', 'sl:0');
@@ -467,6 +556,7 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
             config.defaultSublink.splice(idx, 1);
             if (config.sublinkNames?.[removed] && !config.defaultSublink.includes(removed)) delete config.sublinkNames[removed];
             if (config.sublinkDedupe && (removed in config.sublinkDedupe) && !config.defaultSublink.includes(removed)) delete config.sublinkDedupe[removed];
+            if (config.sublinkSpoof && (removed in config.sublinkSpoof) && !config.defaultSublink.includes(removed)) delete config.sublinkSpoof[removed];
             config = await saveConfig(env, config);
         }
         return t.show(tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE)), 'Sub link deleted!');
@@ -527,7 +617,31 @@ async function handleManageTextInput(st, text, chatId, env, config) {
     const mode = st.mode;
     if (!mode) return false;
 
-    const clearMode = async () => { delete st.mode; delete st.targetIdx; delete st.targetField; await tgSetState(env, chatId, st); };
+    const clearMode = async () => { delete st.mode; delete st.targetIdx; delete st.targetField; delete st.targetKey; await tgSetState(env, chatId, st); };
+
+    if (mode === 'spf_cust') {
+        const key = st.targetKey, val = cleanStr(text);
+        const nextVal = val === '-' ? '' : val;
+        if (key === 'global') {
+            config.defaultSublinkSpoof = nextVal;
+            await clearMode();
+            config = await saveConfig(env, config);
+            const v = tgBuildSpoofPickerView(config, 'global', 'src');
+            await tgSend(token, chatId, '✅ Global Spoof UA updated!\n\n' + v.text, v.kb);
+            return true;
+        }
+        const idx = parseInt(key, 10), urlStr = (config.defaultSublink || [])[idx];
+        if (urlStr) {
+            if (!config.sublinkSpoof || typeof config.sublinkSpoof !== 'object') config.sublinkSpoof = {};
+            if (!nextVal) delete config.sublinkSpoof[urlStr];
+            else config.sublinkSpoof[urlStr] = nextVal;
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgSend(token, chatId, '✅ Spoof UA updated!\n\n' + v.text, v.kb);
+        return true;
+    }
 
     if (mode === 'cs_field') {
         const idx = st.targetIdx, field = st.targetField;

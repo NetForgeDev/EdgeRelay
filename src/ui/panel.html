@@ -465,7 +465,13 @@
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
                     </div>
-                    <div class="source-search-wrap"><input type="search" id="search-sub-links" placeholder="Search sub links (name or URL)..."></div>
+                    <div class="source-search-wrap" style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <input type="search" id="search-sub-links" style="flex:1 1 180px;" placeholder="Search sub links (name or URL)...">
+                        <div class="input-group" style="flex:1 1 200px;">
+                            <select id="cfg-defaultSublinkSpoofSelect" title="Global Spoof User-Agent for upstream sub links"></select>
+                            <input type="text" id="cfg-defaultSublinkSpoofCustom" class="mono hidden" placeholder="Custom User-Agent...">
+                        </div>
+                    </div>
                     <div id="sub-links-list" class="list-stack"></div>
                 </div>
             </div>
@@ -900,10 +906,11 @@
                         <div class="field">
                             <label class="field-label">Target Core</label>
                             <select id="sm-coreType">
-                                <option value="singbox">Sing-box (JSON Outbounds)</option>
+                                <option value="singbox">Sing-box (JSON)</option>
                                 <option value="xray">Xray / v2rayNG / PattNG / Throne (URIs)</option>
+                                <option value="auto">Auto (Detect Client Core via User-Agent)</option>
                             </select>
-                            <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Locked to Xray because F&amp;F mode is selected.</div>
+                            <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Sing-box cannot run F&amp;F directly; choose Xray or Auto (Sing-box clients get TLS Fragment).</div>
                         </div>
                         <div class="field">
                             <label class="field-label">Output Format</label>
@@ -912,6 +919,32 @@
                                 <option value="base64">Base64 Encoded</option>
                             </select>
                         </div>
+                        <div id="sm-sb-full-wrap" class="field">
+                            <label class="field-label">Sing-box Profile Structure</label>
+                            <select id="sm-singboxFullMode">
+                                <option value="auto">Auto (Full Profile for SFA/SFI/SFM, Outbounds for others)</option>
+                                <option value="always">Always Full Profile (TUN + Route + Urltest)</option>
+                                <option value="never">Outbounds Only (NekoBox / Hiddify / Karing / Exclave)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="sm-auto-opts-wrap" class="grid-2 hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="field">
+                            <label class="field-label">Dual-Core Clients (v2rayN / Throne)</label>
+                            <select id="sm-autoDualCore">
+                                <option value="xray">Xray URIs (Safest + Full F&amp;F Support)</option>
+                                <option value="singbox">Sing-box JSON (Unless F&amp;F is active)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Fallback Format (Browser / Unknown UA)</label>
+                            <select id="sm-autoFallback">
+                                <option value="xray_plain">Xray Plain URIs</option>
+                                <option value="xray_base64">Xray Base64</option>
+                                <option value="singbox">Sing-box JSON</option>
+                            </select>
+                        </div>
+                        <div class="hint span-full" style="margin-top:0;">Override anytime via URL query: <span class="mono">?target=singbox</span>, <span class="mono">?target=singbox-full</span>, <span class="mono">?target=xray</span>, or <span class="mono">?target=base64</span>.</div>
                     </div>
                     <div id="sm-proxy-auth-row" class="grid-2" style="margin-top: 10px; align-items: end;">
                         <div id="sm-proxy-mode-field" class="field">
@@ -1374,6 +1407,22 @@
             <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('preview-modal')">&#10005;</button>
         </div>
         <div class="modal-body">
+            <div id="pv-ua-bar" class="field hidden" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-alt);">
+                <div class="divider-row">
+                    <label class="field-label" for="pv-sim-ua" style="margin:0;">Simulate Client User-Agent (Auto Mode)</label>
+                    <select id="pv-sim-ua" style="width: 240px;">
+                        <option value="v2rayNG/1.10.16">v2rayNG (Android — Xray URIs)</option>
+                        <option value="HiddifyNext/2.5.7">HiddifyNext (Sing-box JSON)</option>
+                        <option value="Karing/1.2.0">Karing (Sing-box JSON)</option>
+                        <option value="SFA/1.12.0">SFA Official (Sing-box Full TUN)</option>
+                        <option value="NekoBox/Android/1.4.1">NekoBox (Sing-box JSON)</option>
+                        <option value="Throne/1.1.2">Throne (Dual-Core)</option>
+                        <option value="v2rayN/7.12.0">v2rayN (Dual-Core)</option>
+                        <option value="Happ/4.7.0">Happ (iOS/Android — Xray URIs)</option>
+                        <option value="Mozilla/5.0">Web Browser (Fallback)</option>
+                    </select>
+                </div>
+            </div>
             <div class="field">
                 <div class="divider-row" style="margin-bottom:6px;">
                     <label class="field-label" style="margin:0;">Raw Output (exact response served by endpoint)</label>
@@ -1539,10 +1588,23 @@
                 <div class="hint">Used in UI and when Output Subscription Prefix is set to Sub Link Name.</div>
             </div>
             <div class="field">
+                <label class="field-label" for="sln-spoof-select">Spoof Client User-Agent (for this link)</label>
+                <select id="sln-spoof-select"></select>
+                <input type="text" id="sln-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
+            </div>
+            <div class="field">
                 <label class="switch"><input type="checkbox" id="sln-dedupe" checked> <span>Remove Duplicate Servers from this Sub Link</span></label>
                 <div class="hint">Disable to keep duplicate servers from this specific source even when output dedupe is on.</div>
             </div>
             <div id="sln-userinfo-box" class="hint hidden" style="margin-bottom: 10px;"></div>
+            <div class="modal-section" style="margin-bottom: 10px;">
+                <div class="modal-section-title">Inspect &amp; Test Filtered Config Count</div>
+                <div class="input-group" style="margin-bottom: 8px;">
+                    <select id="sln-inspect-sub"></select>
+                    <button id="sln-inspect-btn" class="btn btn-sm btn-primary" type="button" onclick="inspectSublinkInModal()">Test Link</button>
+                </div>
+                <div id="sln-inspect-result" class="hint hidden" style="margin:0;"></div>
+            </div>
             <div class="field">
                 <label class="field-label">Subscription URL</label>
                 <div id="sln-url" class="confirm-target mono"></div>

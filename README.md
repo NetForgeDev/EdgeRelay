@@ -31,7 +31,7 @@ Instead of connecting directly to your origin server's IP address, **EdgeRelay**
 
 ### 2. Subscriptions (Multi-Profile Output Engine)
 Create as many independent subscription endpoints as needed, each with its own URL path and settings:
-- **Core & Format:** Choose **Sing-box** (JSON) or **Xray** (standard URIs), in either **Plain** or **Base64** format.
+- **Core, Auto-Detect & Format:** Choose **Sing-box** (JSON), **Xray** (standard URIs), or **`Auto` (Client UA Auto-Detect)** — automatically serving **Xray URIs** (`v2rayNG`, `PattNG`, `Happ`, `Streisand`, `Shadowrocket`, `V2Box`), **Sing-box Outbounds JSON** (`Hiddify`, `Karing`, `NekoBox`, `Exclave`, `Husi`), or **Sing-box 1.12–1.15+ Full TUN Profiles** (`SFA`, `SFI`, `SFM`, `SFT`, `sing-box`), with configurable preferences for dual-core apps (`v2rayN` / `Throne`), fallback format, and `?target=` URL overrides (`singbox`, `singbox-full`, `xray`, `fnf`, `base64`, `plain`).
 - **Per-Profile Sources:** Mix and match **Custom Servers**, **External Sub Links**, and profile-specific **Extra Servers** (`IP:Port` or `[IPv6]:Port`).
 - **Generation Modes:** Independently toggle `IPv4 TLS`, `IPv4 No-TLS`, `IPv6 TLS`, `IPv6 No-TLS`, `Domain TLS`, and `Domain No-TLS`.
 - **Fragmentation & Bypass Methods:**
@@ -50,7 +50,7 @@ Create as many independent subscription endpoints as needed, each with its own U
 ### 3. Sources (Server & Subscription Inputs)
 - **Custom Servers:** Add WebSocket `VMess`, `VLESS`, or `Trojan` links individually, edit fields through a visual modal editor, filter with live search, or import in bulk (non-WS configs are automatically filtered).
 - **Server GeoIP Lookup & Batch Auto-Flag:** Inspect resolved IP and country per custom server, view cached country badges, or auto-flag all unflagged servers in one click.
-- **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64, Sing-box JSON, and Xray 26+ flat / legacy JSON) with **auto-detected subscription names** and **live Traffic & Expiry badges** (`Subscription-Userinfo`), per-link dedupe toggle, live search, mouse/touch **Drag-and-Drop reordering** (also on Custom Servers & GeoIP Providers), 15-minute KV caching, and optional `?sublink=` overrides.
+- **External Subscription Links:** Fetch and merge servers from upstream URLs (supports raw URI lists, Base64, Sing-box JSON, and Xray 26+ flat / legacy JSON) with **Global & per-link Client User-Agent Spoofing** (isolated 15-minute KV caching per UA), an instant **Sub-Link Inspector** (testing HTTP latency, payload format detection with Clash/HTML warnings, and exact filtered protocol/transport counts), **auto-detected names** & **live Traffic/Expiry badges** (`Subscription-Userinfo`), per-link dedupe toggle, live search, mouse/touch **Drag-and-Drop reordering**, and optional `?sublink=` overrides.
 
 ### 4. Network & Pools
 - **IP / CIDR / Domain Pool:** Supports single IPv4/IPv6 addresses, IPv4 CIDR, IPv6 CIDR (using `BigInt`), and clean domains with live pool statistics and popup bulk-add tools.
@@ -73,7 +73,7 @@ Create as many independent subscription endpoints as needed, each with its own U
 
 ### 8. Optional Telegram Bot & Mini App (24/7 Webhook)
 Disabled by default (zero overhead until enabled in **General & Security**):
-- **Full Management via Inline Keyboards:** Create/edit/toggle/duplicate/delete Subscriptions (with config file & offline 1-bit PNG QR export), manage **Custom Servers** (per-field UUID/Host/Path/SNI/TLS editor + GeoIP + Auto-Flag), **External Sub Links**, **IP/CIDR/Domain Pool** (filter + Dedupe), **Worker/Pages Domains**, **Global Ports**, **Proxy Token Manager** (timed tokens + Soft IP Limit), **KV Snapshots** (Create/Restore), JSON Backup export, and Update Checker — all protected by 2-step confirmation prompts on critical actions.
+- **Full Management via Inline Keyboards:** Create/edit/toggle/duplicate/delete Subscriptions (`Sing-box` / `Xray` / `Auto` + config file & offline 1-bit PNG QR export), manage **Custom Servers** (per-field UUID/Host/Path/SNI/TLS editor + GeoIP + Auto-Flag), **External Sub Links** (Global/per-link Spoof UA picker & live Inspect Link diagnostics), **IP/CIDR/Domain Pool** (filter + Dedupe), **Worker/Pages Domains**, **Global Ports**, **Proxy Token Manager** (timed tokens + Soft IP Limit), **KV Snapshots**, JSON Backup export, and Update Checker — all protected by 2-step confirmation prompts on critical actions.
 - **Direct-Chat Quick Convert:** Paste any WS links or subscription URLs directly in chat to convert immediately using your permanently saved preset & settings (including live multi-server GeoIP, Base64, File & QR actions).
 - **Seamless Telegram Mini App:** Automatically registers the persistent **`Open Panel`** Chat Menu Button (`setChatMenuButton`), syncs Telegram's native top/bottom frame colors live with your Dark/Light theme (zero-CDN native WebView bridge), and supports optional **cryptographic HMAC-SHA256 passwordless auto-login** for Allowed Admin Chat IDs.
 

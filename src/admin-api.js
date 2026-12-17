@@ -77,7 +77,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'sublinkDedupe', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'sublinkDedupe', 'sublinkSpoof', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
@@ -99,6 +99,10 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 }
                 if (!updatedConfig.sublinkDedupe || typeof updatedConfig.sublinkDedupe !== 'object' || Array.isArray(updatedConfig.sublinkDedupe)) {
                     updatedConfig.sublinkDedupe = {};
+                }
+                updatedConfig.defaultSublinkSpoof = cleanStr(updatedConfig.defaultSublinkSpoof);
+                if (!updatedConfig.sublinkSpoof || typeof updatedConfig.sublinkSpoof !== 'object' || Array.isArray(updatedConfig.sublinkSpoof)) {
+                    updatedConfig.sublinkSpoof = {};
                 }
 
                 let nextCookie = null;
@@ -125,10 +129,10 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             return new Response('Unauthorized', { status: 401 });
         }
         try {
-            const { subscription, draftConfig } = await request.json();
+            const { subscription, draftConfig, previewUa } = await request.json();
             const mergedConfig = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
             const normSub = normalizeSubscription(subscription);
-            const generated = await buildSubscriptionContent(request, env, ctx, mergedConfig, normSub);
+            const generated = await buildSubscriptionContent(request, env, ctx, mergedConfig, normSub, cleanStr(previewUa));
             return new Response(JSON.stringify(generated), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
@@ -288,7 +292,8 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     if (relativePath === '/sublink-meta' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
-            const { urls, cacheOnly } = await request.json();
+            const { urls, cacheOnly, spoofUa, draftConfig } = await request.json();
+            const effCfg = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
             const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 20);
             if (cacheOnly) {
                 const map = await readSubMetaMap(env);
@@ -296,7 +301,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 list.forEach(u => { if (map[u]) meta[u] = map[u]; });
                 return new Response(JSON.stringify({ meta, names: {} }), { headers: { 'Content-Type': 'application/json' } });
             }
-            const results = await Promise.all(list.slice(0, 10).map(async (u) => [u, await detectSubLinkMeta(u, env, ctx, true)]));
+            const results = await Promise.all(list.slice(0, 10).map(async (u) => [u, await detectSubLinkMeta(u, env, ctx, true, effCfg, spoofUa !== undefined ? spoofUa : null)]));
             const names = {}, meta = {};
             results.forEach(([u, r]) => {
                 if (r.name) names[u] = r.name;
@@ -305,6 +310,21 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             return new Response(JSON.stringify({ names, meta }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/sublink-inspect' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { url: subUrl, options, draftConfig } = await request.json();
+            const effCfg = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
+            if (!/^https?:\/\/\S+$/i.test(cleanStr(subUrl))) {
+                return new Response(JSON.stringify({ ok: false, error: 'Valid http/https URL is required' }), { headers: { 'Content-Type': 'application/json' } });
+            }
+            const report = await inspectSubLink(subUrl, options || {}, env, ctx, effCfg);
+            return new Response(JSON.stringify(report), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
     }
 

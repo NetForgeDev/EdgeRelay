@@ -11,6 +11,7 @@ function tgBuildNewSubMenu() {
         text: '<b>➕ Create New Subscription</b>\nChoose a starting template (you can customize every setting right after):',
         kb: {
             inline_keyboard: [
+                [{ text: '🤖 Auto (Detect Client Core)', callback_data: 'sub_mk:auto' }],
                 [{ text: '⚡ Sing-box Clean (JSON)', callback_data: 'sub_mk:sb' }],
                 [{ text: '🛡 Xray F&F (Patterniha)', callback_data: 'sub_mk:fnf' }],
                 [{ text: '🌐 Xray Standard (URIs)', callback_data: 'sub_mk:xr' }],
@@ -28,7 +29,7 @@ function tgBuildSubEditHub(config, idx) {
         `<b>⚙️ Edit: ${tgEscapeHtml(sub.name)}</b>\n` +
         `───────────────────\n` +
         `🔗 Path: <code>${tgEscapeHtml(sub.path)}</code>\n` +
-        `⚙️ Core: <b>${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `⚙️ Core: <b>${sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray' : 'Sing-box')}</b> · Format: <b>${sub.outputFormat}</b>\n` +
         `🔌 Sources: Custom <b>${sub.includeCustomServers ? 'ON' : 'OFF'}</b> · SubLinks <b>${sub.includeSubLinks ? 'ON' : 'OFF'}</b>\n` +
         `🧹 Dedupe: <b>${sub.dedupeServers !== false ? 'ON' : 'OFF'}</b> · Prefix: <code>${sub.subPrefixMode === 'name' ? '[SubName/1]' : '[1/1]'}</code>\n` +
         `🎛 Modes: <code>${tgEscapeHtml((sub.genModes || []).join(', ') || 'none')}</code>\n` +
@@ -49,8 +50,9 @@ function tgBuildSubEditHub(config, idx) {
                     { text: `🧹 Dedupe: ${sub.dedupeServers !== false ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:dedupeServers` },
                     { text: `🏷 Prefix: ${sub.subPrefixMode === 'name' ? 'Name/1' : '1/1'}`, callback_data: `se_t:${idx}:subPrefixMode` }
                 ],
-                [{ text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }, { text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }],
-                [{ text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }, { text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
+                [{ text: '🤖 Core & Auto Rules', callback_data: `se_auto:${idx}` }, { text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }],
+                [{ text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }, { text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }],
+                [{ text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
                 [{ text: '➕ Extra Servers', callback_data: `se_extra:${idx}` }, { text: '« Profile View', callback_data: `sub:${idx}` }]
             ]
         }
@@ -63,6 +65,35 @@ function tgBuildSubModesView(config, idx) {
     const rows = tgBuildToggleRows(TG_GEN_MODE_ITEMS, new Set(sub.genModes || []), `se_m:${idx}:`, 2);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: `<b>🎛 Generation Modes — ${tgEscapeHtml(sub.name)}</b>\nTap to toggle output variants:`, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubAutoView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const coreTxt = sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray' : 'Sing-box');
+    const fbLabel = { xray_plain: 'Xray Plain', xray_base64: 'Xray Base64', singbox: 'Sing-box' }[sub.autoFallback] || 'Xray Plain';
+    const fullLabel = { auto: 'Auto (SFA/SFI/SFM)', always: 'Always Full', never: 'Outbounds Only' }[sub.singboxFullMode] || 'Auto (SFA/SFI/SFM)';
+    const dualLabel = sub.autoDualCore === 'singbox' ? 'Sing-box' : 'Xray URIs';
+    const rows = [
+        [{ text: `⚙️ Core: ${coreTxt}`, callback_data: `se_at:${idx}:coreType` }, { text: `📦 Full SB: ${fullLabel}`, callback_data: `se_at:${idx}:singboxFullMode` }]
+    ];
+    if (sub.coreType === 'auto') {
+        rows.push([
+            { text: `🔄 Dual-Core: ${dualLabel}`, callback_data: `se_at:${idx}:autoDualCore` },
+            { text: `🌐 Fallback: ${fbLabel}`, callback_data: `se_at:${idx}:autoFallback` }
+        ]);
+    }
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return {
+        text:
+            `<b>🤖 Core &amp; Auto-Detect — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `Core: <b>${coreTxt}</b>\n` +
+            `Sing-box Full Profile: <b>${fullLabel}</b>\n` +
+            (sub.coreType === 'auto'
+                ? `Dual-Core (v2rayN/Throne): <b>${dualLabel}</b>\nFallback (Browser/Unknown): <b>${fbLabel}</b>\n<i>Query override also supported: <code>?target=singbox</code>, <code>?target=singbox-full</code>, <code>?target=xray</code>, <code>?target=base64</code></i>`
+                : '<i>Switch Core to Auto to enable automatic User-Agent detection.</i>'),
+        kb: { inline_keyboard: rows }
+    };
 }
 
 function tgBuildSubTransportsView(config, idx) {
@@ -216,7 +247,8 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
     if (data.startsWith('sub_mk:')) {
         const kind = data.slice(7);
         const base = { ...BASE_SUB_DEFAULTS, id: 'sub_' + generateRandomToken(6), enabled: true, path: '/sub-' + generateRandomToken(6).toLowerCase() };
-        if (kind === 'fnf') Object.assign(base, { name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf', fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '', fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, headersMode: 'none', randomizeHeaders: false });
+        if (kind === 'auto') Object.assign(base, { name: 'Smart Auto Subscription', coreType: 'auto' });
+        else if (kind === 'fnf') Object.assign(base, { name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf', fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '', fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, headersMode: 'none', randomizeHeaders: false });
         else if (kind === 'xr') Object.assign(base, { name: 'Xray Standard', coreType: 'xray' });
         else Object.assign(base, { name: 'Sing-box Clean', coreType: 'singbox' });
         config.subscriptions.push(normalizeSubscription(base));
@@ -230,8 +262,18 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return t.done('Subscription not found', true);
 
-    const viewMap = { se: tgBuildSubEditHub, se_modes: tgBuildSubModesView, se_trs: tgBuildSubTransportsView, se_frag: tgBuildSubFragView, se_ech: tgBuildSubEchView, se_tls: tgBuildSubTlsView, se_adv: tgBuildSubAdvView, se_pt: tgBuildSubPortsView, se_toks: tgBuildSubTokenPicker };
+    const viewMap = { se: tgBuildSubEditHub, se_auto: tgBuildSubAutoView, se_modes: tgBuildSubModesView, se_trs: tgBuildSubTransportsView, se_frag: tgBuildSubFragView, se_ech: tgBuildSubEchView, se_tls: tgBuildSubTlsView, se_adv: tgBuildSubAdvView, se_pt: tgBuildSubPortsView, se_toks: tgBuildSubTokenPicker };
     if (viewMap[cmd]) return t.show(viewMap[cmd](config, idx));
+
+    if (cmd === 'se_at') {
+        const field = parts[2];
+        const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
+        if (field === 'coreType') sub.coreType = cycle(sub.fragmentMode === 'fnf' ? ['xray', 'auto'] : ['singbox', 'xray', 'auto'], sub.coreType || 'singbox');
+        else if (field === 'singboxFullMode') sub.singboxFullMode = cycle(['auto', 'always', 'never'], sub.singboxFullMode || 'auto');
+        else if (field === 'autoDualCore') sub.autoDualCore = sub.autoDualCore === 'singbox' ? 'xray' : 'singbox';
+        else if (field === 'autoFallback') sub.autoFallback = cycle(['xray_plain', 'xray_base64', 'singbox'], sub.autoFallback || 'xray_plain');
+        return t.show(tgBuildSubAutoView(await saveConfig(env, config), idx), 'Saved');
+    }
 
     if (cmd === 'se_tok') {
         const tok = (config.proxyTokens || [])[parseInt(parts[2], 10)];
@@ -260,7 +302,7 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
     if (cmd === 'se_fm') {
         sub.fragmentMode = parts[2];
         if (sub.fragmentMode === 'fnf') {
-            sub.coreType = 'xray';
+            if (sub.coreType !== 'auto') sub.coreType = 'xray';
             if (!sub.fnfCsId) sub.fnfCsId = config.csPresets?.[0]?.id || '';
             if (!sub.fnfFmId) sub.fnfFmId = config.fmPresets?.[0]?.id || '';
             if (sub.fpMode === 'random_list') sub.fpMode = 'unsafe';

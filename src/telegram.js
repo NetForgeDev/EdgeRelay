@@ -339,8 +339,9 @@ function tgBuildSubsListView(config, page = 0) {
     const slice = subs.slice(p * TG_PAGE_SIZE, (p + 1) * TG_PAGE_SIZE);
     const rows = slice.map((s, i) => {
         const idx = p * TG_PAGE_SIZE + i;
+        const cTag = s.coreType === 'auto' ? 'Auto' : (s.coreType === 'xray' ? 'Xray' : 'SB');
         return [{
-            text: `${s.enabled !== false ? '✅' : '⛔'} ${tgShort(s.name, 24)} (${s.coreType === 'xray' ? 'Xray' : 'SB'} · ${s.path})`,
+            text: `${s.enabled !== false ? '✅' : '⛔'} ${tgShort(s.name, 24)} (${cTag} · ${s.path})`,
             callback_data: `sub:${idx}`
         }];
     });
@@ -363,7 +364,7 @@ function tgBuildSubDetailView(config, idx, host) {
     const text =
         `<b>📋 ${tgEscapeHtml(sub.name)}</b>\n` +
         `Status: <b>${status}</b> · Expiry: <b>${expStr}</b>\n` +
-        `Core: <b>${sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `Core: <b>${sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)')}</b> · Format: <b>${sub.outputFormat}</b>\n` +
         `Pools: <code>${routeStr}</code>\n` +
         `Auth: <b>${tgEscapeHtml(tokStr)}</b> · Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b>\n\n` +
         `🔗 <b>Subscription URL:</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`;
@@ -382,7 +383,7 @@ function tgBuildSubDetailView(config, idx, host) {
                 { text: '⚡ Use for Convert', callback_data: `conv_set:${sub.id}` }
             ],
             [
-                { text: isFnf ? '🔒 Core: Xray (F&F)' : `🔄 Core: ${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}`, callback_data: `subcore:${idx}` },
+                { text: sub.coreType === 'auto' ? '🔄 Core: Auto' : (isFnf ? '🔄 Core: Xray (F&F)' : `🔄 Core: ${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}`), callback_data: `subcore:${idx}` },
                 { text: `📦 Format: ${sub.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: `subfmt:${idx}` }
             ],
             [
@@ -802,8 +803,8 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
             return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), sub.enabled ? 'Enabled!' : 'Disabled!');
         }
         if (cmd === 'subcore') {
-            if (sub.fragmentMode === 'fnf') return t.done('Locked to Xray while F&F mode is active', true);
-            sub.coreType = sub.coreType === 'xray' ? 'singbox' : 'xray';
+            const ord = sub.fragmentMode === 'fnf' ? ['xray', 'auto'] : ['singbox', 'xray', 'auto'];
+            sub.coreType = ord[(ord.indexOf(sub.coreType) + 1) % ord.length];
             return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), `Core switched to ${sub.coreType}`);
         }
         if (cmd === 'subfmt') {
@@ -1160,7 +1161,7 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
             if (/^https?:\/\/\S+$/i.test(subUrl) && !existing.has(subUrl)) {
                 config.defaultSublink.push(subUrl);
                 existing.add(subUrl);
-                if (!label) label = await detectSubLinkTitle(subUrl, env, ctx);
+                if (!label) label = (await detectSubLinkMeta(subUrl, env, ctx, true, config)).name;
                 if (label) config.sublinkNames[subUrl] = label;
                 added++;
             } else skipped++;

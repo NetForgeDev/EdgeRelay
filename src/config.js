@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.7.0';
+const APP_VERSION = 'v3.8.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -16,6 +16,9 @@ const DEFAULT_FM_V2 = '{"tcp": [{"type": "fragment", "settings": {"packets": "tl
 const BASE_SUB_DEFAULTS = {
     coreType: 'singbox',
     outputFormat: 'plain',
+    autoFallback: 'xray_plain',
+    autoDualCore: 'xray',
+    singboxFullMode: 'auto',
     profileWebPageUrl: '',
     supportUrl: '',
     includeCustomServers: true,
@@ -141,6 +144,8 @@ const DEFAULT_CONFIG = {
     defaultSublink: [],
     sublinkNames: {},
     sublinkDedupe: {},
+    defaultSublinkSpoof: '',
+    sublinkSpoof: {},
     customServers: [],
     alpnList: ['http/1.1', 'h2', 'h3'],
     fpList: ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'],
@@ -233,7 +238,7 @@ function normalizeTransports(arr) {
 
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
-    const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
+    const coreType = sub.coreType === 'auto' ? 'auto' : (fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox'));
     const ech = splitEchInput(sub.echConfig, sub.echDns);
     const legacyDirect = sub.relayEnabled === false;
     return {
@@ -244,6 +249,9 @@ function normalizeSubscription(sub) {
         path: normalizePath(sub.path, '/sub'),
         coreType,
         outputFormat: sub.outputFormat === 'base64' ? 'base64' : 'plain',
+        autoFallback: ['xray_plain', 'xray_base64', 'singbox'].includes(sub.autoFallback) ? sub.autoFallback : 'xray_plain',
+        autoDualCore: sub.autoDualCore === 'singbox' ? 'singbox' : 'xray',
+        singboxFullMode: ['auto', 'always', 'never'].includes(sub.singboxFullMode) ? sub.singboxFullMode : 'auto',
         profileWebPageUrl: cleanStr(sub.profileWebPageUrl),
         supportUrl: cleanStr(sub.supportUrl),
         includeCustomServers: sub.includeCustomServers !== false,
@@ -331,6 +339,11 @@ function migrateLegacyConfig(config) {
     }
     if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object' || Array.isArray(config.sublinkDedupe)) {
         config.sublinkDedupe = {};
+        changed = true;
+    }
+    if (config.defaultSublinkSpoof === undefined) { config.defaultSublinkSpoof = ''; changed = true; }
+    if (!config.sublinkSpoof || typeof config.sublinkSpoof !== 'object' || Array.isArray(config.sublinkSpoof)) {
+        config.sublinkSpoof = {};
         changed = true;
     }
     if (!Array.isArray(config.fmPresets)) {

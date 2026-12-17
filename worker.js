@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.7.0';
+const APP_VERSION = 'v3.8.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -17,6 +17,9 @@ const DEFAULT_FM_V2 = '{"tcp": [{"type": "fragment", "settings": {"packets": "tl
 const BASE_SUB_DEFAULTS = {
     coreType: 'singbox',
     outputFormat: 'plain',
+    autoFallback: 'xray_plain',
+    autoDualCore: 'xray',
+    singboxFullMode: 'auto',
     profileWebPageUrl: '',
     supportUrl: '',
     includeCustomServers: true,
@@ -142,6 +145,8 @@ const DEFAULT_CONFIG = {
     defaultSublink: [],
     sublinkNames: {},
     sublinkDedupe: {},
+    defaultSublinkSpoof: '',
+    sublinkSpoof: {},
     customServers: [],
     alpnList: ['http/1.1', 'h2', 'h3'],
     fpList: ['chrome', 'firefox', 'safari', 'edge', 'ios', 'android', 'random'],
@@ -234,7 +239,7 @@ function normalizeTransports(arr) {
 
 function normalizeSubscription(sub) {
     const fragmentMode = sub.fragmentMode || 'none';
-    const coreType = fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox');
+    const coreType = sub.coreType === 'auto' ? 'auto' : (fragmentMode === 'fnf' ? 'xray' : (sub.coreType === 'xray' ? 'xray' : 'singbox'));
     const ech = splitEchInput(sub.echConfig, sub.echDns);
     const legacyDirect = sub.relayEnabled === false;
     return {
@@ -245,6 +250,9 @@ function normalizeSubscription(sub) {
         path: normalizePath(sub.path, '/sub'),
         coreType,
         outputFormat: sub.outputFormat === 'base64' ? 'base64' : 'plain',
+        autoFallback: ['xray_plain', 'xray_base64', 'singbox'].includes(sub.autoFallback) ? sub.autoFallback : 'xray_plain',
+        autoDualCore: sub.autoDualCore === 'singbox' ? 'singbox' : 'xray',
+        singboxFullMode: ['auto', 'always', 'never'].includes(sub.singboxFullMode) ? sub.singboxFullMode : 'auto',
         profileWebPageUrl: cleanStr(sub.profileWebPageUrl),
         supportUrl: cleanStr(sub.supportUrl),
         includeCustomServers: sub.includeCustomServers !== false,
@@ -332,6 +340,11 @@ function migrateLegacyConfig(config) {
     }
     if (!config.sublinkDedupe || typeof config.sublinkDedupe !== 'object' || Array.isArray(config.sublinkDedupe)) {
         config.sublinkDedupe = {};
+        changed = true;
+    }
+    if (config.defaultSublinkSpoof === undefined) { config.defaultSublinkSpoof = ''; changed = true; }
+    if (!config.sublinkSpoof || typeof config.sublinkSpoof !== 'object' || Array.isArray(config.sublinkSpoof)) {
+        config.sublinkSpoof = {};
         changed = true;
     }
     if (!Array.isArray(config.fmPresets)) {
@@ -905,6 +918,63 @@ async function readSubMetaMap(env) {
     } catch { return {}; }
 }
 
+const UA_SPOOF_PRESETS = {
+    v2rayng: 'v2rayNG/1.10.16',
+    v2rayn: 'v2rayN/7.12.0',
+    singbox: 'sing-box/1.12.0',
+    sfa: 'SFA/1.12.0',
+    hiddify: 'HiddifyNext/2.5.7',
+    karing: 'Karing/1.2.0',
+    nekobox: 'NekoBox/Android/1.4.1',
+    throne: 'Throne/1.1.2',
+    happ: 'Happ/4.7.0',
+    streisand: 'Streisand/1.10',
+    shadowrocket: 'Shadowrocket/2.2.65',
+    v2box: 'V2Box/10.0'
+};
+
+function resolveSpoofUa(rawVal) {
+    const s = cleanStr(rawVal);
+    if (!s || s === '__none__') return '';
+    const key = s.startsWith('preset:') ? s.slice(7).toLowerCase() : s.toLowerCase();
+    return UA_SPOOF_PRESETS[key] || s;
+}
+
+function getSublinkEffectiveUa(urlStr, config, overrideUa = null) {
+    if (overrideUa !== null && overrideUa !== undefined) return resolveSpoofUa(overrideUa);
+    const map = config?.sublinkSpoof || {};
+    if (urlStr in map) {
+        const v = cleanStr(map[urlStr]);
+        return v === '__none__' ? '' : (v ? resolveSpoofUa(v) : resolveSpoofUa(config?.defaultSublinkSpoof));
+    }
+    return resolveSpoofUa(config?.defaultSublinkSpoof);
+}
+
+function buildSubCacheKey(urlStr, ua = '') {
+    return `sub_cache:${Base64.encode(ua ? `${urlStr}|${ua}` : urlStr)}`;
+}
+
+async function fetchSublinkRaw(urlStr, config, overrideUa = null, bypassCache = false, env = null, ctx = null, timeoutMs = 3000) {
+    const cleanUrl = cleanStr(urlStr);
+    const ua = getSublinkEffectiveUa(cleanUrl, config, overrideUa);
+    const cacheKey = buildSubCacheKey(cleanUrl, ua);
+    if (!bypassCache && env?.KV) {
+        try {
+            const cached = await env.KV.get(cacheKey);
+            if (cached) return { ok: true, status: 200, text: cached, headers: null, ua, cached: true, ms: 0 };
+        } catch {}
+    }
+    const headers = ua ? { 'User-Agent': ua } : {};
+    const started = Date.now();
+    const resp = await fetchWithTimeout(cleanUrl, timeoutMs, ua ? { headers } : {});
+    const text = await resp.text().catch(() => '');
+    const ms = Date.now() - started;
+    if (resp.ok && text && env?.KV && ctx) {
+        ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
+    }
+    return { ok: resp.ok, status: resp.status, text, headers: resp.headers, ua, cached: false, ms };
+}
+
 async function saveSubMetaEntries(env, updates) {
     if (!env?.KV || !updates || !Object.keys(updates).length) return;
     const now = Date.now();
@@ -918,22 +988,17 @@ async function saveSubMetaEntries(env, updates) {
     await env.KV.put('sub_meta_map', JSON.stringify(Object.fromEntries(entries.slice(0, 100))));
 }
 
-async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true) {
+async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true, config = null, overrideUa = null) {
     const cleanUrl = cleanStr(urlStr);
     if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return { name: '', userinfo: null };
     const hashName = extractSubTitleFromHeaders(cleanUrl, null);
     if (hashName && !fetchUserinfo) return { name: hashName, userinfo: null };
     try {
-        const resp = await fetchWithTimeout(cleanUrl, 3000);
-        if (!resp.ok) return { name: hashName, userinfo: null };
-        const name = hashName || extractSubTitleFromHeaders(cleanUrl, resp.headers);
-        const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
-        if (env?.KV && ctx) {
-            const cacheKey = `sub_cache:${Base64.encode(cleanUrl)}`;
-            const body = await resp.text().catch(() => '');
-            if (body) ctx.waitUntil(env.KV.put(cacheKey, body, { expirationTtl: 900 }));
-            if (userinfo || name) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
-        }
+        const res = await fetchSublinkRaw(cleanUrl, config, overrideUa, true, env, ctx, 3000);
+        if (!res.ok) return { name: hashName, userinfo: null };
+        const name = hashName || extractSubTitleFromHeaders(cleanUrl, res.headers);
+        const userinfo = parseSubscriptionUserinfo(res.headers?.get('subscription-userinfo'));
+        if (env?.KV && ctx && (userinfo || name)) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
         return { name, userinfo };
     } catch { return { name: hashName, userinfo: null }; }
 }
@@ -1231,77 +1296,85 @@ function decodeUriConfig(conf) {
     return cleanParsedServer(result);
 }
 
-function extractOutboundFromJson(out, allowedSet = new Set(['ws'])) {
+function recordParseSkip(stats, reason, tr = '') {
+    if (!stats) return;
+    stats[reason] = (stats[reason] || 0) + 1;
+    if (reason === 'transport' && tr) stats.skipTransports[tr] = (stats.skipTransports[tr] || 0) + 1;
+}
+
+function extractOutboundFromJson(out, allowedSet = new Set(['ws']), stats = null) {
     if (!out || typeof out !== 'object') return { status: 'ignore' };
     if (out.type) {
         if (['direct', 'block', 'dns', 'selector', 'urltest'].includes(out.type)) return { status: 'ignore' };
-        const tr = normalizeTransportType(out.transport?.type || 'tcp');
-        if (['vless', 'vmess', 'trojan'].includes(out.type) && tr && allowedSet.has(tr) && !out.tls?.reality?.enabled) {
-            const rawH = out.transport?.headers || {};
-            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
-            const parsed = {
-                add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
-                path: out.transport?.path || '',
-                host: out.transport?.host || rawH.Host || rawH.host || '',
-                serviceName: out.transport?.service_name || '',
-                tls: out.tls?.enabled || false, sni: out.tls?.server_name || '',
-                fp: out.tls?.utls?.fingerprint || '',
-                alpn: Array.isArray(out.tls?.alpn) ? out.tls.alpn.join(',') : '',
-                allowInsecure: !!out.tls?.insecure,
-                ech: out.tls?.ech?.query_server_name || (Array.isArray(out.tls?.ech?.config) ? out.tls.ech.config.join('\n') : ''),
-                packetEncoding: out.packet_encoding || '',
-                earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
-                earlyDataName: out.transport?.early_data_header_name || '',
-                origHeaders,
-                net: tr, type: tr, transport: tr
-            };
-            if (out.type === 'vmess') parsed.ps = out.tag || '';
-            else parsed.name = out.tag || '';
-            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
-        }
-        return { status: 'skip' };
+        if (!['vless', 'vmess', 'trojan'].includes(out.type)) { recordParseSkip(stats, 'protocol'); return { status: 'skip' }; }
+        if (out.tls?.reality?.enabled) { recordParseSkip(stats, 'reality'); return { status: 'skip' }; }
+        const rawTr = cleanStr(out.transport?.type || 'tcp').toLowerCase();
+        const tr = normalizeTransportType(rawTr);
+        if (!tr || !allowedSet.has(tr)) { recordParseSkip(stats, 'transport', tr || rawTr); return { status: 'skip' }; }
+        const rawH = out.transport?.headers || {};
+        const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
+        const parsed = {
+            add: out.server, port: out.server_port, id: out.uuid || out.password, password: out.password,
+            path: out.transport?.path || '',
+            host: out.transport?.host || rawH.Host || rawH.host || '',
+            serviceName: out.transport?.service_name || '',
+            tls: out.tls?.enabled || false, sni: out.tls?.server_name || '',
+            fp: out.tls?.utls?.fingerprint || '',
+            alpn: Array.isArray(out.tls?.alpn) ? out.tls.alpn.join(',') : '',
+            allowInsecure: !!out.tls?.insecure,
+            ech: out.tls?.ech?.query_server_name || (Array.isArray(out.tls?.ech?.config) ? out.tls.ech.config.join('\n') : ''),
+            packetEncoding: out.packet_encoding || '',
+            earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
+            earlyDataName: out.transport?.early_data_header_name || '',
+            origHeaders,
+            net: tr, type: tr, transport: tr
+        };
+        if (out.type === 'vmess') parsed.ps = out.tag || '';
+        else parsed.name = out.tag || '';
+        return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.type } };
     }
     if (out.protocol) {
         if (['freedom', 'blackhole', 'dns', 'loopback'].includes(out.protocol)) return { status: 'ignore' };
+        if (!['vless', 'vmess', 'trojan'].includes(out.protocol)) { recordParseSkip(stats, 'protocol'); return { status: 'skip' }; }
         const stream = out.streamSettings || {};
-        const tr = normalizeTransportType(stream.network || 'tcp');
-        if (['vless', 'vmess', 'trojan'].includes(out.protocol) && tr && allowedSet.has(tr) && stream.security !== 'reality') {
-            const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
-            const tlsSet = stream.tlsSettings || {};
-            const flat = out.settings?.address ? out.settings : null;
-            const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
-            const cred = flat
-                ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
-                : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
-            if (!target?.address || !target?.port || !cred) return { status: 'skip' };
-            const rawH = trSet.headers || {};
-            const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
-            const host = trSet.host || trSet.authority || rawH.Host || rawH.host || '';
-            const parsed = {
-                add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
-                path: trSet.path || '', host,
-                serviceName: trSet.serviceName || '',
-                mode: trSet.mode || (trSet.multiMode ? 'multi' : ''),
-                authority: trSet.authority || '',
-                extra: trSet.extra ? (typeof trSet.extra === 'string' ? trSet.extra : JSON.stringify(trSet.extra)) : '',
-                tls: stream.security === 'tls', sni: tlsSet.serverName || host || '',
-                fp: tlsSet.fingerprint || '',
-                alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
-                allowInsecure: !!tlsSet.allowInsecure,
-                ech: tlsSet.echConfigList || '',
-                origHeaders,
-                net: tr, type: tr, transport: tr
-            };
-            if (out.protocol === 'vmess') parsed.ps = out.tag || '';
-            else parsed.name = out.tag || '';
-            return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
-        }
-        return { status: 'skip' };
+        if (stream.security === 'reality') { recordParseSkip(stats, 'reality'); return { status: 'skip' }; }
+        const rawTr = cleanStr(stream.network || 'tcp').toLowerCase();
+        const tr = normalizeTransportType(rawTr);
+        if (!tr || !allowedSet.has(tr)) { recordParseSkip(stats, 'transport', tr || rawTr); return { status: 'skip' }; }
+        const trSet = stream.wsSettings || stream.httpupgradeSettings || stream.xhttpSettings || stream.splithttpSettings || stream.grpcSettings || {};
+        const tlsSet = stream.tlsSettings || {};
+        const flat = out.settings?.address ? out.settings : null;
+        const target = flat || (out.protocol === 'trojan' ? out.settings?.servers?.[0] : out.settings?.vnext?.[0]);
+        const cred = flat
+            ? (out.protocol === 'trojan' ? flat.password : (flat.id || flat.users?.[0]?.id))
+            : (out.protocol === 'trojan' ? target?.password : target?.users?.[0]?.id);
+        if (!target?.address || !target?.port || !cred) { recordParseSkip(stats, 'invalid'); return { status: 'skip' }; }
+        const rawH = trSet.headers || {};
+        const origHeaders = Object.fromEntries(Object.entries(rawH).filter(([k]) => k.toLowerCase() !== 'host'));
+        const host = trSet.host || trSet.authority || rawH.Host || rawH.host || '';
+        const parsed = {
+            add: target.address, port: target.port, id: cred, password: out.protocol === 'trojan' ? cred : '',
+            path: trSet.path || '', host,
+            serviceName: trSet.serviceName || '',
+            mode: trSet.mode || (trSet.multiMode ? 'multi' : ''),
+            authority: trSet.authority || '',
+            extra: trSet.extra ? (typeof trSet.extra === 'string' ? trSet.extra : JSON.stringify(trSet.extra)) : '',
+            tls: stream.security === 'tls', sni: tlsSet.serverName || host || '',
+            fp: tlsSet.fingerprint || '',
+            alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
+            allowInsecure: !!tlsSet.allowInsecure,
+            ech: tlsSet.echConfigList || '',
+            origHeaders,
+            net: tr, type: tr, transport: tr
+        };
+        if (out.protocol === 'vmess') parsed.ps = out.tag || '';
+        else parsed.name = out.tag || '';
+        return { status: 'ok', item: { parsed: cleanParsedServer(parsed), type: out.protocol } };
     }
     return { status: 'ignore' };
 }
 
-function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
+function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws'], stats = null) {
     const allowedSet = new Set((Array.isArray(allowedTransports) ? allowedTransports : ['ws']).map(normalizeTransportType).filter(Boolean));
     if (!allowedSet.size) allowedSet.add('ws');
     let text = String(rawText || '').trim();
@@ -1324,7 +1397,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
             if (list) {
                 isJsonInput = true;
                 for (const out of list) {
-                    const res = extractOutboundFromJson(out, allowedSet);
+                    const res = extractOutboundFromJson(out, allowedSet, stats);
                     if (res.status === 'ok') tunnelable.push(res.item);
                     else if (res.status === 'skip') skippedCount++;
                 }
@@ -1354,19 +1427,19 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                         parsed = decodeUriConfig(link);
                         type = parsed.protocol;
                     }
-                    const tr = parsed.transport || normalizeTransportType((type === 'vmess' ? parsed.net : parsed.type) || 'tcp');
-                    if (tr && allowedSet.has(tr) && parsed.security !== 'reality') {
-                        parsed.transport = tr;
-                        tunnelable.push({ parsed, type });
-                    } else skippedCount++;
-                } catch { skippedCount++; }
+                    const rawTr = cleanStr(type === 'vmess' ? parsed.net : parsed.type || 'tcp').toLowerCase();
+                    const tr = parsed.transport || normalizeTransportType(rawTr || 'tcp');
+                    if (parsed.security === 'reality') { recordParseSkip(stats, 'reality'); skippedCount++; }
+                    else if (!tr || !allowedSet.has(tr)) { recordParseSkip(stats, 'transport', tr || rawTr); skippedCount++; }
+                    else { parsed.transport = tr; tunnelable.push({ parsed, type }); }
+                } catch { recordParseSkip(stats, 'invalid'); skippedCount++; }
                 continue;
             }
             if (depth < 2 && !rawLine.includes(' ') && /^[A-Za-z0-9+/\-_]{20,}={0,2}$/.test(rawLine)) {
                 try {
                     const decoded = Base64.decode(rawLine);
                     if (decoded.includes('://') || decoded.startsWith('{') || decoded.startsWith('[')) {
-                        const subRes = parseConfigSource(decoded, depth + 1, allowedTransports);
+                        const subRes = parseConfigSource(decoded, depth + 1, allowedTransports, stats);
                         tunnelable.push(...subRes.tunnelable);
                         subLinks.push(...subRes.subLinks);
                         skippedCount += subRes.skippedCount;
@@ -1374,7 +1447,7 @@ function parseConfigSource(rawText, depth = 0, allowedTransports = ['ws']) {
                     }
                 } catch {}
             }
-            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) skippedCount++;
+            if (/^[a-z0-9+.-]+:\/\//i.test(rawLine)) { recordParseSkip(stats, 'protocol'); skippedCount++; }
         }
     }
     return { tunnelable, skippedCount, subLinks };
@@ -2129,20 +2202,104 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     return variants;
 }
 
-function formatVariantsOutput(allVariants, sub) {
-    const isSingbox = sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf';
+function detectClientTarget(request, sub, overrideUa = '') {
+    const url = new URL(request.url);
+    const qTarget = cleanStr(url.searchParams.get('target')).toLowerCase();
+    const isFnf = sub.fragmentMode === 'fnf';
+
+    const make = (effectiveCore, isSingboxFull = false, forceFormat = null, clientLabel = '', forceFnf = false) => ({
+        effectiveCore,
+        isSingboxFull: effectiveCore === 'singbox' ? isSingboxFull : false,
+        forceFormat,
+        forceFnf,
+        clientLabel
+    });
+
+    if (qTarget === 'singbox-full' || qTarget === 'sfa' || qTarget === 'sfi' || qTarget === 'sfm') return make('singbox', true, 'plain', 'Query: singbox-full');
+    if (qTarget === 'singbox' || qTarget === 'sb') return make('singbox', sub.singboxFullMode === 'always', 'plain', 'Query: singbox');
+    if (qTarget === 'xray' || qTarget === 'v2ray' || qTarget === 'uri') return make('xray', false, null, 'Query: xray');
+    if (qTarget === 'fnf') return make('xray', false, 'plain', 'Query: fnf', true);
+    if (qTarget === 'base64' || qTarget === 'b64') return make('xray', false, 'base64', 'Query: base64');
+
+    if (sub.coreType !== 'auto') {
+        const core = (isFnf || sub.coreType === 'xray') ? 'xray' : 'singbox';
+        const fmt = qTarget === 'plain' ? 'plain' : null;
+        return make(core, core === 'singbox' && sub.singboxFullMode === 'always', fmt, core);
+    }
+
+    const ua = cleanStr(overrideUa || request.headers.get('User-Agent')).toLowerCase();
+    const fmt = qTarget === 'plain' ? 'plain' : null;
+    if (ua.includes('hiddify')) return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Hiddify');
+    if (ua.includes('karing')) return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Karing');
+    if (/\b(sfa|sfi|sfm|sft)\b|sing-box/.test(ua)) return make('singbox', sub.singboxFullMode !== 'never', fmt || 'plain', 'Sing-box Official');
+    if (/nekobox|nekoray|husi|exclave|singbox/.test(ua)) return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Sing-box Client');
+    if (/v2rayn|throne/.test(ua)) {
+        const dual = (!isFnf && sub.autoDualCore === 'singbox') ? 'singbox' : 'xray';
+        return make(dual, dual === 'singbox' && sub.singboxFullMode === 'always', dual === 'singbox' ? (fmt || 'plain') : fmt, 'Dual-Core (v2rayN/Throne)');
+    }
+    if (/v2rayng|pattng|pattn|mahsang|nikang|happ|streisand|shadowrocket|v2box|v2raytun|foxray|fairvpn|passwall|v2ray|xray/.test(ua)) {
+        return make('xray', false, fmt, 'Xray / URI Client');
+    }
+    if (sub.autoFallback === 'singbox') return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Fallback (Sing-box)');
+    if (sub.autoFallback === 'xray_base64') return make('xray', false, fmt || 'base64', 'Fallback (Xray Base64)');
+    return make('xray', false, fmt || 'plain', 'Fallback (Xray Plain)');
+}
+
+function wrapSingboxFullProfile(nodeOutbounds, dnsBlock, sub) {
+    const legacy = sub.echSingboxMode === 'legacy';
+    const tags = nodeOutbounds.map(o => o.tag);
+    const hasEchDns = !!dnsBlock?.servers?.some(s => s.tag === 'ech-dns');
+    const servers = [...(dnsBlock?.servers || [])];
+    const hasTag = (t) => servers.some(s => s.tag === t);
+    if (!hasTag('remote')) {
+        servers.push(legacy
+            ? { tag: 'remote', address: 'https://1.1.1.1/dns-query', detour: 'proxy' }
+            : { type: 'https', tag: 'remote', server: '1.1.1.1', path: '/dns-query', detour: 'proxy', domain_resolver: 'local' });
+    }
+    if (!hasTag('local')) {
+        servers.push(legacy ? { tag: 'local', address: 'local', detour: 'direct' } : { type: 'local', tag: 'local' });
+    }
+    const outbounds = [
+        { type: 'selector', tag: 'proxy', outbounds: tags.length ? ['auto', ...tags, 'direct'] : ['direct'], default: tags.length ? 'auto' : 'direct' },
+        ...(tags.length ? [{ type: 'urltest', tag: 'auto', outbounds: tags, url: 'https://www.gstatic.com/generate_204', interval: '5m' }] : []),
+        ...nodeOutbounds,
+        { type: 'direct', tag: 'direct' }
+    ];
+    const route = legacy
+        ? { rules: [{ protocol: 'dns', outbound: 'dns-out' }, { ip_is_private: true, outbound: 'direct' }], final: 'proxy', auto_detect_interface: true }
+        : { rules: [{ action: 'sniff' }, { protocol: 'dns', action: 'hijack-dns' }, { ip_is_private: true, outbound: 'direct' }], final: 'proxy', auto_detect_interface: true, default_domain_resolver: 'local' };
+    if (legacy) outbounds.push({ type: 'dns', tag: 'dns-out' });
+    return {
+        log: { level: 'warn' },
+        dns: { servers, final: hasEchDns ? 'ech-dns' : 'remote' },
+        inbounds: [{ type: 'tun', tag: 'tun-in', address: ['172.18.0.1/30', 'fdfe:dcba:9876::1/126'], auto_route: true, strict_route: true }],
+        outbounds,
+        route
+    };
+}
+
+function formatVariantsOutput(allVariants, sub, targetInfo = null) {
+    const isSingbox = targetInfo
+        ? targetInfo.effectiveCore === 'singbox'
+        : (sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf');
+    const isFull = !!targetInfo?.isSingboxFull;
+    const outFmt = targetInfo?.forceFormat || sub.outputFormat;
     let plainText = '', contentType = 'text/plain; charset=utf-8', hasDnsBlock = false;
     if (isSingbox) {
         const dnsBlock = buildSingboxDnsBlock(sub.echDns, sub.echSingboxMode);
         hasDnsBlock = !!(dnsBlock && allVariants.some(v => v.tlsEnabled && (v.echDomain || v.echDns)));
-        const outbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
-        outbounds.push({ type: 'direct', tag: 'direct' });
-        plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
-        if (sub.outputFormat === 'plain') contentType = 'application/json; charset=utf-8';
+        const nodeOutbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
+        if (isFull) {
+            plainText = JSON.stringify(wrapSingboxFullProfile(nodeOutbounds, hasDnsBlock ? dnsBlock : null, sub), null, 2);
+        } else {
+            const outbounds = [...nodeOutbounds, { type: 'direct', tag: 'direct' }];
+            plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
+        }
+        if (outFmt === 'plain') contentType = 'application/json; charset=utf-8';
     } else {
         plainText = allVariants.map(toStandardUri).join('\n');
     }
-    return { isSingbox, hasDnsBlock, plainText, contentType };
+    return { isSingbox, hasDnsBlock, plainText, contentType, outputFormat: outFmt };
 }
 
 function resolveSubResources(config, sub) {
@@ -2165,12 +2322,21 @@ function makeServerDupKey(parsed, type) {
     return `${type}|${tr}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
 }
 
-async function buildSubscriptionContent(request, env, ctx, config, sub) {
+async function buildSubscriptionContent(request, env, ctx, config, sub, previewUa = '') {
+    const targetInfo = detectClientTarget(request, sub, previewUa);
+    const effSub = (targetInfo.effectiveCore === 'singbox' && sub.fragmentMode === 'fnf')
+        ? { ...sub, coreType: 'singbox', fragmentMode: 'tls_fragment' }
+        : (targetInfo.forceFnf ? { ...sub, coreType: 'xray', fragmentMode: 'fnf' } : { ...sub, coreType: targetInfo.effectiveCore || sub.coreType });
+
     const allVariants = [];
     const url = new URL(request.url);
     const customSublink = url.searchParams.get('sublink');
-    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
-    const effTransports = sub.domainsMode === 'direct' ? normalizeTransports(sub.allowedTransports) : ['ws'];
+    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, effSub);
+    let effTransports = effSub.domainsMode === 'direct' ? normalizeTransports(effSub.allowedTransports) : ['ws'];
+    if (targetInfo.effectiveCore === 'singbox') {
+        const sbSupported = effTransports.filter(tr => tr !== 'xhttp');
+        effTransports = sbSupported.length ? sbSupported : ['ws'];
+    }
     const effTrSet = new Set(effTransports);
 
     if (sub.includeCustomServers && config.customServers?.length) {
@@ -2197,7 +2363,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
                 else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
 
-                const variants = await generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
+                const variants = await generateServerVariants(parsed, type, effSub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
                 if (variants.length) { allVariants.push(...variants); counter++; }
             } catch (e) { console.error('Error processing custom server:', e); }
         }
@@ -2211,21 +2377,15 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
         if (customSublink) sublinksToFetch.push(customSublink);
 
         const fetchedResults = await Promise.all(sublinksToFetch.map(async (subLink) => {
-            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
             try {
-                const cachedData = await env.KV.get(cacheKey);
-                if (cachedData) return { subLink, text: cachedData };
-            } catch {}
-
-            try {
-                const resp = await fetchWithTimeout(subLink, 2500);
-                if (!resp.ok) return null;
-                const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
-                const detectedName = extractSubTitleFromHeaders(subLink, resp.headers);
-                const text = await resp.text();
-                ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
-                if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
-                return { subLink, text };
+                const res = await fetchSublinkRaw(subLink, config, null, false, env, ctx, 2500);
+                if (!res.ok) return null;
+                if (res.headers) {
+                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
+                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
+                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
+                }
+                return { subLink, text: res.text };
             } catch { return null; }
         }));
 
@@ -2253,7 +2413,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
                     const prefix = `🔗 [${subTag}/${serverCounter}]`;
                     const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
-                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
+                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, effSub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
                     if (variants.length) { allVariants.push(...variants); serverCounter++; }
                 } catch (e) { console.error('Error processing config item:', e); }
             }
@@ -2261,14 +2421,17 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
         }
     }
 
-    const { plainText, contentType } = formatVariantsOutput(allVariants, sub);
-
-    const output = sub.outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
+    const { plainText, contentType, outputFormat, isSingbox } = formatVariantsOutput(allVariants, effSub, targetInfo);
+    const output = outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
     return {
         output,
         plainText,
         count: allVariants.length,
-        contentType: sub.outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
+        effectiveCore: isSingbox ? 'singbox' : 'xray',
+        outputFormat,
+        isSingboxFull: targetInfo.isSingboxFull,
+        clientLabel: targetInfo.clientLabel,
+        contentType: outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
     };
 }
 
@@ -2298,6 +2461,7 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
     const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
         || (sub.path || '').replace(/^\/+/, '').replace(/[^\x20-\x7E]/g, '')
         || 'subscription';
+    if (sub.coreType === 'auto') headers['Vary'] = 'User-Agent';
     return new Response(output, {
         headers: {
             ...headers,
@@ -2306,6 +2470,89 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
             'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`
         }
     });
+}
+
+function detectRawPayloadFormat(rawText) {
+    let text = String(rawText || '').trim();
+    if (!text) return 'empty';
+    if (/^\s*(<!doctype|<html)/i.test(text)) return 'html_blocked';
+    if (/^\s*(proxies|proxy-groups|port|mixed-port|rules)\s*:/m.test(text) && !text.includes('://')) return 'clash_yaml';
+    let wasB64 = false;
+    if (/^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
+        try {
+            const dec = Base64.decode(text);
+            if (dec.includes('://') || dec.startsWith('{') || dec.startsWith('[')) { text = dec.trim(); wasB64 = true; }
+        } catch {}
+    }
+    if (text.startsWith('{') || text.startsWith('[')) {
+        try {
+            const j = JSON.parse(text);
+            const arr = Array.isArray(j) ? j : (Array.isArray(j?.outbounds) ? j.outbounds : [j]);
+            if (arr.some(o => o?.type)) return 'singbox_json';
+            if (arr.some(o => o?.protocol)) return 'xray_json';
+            return 'json_other';
+        } catch {}
+    }
+    if (/(vmess|vless|trojan):\/\//i.test(text)) return wasB64 ? 'base64_uris' : 'raw_uris';
+    return 'unknown';
+}
+
+async function inspectSubLink(urlStr, opts, env, ctx, config) {
+    const cleanUrl = cleanStr(urlStr);
+    const subProfile = opts?.subId ? (config.subscriptions || []).find(s => s.id === opts.subId) : null;
+    const allowedTransports = subProfile
+        ? (subProfile.domainsMode === 'direct' ? normalizeTransports(subProfile.allowedTransports) : ['ws'])
+        : normalizeTransports(opts?.allowedTransports || ['ws']);
+    const dedupeOn = subProfile
+        ? (subProfile.dedupeServers !== false && config.sublinkDedupe?.[cleanUrl] !== false)
+        : (opts?.dedupe !== false);
+    const overrideUa = opts?.spoofUa !== undefined ? opts.spoofUa : null;
+
+    const res = await fetchSublinkRaw(cleanUrl, config, overrideUa, true, env, ctx, 4000);
+    const name = extractSubTitleFromHeaders(cleanUrl, res.headers) || cleanStr(config.sublinkNames?.[cleanUrl]);
+    const userinfo = parseSubscriptionUserinfo(res.headers?.get('subscription-userinfo'));
+    if (res.ok && (name || userinfo)) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
+
+    if (!res.ok) {
+        return { ok: false, status: res.status, ms: res.ms, ua: res.ua, format: 'http_error', name, userinfo, totalFound: 0, matchedCount: 0, uniqueCount: 0, dupCount: 0, skippedCount: 0 };
+    }
+
+    const format = detectRawPayloadFormat(res.text);
+    const stats = { reality: 0, transport: 0, protocol: 0, invalid: 0, skipTransports: {} };
+    const parsed = parseConfigSource(res.text, 0, allowedTransports, stats);
+    const totalFound = parsed.tunnelable.length + parsed.skippedCount;
+    const seen = new Set();
+    const protocols = {}, transports = {};
+    let dupCount = 0;
+
+    for (const item of parsed.tunnelable) {
+        const key = makeServerDupKey(item.parsed, item.type);
+        if (dedupeOn && seen.has(key)) { dupCount++; continue; }
+        seen.add(key);
+        protocols[item.type] = (protocols[item.type] || 0) + 1;
+        const tr = item.parsed.transport || 'ws';
+        transports[tr] = (transports[tr] || 0) + 1;
+    }
+
+    return {
+        ok: true,
+        status: res.status,
+        ms: res.ms,
+        ua: res.ua,
+        format,
+        name,
+        userinfo,
+        allowedTransports,
+        filterLabel: subProfile ? `${subProfile.name} (${subProfile.domainsMode === 'direct' ? 'Direct' : 'Relay'})` : allowedTransports.map(x => x.toUpperCase()).join(', '),
+        totalFound,
+        matchedCount: parsed.tunnelable.length,
+        uniqueCount: parsed.tunnelable.length - dupCount,
+        dupCount,
+        skippedCount: parsed.skippedCount,
+        skipped: stats,
+        protocols,
+        transports
+    };
 }
 
 async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlHostname) {
@@ -2986,8 +3233,9 @@ function tgBuildSubsListView(config, page = 0) {
     const slice = subs.slice(p * TG_PAGE_SIZE, (p + 1) * TG_PAGE_SIZE);
     const rows = slice.map((s, i) => {
         const idx = p * TG_PAGE_SIZE + i;
+        const cTag = s.coreType === 'auto' ? 'Auto' : (s.coreType === 'xray' ? 'Xray' : 'SB');
         return [{
-            text: `${s.enabled !== false ? '✅' : '⛔'} ${tgShort(s.name, 24)} (${s.coreType === 'xray' ? 'Xray' : 'SB'} · ${s.path})`,
+            text: `${s.enabled !== false ? '✅' : '⛔'} ${tgShort(s.name, 24)} (${cTag} · ${s.path})`,
             callback_data: `sub:${idx}`
         }];
     });
@@ -3010,7 +3258,7 @@ function tgBuildSubDetailView(config, idx, host) {
     const text =
         `<b>📋 ${tgEscapeHtml(sub.name)}</b>\n` +
         `Status: <b>${status}</b> · Expiry: <b>${expStr}</b>\n` +
-        `Core: <b>${sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `Core: <b>${sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)')}</b> · Format: <b>${sub.outputFormat}</b>\n` +
         `Pools: <code>${routeStr}</code>\n` +
         `Auth: <b>${tgEscapeHtml(tokStr)}</b> · Method: <b>${tgEscapeHtml(sub.fragmentMode || 'none')}</b>\n\n` +
         `🔗 <b>Subscription URL:</b>\n<code>${tgEscapeHtml(fullUrl)}</code>`;
@@ -3029,7 +3277,7 @@ function tgBuildSubDetailView(config, idx, host) {
                 { text: '⚡ Use for Convert', callback_data: `conv_set:${sub.id}` }
             ],
             [
-                { text: isFnf ? '🔒 Core: Xray (F&F)' : `🔄 Core: ${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}`, callback_data: `subcore:${idx}` },
+                { text: sub.coreType === 'auto' ? '🔄 Core: Auto' : (isFnf ? '🔄 Core: Xray (F&F)' : `🔄 Core: ${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}`), callback_data: `subcore:${idx}` },
                 { text: `📦 Format: ${sub.outputFormat === 'base64' ? 'Base64' : 'Plain'}`, callback_data: `subfmt:${idx}` }
             ],
             [
@@ -3449,8 +3697,8 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
             return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), sub.enabled ? 'Enabled!' : 'Disabled!');
         }
         if (cmd === 'subcore') {
-            if (sub.fragmentMode === 'fnf') return t.done('Locked to Xray while F&F mode is active', true);
-            sub.coreType = sub.coreType === 'xray' ? 'singbox' : 'xray';
+            const ord = sub.fragmentMode === 'fnf' ? ['xray', 'auto'] : ['singbox', 'xray', 'auto'];
+            sub.coreType = ord[(ord.indexOf(sub.coreType) + 1) % ord.length];
             return t.show(tgBuildSubDetailView(await saveConfig(env, config), idx, host), `Core switched to ${sub.coreType}`);
         }
         if (cmd === 'subfmt') {
@@ -3807,7 +4055,7 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
             if (/^https?:\/\/\S+$/i.test(subUrl) && !existing.has(subUrl)) {
                 config.defaultSublink.push(subUrl);
                 existing.add(subUrl);
-                if (!label) label = await detectSubLinkTitle(subUrl, env, ctx);
+                if (!label) label = (await detectSubLinkMeta(subUrl, env, ctx, true, config)).name;
                 if (label) config.sublinkNames[subUrl] = label;
                 added++;
             } else skipped++;
@@ -3970,20 +4218,59 @@ function tgPagerRow(page, totalPages, prefix) {
 function tgBuildSourcesHub(config) {
     const csCount = (config.customServers || []).length;
     const slCount = (config.defaultSublink || []).length;
+    const defSpoof = resolveSpoofUa(config.defaultSublinkSpoof);
     return {
         text:
             `<b>🔌 Input Sources</b>\n` +
             `───────────────────\n` +
-            `📝 Custom Servers (WS): <b>${csCount}</b>\n` +
-            `🔗 External Sub Links: <b>${slCount}</b>\n\n` +
+            `📝 Custom Servers: <b>${csCount}</b>\n` +
+            `🔗 External Sub Links: <b>${slCount}</b>\n` +
+            `🎭 Global Sub Spoof UA: <code>${tgEscapeHtml(defSpoof || 'None (Default)')}</code>\n\n` +
             `Select a category to view, add, edit, or delete:`,
         kb: {
             inline_keyboard: [
                 [{ text: `📝 Custom Servers (${csCount})`, callback_data: 'cs:0' }],
                 [{ text: `🔗 External Sub Links (${slCount})`, callback_data: 'sl:0' }],
+                [{ text: `🎭 Global Input Spoof: ${tgShort(defSpoof || 'None', 18)}`, callback_data: 'src_spoof' }],
                 [{ text: '🏠 Menu', callback_data: 'menu' }]
             ]
         }
+    };
+}
+
+function tgBuildSpoofPickerView(config, targetKey, backCb) {
+    const isGlobal = targetKey === 'global';
+    const idx = isGlobal ? -1 : parseInt(targetKey, 10);
+    const urlStr = isGlobal ? '' : ((config.defaultSublink || [])[idx] || '');
+    const map = config.sublinkSpoof || {};
+    const curRaw = isGlobal ? cleanStr(config.defaultSublinkSpoof) : (urlStr in map ? cleanStr(map[urlStr]) : '');
+    const effUa = isGlobal ? resolveSpoofUa(curRaw) : getSublinkEffectiveUa(urlStr, config);
+
+    const rows = [];
+    if (!isGlobal) {
+        rows.push([
+            { text: `${!curRaw ? '✓ ' : ''}Inherit Global`, callback_data: `spf_set:${targetKey}:__inherit__` },
+            { text: `${curRaw === '__none__' ? '✓ ' : ''}No Spoof`, callback_data: `spf_set:${targetKey}:__none__` }
+        ]);
+    } else {
+        rows.push([{ text: `${!curRaw ? '✓ ' : ''}None (Default Worker UA)`, callback_data: `spf_set:global:__none__` }]);
+    }
+
+    const keys = Object.keys(UA_SPOOF_PRESETS);
+    for (let i = 0; i < keys.length; i += 2) {
+        rows.push(keys.slice(i, i + 2).map(k => ({
+            text: `${curRaw.toLowerCase() === k || curRaw === UA_SPOOF_PRESETS[k] ? '✓ ' : ''}${UA_SPOOF_PRESETS[k].split('/')[0]}`,
+            callback_data: `spf_set:${targetKey}:${k}`
+        })));
+    }
+    rows.push([{ text: '✏️ Custom User-Agent...', callback_data: `spf_cust:${targetKey}` }, { text: '« Back', callback_data: backCb }]);
+
+    return {
+        text:
+            `<b>🎭 ${isGlobal ? 'Global Input Spoof UA' : `Spoof UA — Sub Link #${idx + 1}`}</b>\n` +
+            `Effective UA: <code>${tgEscapeHtml(effUa || 'None (Default)')}</code>\n\n` +
+            `Choose a client identity to send when fetching upstream subscription(s):`,
+        kb: { inline_keyboard: rows }
     };
 }
 
@@ -4096,6 +4383,9 @@ function tgBuildSubLinkDetail(config, idx, meta = null) {
     if (!urlStr) return tgBuildSubLinksView(config, 0);
     const label = (config.sublinkNames || {})[urlStr] || '';
     const dedupeOn = config.sublinkDedupe?.[urlStr] !== false;
+    const rawSpoof = (config.sublinkSpoof || {})[urlStr];
+    const effUa = getSublinkEffectiveUa(urlStr, config);
+    const spoofLabel = rawSpoof === '__none__' ? 'Disabled' : (rawSpoof ? effUa : `Inherit (${effUa || 'None'})`);
     const page = Math.floor(idx / TG_PAGE_SIZE);
     let infoLines = '';
     const ui = meta?.userinfo;
@@ -4109,10 +4399,12 @@ function tgBuildSubLinkDetail(config, idx, meta = null) {
         text:
             `<b>🔗 External Sub Link #${idx + 1}</b>\n` +
             `Label: <b>${tgEscapeHtml(label || '(unnamed)')}</b>\n` +
+            `Spoof UA: <code>${tgEscapeHtml(spoofLabel)}</code>\n` +
             `Remove Duplicates: <b>${dedupeOn ? '✅ ON' : '⛔ OFF'}</b>\n` +
             infoLines + `\nURL:\n<code>${tgEscapeHtml(urlStr)}</code>`,
         kb: {
             inline_keyboard: [
+                [{ text: '🩺 Inspect Link', callback_data: `sl_insp:${idx}` }, { text: '🎭 Spoof UA', callback_data: `sl_spoof:${idx}` }],
                 [{ text: '🏷 Rename', callback_data: `sl_ren:${idx}` }, { text: '🔍 Detect Info', callback_data: `sl_det:${idx}` }],
                 [{ text: `🧹 Dedupe: ${dedupeOn ? 'ON' : 'OFF'}`, callback_data: `sl_dedup:${idx}` }, { text: '🗑 Delete', callback_data: `sl_del:${idx}` }],
                 [{ text: '« Back', callback_data: `sl:${page}` }, { text: '🏠 Menu', callback_data: 'menu' }]
@@ -4255,6 +4547,32 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
     if (data === 'noop') return t.done();
     const hubMap = { src: tgBuildSourcesHub, net: tgBuildNetworkHub, dom: tgBuildDomainsHub, ports: tgBuildPortsView };
     if (hubMap[data]) return t.show(hubMap[data](config));
+    if (data === 'src_spoof') return t.show(tgBuildSpoofPickerView(config, 'global', 'src'));
+    if (data.startsWith('sl_spoof:')) {
+        const idx = parseInt(data.slice(9), 10);
+        return t.show(tgBuildSpoofPickerView(config, String(idx), `sl_v:${idx}`));
+    }
+    if (data.startsWith('spf_set:')) {
+        const [, targetKey, val] = data.split(':');
+        if (targetKey === 'global') {
+            config.defaultSublinkSpoof = val === '__none__' ? '' : val;
+            config = await saveConfig(env, config);
+            return t.show(tgBuildSpoofPickerView(config, 'global', 'src'), 'Global Spoof UA saved!');
+        }
+        const idx = parseInt(targetKey, 10), urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) return t.done('Not found', true);
+        if (!config.sublinkSpoof || typeof config.sublinkSpoof !== 'object') config.sublinkSpoof = {};
+        if (val === '__inherit__') delete config.sublinkSpoof[urlStr];
+        else config.sublinkSpoof[urlStr] = val;
+        config = await saveConfig(env, config);
+        return t.show(tgBuildSubLinkDetail(config, idx, (await readSubMetaMap(env))[urlStr] || null), 'Spoof UA updated!');
+    }
+    if (data.startsWith('spf_cust:')) {
+        const targetKey = data.slice(9), isGlobal = targetKey === 'global';
+        const curUa = isGlobal ? resolveSpoofUa(config.defaultSublinkSpoof) : getSublinkEffectiveUa((config.defaultSublink || [])[parseInt(targetKey, 10)] || '', config);
+        const back = isGlobal ? 'src_spoof' : `sl_spoof:${targetKey}`;
+        return t.prompt('spf_cust', `🎭 Current UA: <code>${tgEscapeHtml(curUa || 'None')}</code>\n\nSend custom <b>User-Agent</b> string (or <code>-</code> to clear):`, back, { targetKey });
+    }
 
     if (data.startsWith('cs:')) return t.show(tgBuildCustomServersView(config, parseInt(data.slice(3), 10) || 0));
     if (data.startsWith('cs_v:')) return t.show(tgBuildCustomServerDetail(config, parseInt(data.slice(5), 10)));
@@ -4332,10 +4650,29 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
         const idx = parseInt(data.slice(7), 10), urlStr = (config.defaultSublink || [])[idx];
         if (!urlStr) return t.done('Not found', true);
         await t.done('Fetching title & traffic info...');
-        const meta = await detectSubLinkMeta(urlStr, env, ctx, true);
+        const meta = await detectSubLinkMeta(urlStr, env, ctx, true, config);
         if (meta.name) { if (!config.sublinkNames) config.sublinkNames = {}; config.sublinkNames[urlStr] = meta.name; config = await saveConfig(env, config); }
         const v = tgBuildSubLinkDetail(config, idx, meta);
         await tgEdit(t.token, t.chatId, t.msgId, ((meta.name || meta.userinfo) ? '✅ Updated subscription info!\n\n' : 'ℹ️ No title or traffic headers found.\n\n') + v.text, v.kb);
+        return true;
+    }
+    if (data.startsWith('sl_insp:')) {
+        const idx = parseInt(data.slice(8), 10), urlStr = (config.defaultSublink || [])[idx];
+        if (!urlStr) return t.done('Not found', true);
+        await t.done('Inspecting subscription link...');
+        const r = await inspectSubLink(urlStr, { allowedTransports: ALL_TRANSPORTS }, env, ctx, config);
+        const fmtHint = r.format === 'clash_yaml' ? ' ⚠️ <i>Clash YAML — try spoofing v2rayNG or sing-box!</i>'
+            : (r.format === 'html_blocked' ? ' ⚠️ <i>Returned HTML page — try spoofing a client UA!</i>' : '');
+        const pStr = Object.entries(r.protocols || {}).map(([k, v]) => `${k.toUpperCase()}: ${v}`).join(' · ') || '-';
+        const tStr = Object.entries(r.transports || {}).map(([k, v]) => `${k.toUpperCase()}: ${v}`).join(' · ') || '-';
+        const msg = r.ok
+            ? `<b>🩺 Sub Link #${idx + 1} Inspection</b>\n` +
+              `HTTP: <b>${r.status}</b> (${r.ms} ms) · Format: <code>${tgEscapeHtml(r.format)}</code>${fmtHint}\n` +
+              `Spoof UA: <code>${tgEscapeHtml(r.ua || 'None')}</code>\n` +
+              `Found: <b>${r.totalFound}</b> → Tunnelable: <b>${r.matchedCount}</b> (Unique: <b>${r.uniqueCount}</b>, Dups: ${r.dupCount}, Skipped: ${r.skippedCount})\n` +
+              `Protocols: <code>${tgEscapeHtml(pStr)}</code>\nTransports: <code>${tgEscapeHtml(tStr)}</code>`
+            : `<b>🩺 Sub Link #${idx + 1} Inspection Failed</b>\nHTTP: <b>${r.status || 'Timeout/Error'}</b> (${r.ms} ms) · Spoof UA: <code>${tgEscapeHtml(r.ua || 'None')}</code>`;
+        await tgEdit(t.token, t.chatId, t.msgId, msg, { inline_keyboard: [[{ text: '🔄 Re-test', callback_data: `sl_insp:${idx}` }, { text: '🎭 Spoof UA', callback_data: `sl_spoof:${idx}` }], [{ text: '« Back', callback_data: `sl_v:${idx}` }]] });
         return true;
     }
     if (data === 'sl_add') return t.prompt('add_sub', '🔗 Send external subscription URL(s) (<code>https://...</code>). Optional label: <code>URL | Name</code>\n\nSend /cancel to abort.', 'sl:0');
@@ -4350,6 +4687,7 @@ async function handleManageCallback(cb, env, ctx, config, t = createTgCtx(cb, en
             config.defaultSublink.splice(idx, 1);
             if (config.sublinkNames?.[removed] && !config.defaultSublink.includes(removed)) delete config.sublinkNames[removed];
             if (config.sublinkDedupe && (removed in config.sublinkDedupe) && !config.defaultSublink.includes(removed)) delete config.sublinkDedupe[removed];
+            if (config.sublinkSpoof && (removed in config.sublinkSpoof) && !config.defaultSublink.includes(removed)) delete config.sublinkSpoof[removed];
             config = await saveConfig(env, config);
         }
         return t.show(tgBuildSubLinksView(config, Math.floor(idx / TG_PAGE_SIZE)), 'Sub link deleted!');
@@ -4410,7 +4748,31 @@ async function handleManageTextInput(st, text, chatId, env, config) {
     const mode = st.mode;
     if (!mode) return false;
 
-    const clearMode = async () => { delete st.mode; delete st.targetIdx; delete st.targetField; await tgSetState(env, chatId, st); };
+    const clearMode = async () => { delete st.mode; delete st.targetIdx; delete st.targetField; delete st.targetKey; await tgSetState(env, chatId, st); };
+
+    if (mode === 'spf_cust') {
+        const key = st.targetKey, val = cleanStr(text);
+        const nextVal = val === '-' ? '' : val;
+        if (key === 'global') {
+            config.defaultSublinkSpoof = nextVal;
+            await clearMode();
+            config = await saveConfig(env, config);
+            const v = tgBuildSpoofPickerView(config, 'global', 'src');
+            await tgSend(token, chatId, '✅ Global Spoof UA updated!\n\n' + v.text, v.kb);
+            return true;
+        }
+        const idx = parseInt(key, 10), urlStr = (config.defaultSublink || [])[idx];
+        if (urlStr) {
+            if (!config.sublinkSpoof || typeof config.sublinkSpoof !== 'object') config.sublinkSpoof = {};
+            if (!nextVal) delete config.sublinkSpoof[urlStr];
+            else config.sublinkSpoof[urlStr] = nextVal;
+            config = await saveConfig(env, config);
+        }
+        await clearMode();
+        const v = tgBuildSubLinkDetail(config, idx);
+        await tgSend(token, chatId, '✅ Spoof UA updated!\n\n' + v.text, v.kb);
+        return true;
+    }
 
     if (mode === 'cs_field') {
         const idx = st.targetIdx, field = st.targetField;
@@ -4519,6 +4881,7 @@ function tgBuildNewSubMenu() {
         text: '<b>➕ Create New Subscription</b>\nChoose a starting template (you can customize every setting right after):',
         kb: {
             inline_keyboard: [
+                [{ text: '🤖 Auto (Detect Client Core)', callback_data: 'sub_mk:auto' }],
                 [{ text: '⚡ Sing-box Clean (JSON)', callback_data: 'sub_mk:sb' }],
                 [{ text: '🛡 Xray F&F (Patterniha)', callback_data: 'sub_mk:fnf' }],
                 [{ text: '🌐 Xray Standard (URIs)', callback_data: 'sub_mk:xr' }],
@@ -4536,7 +4899,7 @@ function tgBuildSubEditHub(config, idx) {
         `<b>⚙️ Edit: ${tgEscapeHtml(sub.name)}</b>\n` +
         `───────────────────\n` +
         `🔗 Path: <code>${tgEscapeHtml(sub.path)}</code>\n` +
-        `⚙️ Core: <b>${sub.coreType === 'xray' ? 'Xray' : 'Sing-box'}</b> · Format: <b>${sub.outputFormat}</b>\n` +
+        `⚙️ Core: <b>${sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray' : 'Sing-box')}</b> · Format: <b>${sub.outputFormat}</b>\n` +
         `🔌 Sources: Custom <b>${sub.includeCustomServers ? 'ON' : 'OFF'}</b> · SubLinks <b>${sub.includeSubLinks ? 'ON' : 'OFF'}</b>\n` +
         `🧹 Dedupe: <b>${sub.dedupeServers !== false ? 'ON' : 'OFF'}</b> · Prefix: <code>${sub.subPrefixMode === 'name' ? '[SubName/1]' : '[1/1]'}</code>\n` +
         `🎛 Modes: <code>${tgEscapeHtml((sub.genModes || []).join(', ') || 'none')}</code>\n` +
@@ -4557,8 +4920,9 @@ function tgBuildSubEditHub(config, idx) {
                     { text: `🧹 Dedupe: ${sub.dedupeServers !== false ? 'ON' : 'OFF'}`, callback_data: `se_t:${idx}:dedupeServers` },
                     { text: `🏷 Prefix: ${sub.subPrefixMode === 'name' ? 'Name/1' : '1/1'}`, callback_data: `se_t:${idx}:subPrefixMode` }
                 ],
-                [{ text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }, { text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }],
-                [{ text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }, { text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
+                [{ text: '🤖 Core & Auto Rules', callback_data: `se_auto:${idx}` }, { text: '🛡 Fragment & F&F', callback_data: `se_frag:${idx}` }],
+                [{ text: '🔒 ECH & DNS', callback_data: `se_ech:${idx}` }, { text: '🧬 TLS / FP / ALPN', callback_data: `se_tls:${idx}` }],
+                [{ text: '🌐 Auth & Overrides', callback_data: `se_adv:${idx}` }],
                 [{ text: '➕ Extra Servers', callback_data: `se_extra:${idx}` }, { text: '« Profile View', callback_data: `sub:${idx}` }]
             ]
         }
@@ -4571,6 +4935,35 @@ function tgBuildSubModesView(config, idx) {
     const rows = tgBuildToggleRows(TG_GEN_MODE_ITEMS, new Set(sub.genModes || []), `se_m:${idx}:`, 2);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: `<b>🎛 Generation Modes — ${tgEscapeHtml(sub.name)}</b>\nTap to toggle output variants:`, kb: { inline_keyboard: rows } };
+}
+
+function tgBuildSubAutoView(config, idx) {
+    const sub = (config.subscriptions || [])[idx];
+    if (!sub) return tgBuildSubsListView(config, 0);
+    const coreTxt = sub.coreType === 'auto' ? 'Auto (Client UA)' : (sub.coreType === 'xray' ? 'Xray' : 'Sing-box');
+    const fbLabel = { xray_plain: 'Xray Plain', xray_base64: 'Xray Base64', singbox: 'Sing-box' }[sub.autoFallback] || 'Xray Plain';
+    const fullLabel = { auto: 'Auto (SFA/SFI/SFM)', always: 'Always Full', never: 'Outbounds Only' }[sub.singboxFullMode] || 'Auto (SFA/SFI/SFM)';
+    const dualLabel = sub.autoDualCore === 'singbox' ? 'Sing-box' : 'Xray URIs';
+    const rows = [
+        [{ text: `⚙️ Core: ${coreTxt}`, callback_data: `se_at:${idx}:coreType` }, { text: `📦 Full SB: ${fullLabel}`, callback_data: `se_at:${idx}:singboxFullMode` }]
+    ];
+    if (sub.coreType === 'auto') {
+        rows.push([
+            { text: `🔄 Dual-Core: ${dualLabel}`, callback_data: `se_at:${idx}:autoDualCore` },
+            { text: `🌐 Fallback: ${fbLabel}`, callback_data: `se_at:${idx}:autoFallback` }
+        ]);
+    }
+    rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
+    return {
+        text:
+            `<b>🤖 Core &amp; Auto-Detect — ${tgEscapeHtml(sub.name)}</b>\n` +
+            `Core: <b>${coreTxt}</b>\n` +
+            `Sing-box Full Profile: <b>${fullLabel}</b>\n` +
+            (sub.coreType === 'auto'
+                ? `Dual-Core (v2rayN/Throne): <b>${dualLabel}</b>\nFallback (Browser/Unknown): <b>${fbLabel}</b>\n<i>Query override also supported: <code>?target=singbox</code>, <code>?target=singbox-full</code>, <code>?target=xray</code>, <code>?target=base64</code></i>`
+                : '<i>Switch Core to Auto to enable automatic User-Agent detection.</i>'),
+        kb: { inline_keyboard: rows }
+    };
 }
 
 function tgBuildSubTransportsView(config, idx) {
@@ -4724,7 +5117,8 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
     if (data.startsWith('sub_mk:')) {
         const kind = data.slice(7);
         const base = { ...BASE_SUB_DEFAULTS, id: 'sub_' + generateRandomToken(6), enabled: true, path: '/sub-' + generateRandomToken(6).toLowerCase() };
-        if (kind === 'fnf') Object.assign(base, { name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf', fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '', fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, headersMode: 'none', randomizeHeaders: false });
+        if (kind === 'auto') Object.assign(base, { name: 'Smart Auto Subscription', coreType: 'auto' });
+        else if (kind === 'fnf') Object.assign(base, { name: 'Xray F&F', coreType: 'xray', fragmentMode: 'fnf', fnfCsId: config.csPresets?.[0]?.id || '', fnfFmId: config.fmPresets?.[0]?.id || '', fpMode: 'unsafe', alpnMode: 'h3', allowInsecure: false, headersMode: 'none', randomizeHeaders: false });
         else if (kind === 'xr') Object.assign(base, { name: 'Xray Standard', coreType: 'xray' });
         else Object.assign(base, { name: 'Sing-box Clean', coreType: 'singbox' });
         config.subscriptions.push(normalizeSubscription(base));
@@ -4738,8 +5132,18 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
     const sub = (config.subscriptions || [])[idx];
     if (!sub) return t.done('Subscription not found', true);
 
-    const viewMap = { se: tgBuildSubEditHub, se_modes: tgBuildSubModesView, se_trs: tgBuildSubTransportsView, se_frag: tgBuildSubFragView, se_ech: tgBuildSubEchView, se_tls: tgBuildSubTlsView, se_adv: tgBuildSubAdvView, se_pt: tgBuildSubPortsView, se_toks: tgBuildSubTokenPicker };
+    const viewMap = { se: tgBuildSubEditHub, se_auto: tgBuildSubAutoView, se_modes: tgBuildSubModesView, se_trs: tgBuildSubTransportsView, se_frag: tgBuildSubFragView, se_ech: tgBuildSubEchView, se_tls: tgBuildSubTlsView, se_adv: tgBuildSubAdvView, se_pt: tgBuildSubPortsView, se_toks: tgBuildSubTokenPicker };
     if (viewMap[cmd]) return t.show(viewMap[cmd](config, idx));
+
+    if (cmd === 'se_at') {
+        const field = parts[2];
+        const cycle = (arr, cur) => arr[(arr.indexOf(cur) + 1) % arr.length];
+        if (field === 'coreType') sub.coreType = cycle(sub.fragmentMode === 'fnf' ? ['xray', 'auto'] : ['singbox', 'xray', 'auto'], sub.coreType || 'singbox');
+        else if (field === 'singboxFullMode') sub.singboxFullMode = cycle(['auto', 'always', 'never'], sub.singboxFullMode || 'auto');
+        else if (field === 'autoDualCore') sub.autoDualCore = sub.autoDualCore === 'singbox' ? 'xray' : 'singbox';
+        else if (field === 'autoFallback') sub.autoFallback = cycle(['xray_plain', 'xray_base64', 'singbox'], sub.autoFallback || 'xray_plain');
+        return t.show(tgBuildSubAutoView(await saveConfig(env, config), idx), 'Saved');
+    }
 
     if (cmd === 'se_tok') {
         const tok = (config.proxyTokens || [])[parseInt(parts[2], 10)];
@@ -4768,7 +5172,7 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
     if (cmd === 'se_fm') {
         sub.fragmentMode = parts[2];
         if (sub.fragmentMode === 'fnf') {
-            sub.coreType = 'xray';
+            if (sub.coreType !== 'auto') sub.coreType = 'xray';
             if (!sub.fnfCsId) sub.fnfCsId = config.csPresets?.[0]?.id || '';
             if (!sub.fnfFmId) sub.fnfFmId = config.fmPresets?.[0]?.id || '';
             if (sub.fpMode === 'random_list') sub.fpMode = 'unsafe';
@@ -5014,7 +5418,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                     adminPath: normalizePath(newConfig.adminPath || config.adminPath, '/panel')
                 };
 
-                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'sublinkDedupe', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
+                ['ipList', 'domainsWorker', 'domainsPages', 'defaultSublink', 'sublinkNames', 'sublinkDedupe', 'sublinkSpoof', 'customServers', 'alpnList', 'fpList', 'portListTLS', 'portListNoTLS', 'csPresets', 'fmPresets', 'subscriptions', 'geoProviders', 'telegramAllowedChatIds', 'telegramConvertPrefs', 'proxyTokens'].forEach(key => {
                     if (newConfig[key] === undefined) updatedConfig[key] = config[key];
                 });
 
@@ -5036,6 +5440,10 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 }
                 if (!updatedConfig.sublinkDedupe || typeof updatedConfig.sublinkDedupe !== 'object' || Array.isArray(updatedConfig.sublinkDedupe)) {
                     updatedConfig.sublinkDedupe = {};
+                }
+                updatedConfig.defaultSublinkSpoof = cleanStr(updatedConfig.defaultSublinkSpoof);
+                if (!updatedConfig.sublinkSpoof || typeof updatedConfig.sublinkSpoof !== 'object' || Array.isArray(updatedConfig.sublinkSpoof)) {
+                    updatedConfig.sublinkSpoof = {};
                 }
 
                 let nextCookie = null;
@@ -5062,10 +5470,10 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             return new Response('Unauthorized', { status: 401 });
         }
         try {
-            const { subscription, draftConfig } = await request.json();
+            const { subscription, draftConfig, previewUa } = await request.json();
             const mergedConfig = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
             const normSub = normalizeSubscription(subscription);
-            const generated = await buildSubscriptionContent(request, env, ctx, mergedConfig, normSub);
+            const generated = await buildSubscriptionContent(request, env, ctx, mergedConfig, normSub, cleanStr(previewUa));
             return new Response(JSON.stringify(generated), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
@@ -5225,7 +5633,8 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
     if (relativePath === '/sublink-meta' && request.method === 'POST') {
         if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
         try {
-            const { urls, cacheOnly } = await request.json();
+            const { urls, cacheOnly, spoofUa, draftConfig } = await request.json();
+            const effCfg = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
             const list = [...new Set((Array.isArray(urls) ? urls : []).map(cleanStr).filter(u => /^https?:\/\/\S+$/i.test(u)))].slice(0, 20);
             if (cacheOnly) {
                 const map = await readSubMetaMap(env);
@@ -5233,7 +5642,7 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
                 list.forEach(u => { if (map[u]) meta[u] = map[u]; });
                 return new Response(JSON.stringify({ meta, names: {} }), { headers: { 'Content-Type': 'application/json' } });
             }
-            const results = await Promise.all(list.slice(0, 10).map(async (u) => [u, await detectSubLinkMeta(u, env, ctx, true)]));
+            const results = await Promise.all(list.slice(0, 10).map(async (u) => [u, await detectSubLinkMeta(u, env, ctx, true, effCfg, spoofUa !== undefined ? spoofUa : null)]));
             const names = {}, meta = {};
             results.forEach(([u, r]) => {
                 if (r.name) names[u] = r.name;
@@ -5242,6 +5651,21 @@ async function handleAdminPanel(request, env, ctx, config, adminPath) {
             return new Response(JSON.stringify({ names, meta }), { headers: { 'Content-Type': 'application/json' } });
         } catch (e) {
             return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+    }
+
+    if (relativePath === '/sublink-inspect' && request.method === 'POST') {
+        if (!(await isAuthenticated(request, config))) return new Response('Unauthorized', { status: 401 });
+        try {
+            const { url: subUrl, options, draftConfig } = await request.json();
+            const effCfg = draftConfig ? { ...config, ...draftConfig, adminPassword: config.adminPassword } : config;
+            if (!/^https?:\/\/\S+$/i.test(cleanStr(subUrl))) {
+                return new Response(JSON.stringify({ ok: false, error: 'Valid http/https URL is required' }), { headers: { 'Content-Type': 'application/json' } });
+            }
+            const report = await inspectSubLink(subUrl, options || {}, env, ctx, effCfg);
+            return new Response(JSON.stringify(report), { headers: { 'Content-Type': 'application/json' } });
+        } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
         }
     }
 
@@ -6529,7 +6953,13 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
                     </div>
-                    <div class="source-search-wrap"><input type="search" id="search-sub-links" placeholder="Search sub links (name or URL)..."></div>
+                    <div class="source-search-wrap" style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <input type="search" id="search-sub-links" style="flex:1 1 180px;" placeholder="Search sub links (name or URL)...">
+                        <div class="input-group" style="flex:1 1 200px;">
+                            <select id="cfg-defaultSublinkSpoofSelect" title="Global Spoof User-Agent for upstream sub links"></select>
+                            <input type="text" id="cfg-defaultSublinkSpoofCustom" class="mono hidden" placeholder="Custom User-Agent...">
+                        </div>
+                    </div>
                     <div id="sub-links-list" class="list-stack"></div>
                 </div>
             </div>
@@ -6964,10 +7394,11 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                         <div class="field">
                             <label class="field-label">Target Core</label>
                             <select id="sm-coreType">
-                                <option value="singbox">Sing-box (JSON Outbounds)</option>
+                                <option value="singbox">Sing-box (JSON)</option>
                                 <option value="xray">Xray / v2rayNG / PattNG / Throne (URIs)</option>
+                                <option value="auto">Auto (Detect Client Core via User-Agent)</option>
                             </select>
-                            <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Locked to Xray because F&amp;F mode is selected.</div>
+                            <div id="sm-core-lock-hint" class="hint hidden" style="color: var(--primary);">Sing-box cannot run F&amp;F directly; choose Xray or Auto (Sing-box clients get TLS Fragment).</div>
                         </div>
                         <div class="field">
                             <label class="field-label">Output Format</label>
@@ -6976,6 +7407,32 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                                 <option value="base64">Base64 Encoded</option>
                             </select>
                         </div>
+                        <div id="sm-sb-full-wrap" class="field">
+                            <label class="field-label">Sing-box Profile Structure</label>
+                            <select id="sm-singboxFullMode">
+                                <option value="auto">Auto (Full Profile for SFA/SFI/SFM, Outbounds for others)</option>
+                                <option value="always">Always Full Profile (TUN + Route + Urltest)</option>
+                                <option value="never">Outbounds Only (NekoBox / Hiddify / Karing / Exclave)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="sm-auto-opts-wrap" class="grid-2 hidden" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="field">
+                            <label class="field-label">Dual-Core Clients (v2rayN / Throne)</label>
+                            <select id="sm-autoDualCore">
+                                <option value="xray">Xray URIs (Safest + Full F&amp;F Support)</option>
+                                <option value="singbox">Sing-box JSON (Unless F&amp;F is active)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label class="field-label">Fallback Format (Browser / Unknown UA)</label>
+                            <select id="sm-autoFallback">
+                                <option value="xray_plain">Xray Plain URIs</option>
+                                <option value="xray_base64">Xray Base64</option>
+                                <option value="singbox">Sing-box JSON</option>
+                            </select>
+                        </div>
+                        <div class="hint span-full" style="margin-top:0;">Override anytime via URL query: <span class="mono">?target=singbox</span>, <span class="mono">?target=singbox-full</span>, <span class="mono">?target=xray</span>, or <span class="mono">?target=base64</span>.</div>
                     </div>
                     <div id="sm-proxy-auth-row" class="grid-2" style="margin-top: 10px; align-items: end;">
                         <div id="sm-proxy-mode-field" class="field">
@@ -7438,6 +7895,22 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
             <button class="btn btn-sm btn-icon" type="button" onclick="closeModal('preview-modal')">&#10005;</button>
         </div>
         <div class="modal-body">
+            <div id="pv-ua-bar" class="field hidden" style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-alt);">
+                <div class="divider-row">
+                    <label class="field-label" for="pv-sim-ua" style="margin:0;">Simulate Client User-Agent (Auto Mode)</label>
+                    <select id="pv-sim-ua" style="width: 240px;">
+                        <option value="v2rayNG/1.10.16">v2rayNG (Android — Xray URIs)</option>
+                        <option value="HiddifyNext/2.5.7">HiddifyNext (Sing-box JSON)</option>
+                        <option value="Karing/1.2.0">Karing (Sing-box JSON)</option>
+                        <option value="SFA/1.12.0">SFA Official (Sing-box Full TUN)</option>
+                        <option value="NekoBox/Android/1.4.1">NekoBox (Sing-box JSON)</option>
+                        <option value="Throne/1.1.2">Throne (Dual-Core)</option>
+                        <option value="v2rayN/7.12.0">v2rayN (Dual-Core)</option>
+                        <option value="Happ/4.7.0">Happ (iOS/Android — Xray URIs)</option>
+                        <option value="Mozilla/5.0">Web Browser (Fallback)</option>
+                    </select>
+                </div>
+            </div>
             <div class="field">
                 <div class="divider-row" style="margin-bottom:6px;">
                     <label class="field-label" style="margin:0;">Raw Output (exact response served by endpoint)</label>
@@ -7603,10 +8076,23 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                 <div class="hint">Used in UI and when Output Subscription Prefix is set to Sub Link Name.</div>
             </div>
             <div class="field">
+                <label class="field-label" for="sln-spoof-select">Spoof Client User-Agent (for this link)</label>
+                <select id="sln-spoof-select"></select>
+                <input type="text" id="sln-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
+            </div>
+            <div class="field">
                 <label class="switch"><input type="checkbox" id="sln-dedupe" checked> <span>Remove Duplicate Servers from this Sub Link</span></label>
                 <div class="hint">Disable to keep duplicate servers from this specific source even when output dedupe is on.</div>
             </div>
             <div id="sln-userinfo-box" class="hint hidden" style="margin-bottom: 10px;"></div>
+            <div class="modal-section" style="margin-bottom: 10px;">
+                <div class="modal-section-title">Inspect &amp; Test Filtered Config Count</div>
+                <div class="input-group" style="margin-bottom: 8px;">
+                    <select id="sln-inspect-sub"></select>
+                    <button id="sln-inspect-btn" class="btn btn-sm btn-primary" type="button" onclick="inspectSublinkInModal()">Test Link</button>
+                </div>
+                <div id="sln-inspect-result" class="hint hidden" style="margin:0;"></div>
+            </div>
             <div class="field">
                 <label class="field-label">Subscription URL</label>
                 <div id="sln-url" class="confirm-target mono"></div>
@@ -8350,7 +8836,9 @@ function buildComparableSnapshot(baseObj, readFromDom = false) {
         subscriptions: src.subscriptions || [],
         geoProviders: src.geoProviders || [],
         sublinkNames: src.sublinkNames || {},
-        sublinkDedupe: src.sublinkDedupe || {}
+        sublinkDedupe: src.sublinkDedupe || {},
+        defaultSublinkSpoof: String(readFromDom ? readSpoofInputs('cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom') : (src.defaultSublinkSpoof || '')).trim(),
+        sublinkSpoof: src.sublinkSpoof || {}
     });
 }
 
@@ -8938,12 +9426,12 @@ function renderSubscriptions() {
         const card = document.createElement('div');
         card.className = 'sub-card' + (sub.enabled ? '' : ' disabled');
         const fullUrl = 'https://' + location.host + sub.path + (sub.name ? '#' + encodeURIComponent(sub.name) : '');
-        const coreBadge = sub.coreType === 'xray'
-            ? '<span class="badge badge-info">Xray</span>'
-            : '<span class="badge badge-primary">Sing-box</span>';
-        const fmtBadge = sub.outputFormat === 'base64'
-            ? '<span class="badge badge-neutral">Base64</span>'
-            : '<span class="badge badge-neutral">Plain</span>';
+        const coreBadge = sub.coreType === 'auto'
+            ? '<span class="badge badge-success">Auto (Client UA)</span>'
+            : (sub.coreType === 'xray' ? '<span class="badge badge-info">Xray</span>' : '<span class="badge badge-primary">Sing-box</span>');
+        const fmtBadge = sub.coreType === 'auto'
+            ? '<span class="badge badge-neutral">Adaptive</span>'
+            : (sub.outputFormat === 'base64' ? '<span class="badge badge-neutral">Base64</span>' : '<span class="badge badge-neutral">Plain</span>');
         const methodBadge = sub.fragmentMode === 'fnf'
             ? '<span class="badge badge-warning">F&amp;F (cs + fm)</span>'
             : '<span class="badge badge-neutral">' + (fragLabels[sub.fragmentMode] || 'None') + '</span>';
@@ -9153,6 +9641,70 @@ function extractHashTitle(urlStr) {
     } catch { return ''; }
 }
 
+const UA_SPOOF_OPTIONS = [
+    ['v2rayng', 'v2rayNG (v2rayNG/1.10.16)'],
+    ['v2rayn', 'v2rayN (v2rayN/7.12.0)'],
+    ['singbox', 'sing-box (sing-box/1.12.0)'],
+    ['sfa', 'SFA Official (SFA/1.12.0)'],
+    ['hiddify', 'HiddifyNext (HiddifyNext/2.5.7)'],
+    ['karing', 'Karing (Karing/1.2.0)'],
+    ['nekobox', 'NekoBox (NekoBox/Android/1.4.1)'],
+    ['throne', 'Throne (Throne/1.1.2)'],
+    ['happ', 'Happ (Happ/4.7.0)'],
+    ['streisand', 'Streisand (Streisand/1.10)'],
+    ['shadowrocket', 'Shadowrocket (Shadowrocket/2.2.65)'],
+    ['v2box', 'V2Box (V2Box/10.0)']
+];
+
+function populateSpoofSelect(selId, allowInherit) {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    sel.innerHTML = allowInherit
+        ? '<option value="">Inherit Global Spoof Setting</option><option value="__none__">No Spoof (Default Worker UA)</option>'
+        : '<option value="">Global Spoof: None (Default Worker UA)</option>';
+    UA_SPOOF_OPTIONS.forEach(([k, lbl]) => {
+        const o = document.createElement('option');
+        o.value = k; o.textContent = allowInherit ? lbl : ('Global Spoof: ' + lbl);
+        sel.appendChild(o);
+    });
+    const cust = document.createElement('option');
+    cust.value = '__custom__'; cust.textContent = allowInherit ? 'Custom User-Agent...' : 'Global Spoof: Custom...';
+    sel.appendChild(cust);
+}
+populateSpoofSelect('cfg-defaultSublinkSpoofSelect', false);
+populateSpoofSelect('sln-spoof-select', true);
+
+function loadSpoofInputs(selId, custId, rawVal) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    const v = cleanStr(rawVal);
+    if (!v || v === '__none__' || UA_SPOOF_OPTIONS.some(([k]) => k === v.toLowerCase())) {
+        sel.value = v.toLowerCase() || '';
+        cust.value = '';
+        cust.classList.add('hidden');
+    } else {
+        sel.value = '__custom__';
+        cust.value = v;
+        cust.classList.remove('hidden');
+    }
+}
+
+function readSpoofInputs(selId, custId) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    if (!sel) return '';
+    return sel.value === '__custom__' ? cust.value.trim() : sel.value;
+}
+
+[['cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', true], ['sln-spoof-select', 'sln-spoof-custom', false]].forEach(([sId, cId, isGlobal]) => {
+    const sel = document.getElementById(sId), cust = document.getElementById(cId);
+    sel.addEventListener('change', () => {
+        cust.classList.toggle('hidden', sel.value !== '__custom__');
+        if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+    });
+    cust.addEventListener('input', () => {
+        if (isGlobal) { state.defaultSublinkSpoof = readSpoofInputs(sId, cId); markDirty(true); }
+    });
+});
+
 let subMetaCache = {};
 
 function formatBytesShort(bytes) {
@@ -9257,7 +9809,7 @@ async function autoDetectSublinkNames(urls, showToast = false) {
             const res = await fetch(ADMIN_PATH + '/sublink-meta', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ urls: needFetch.slice(0, 10) })
+                body: JSON.stringify({ urls: needFetch.slice(0, 10), draftConfig: state })
             });
             if (res.ok) {
                 const data = await res.json();
@@ -9335,11 +9887,13 @@ function renderSourceList(containerId, items, kind) {
         } else if (kind === 'sublink' && val) {
             const slName = (state.sublinkNames || {})[val] || '';
             const noDedupe = state.sublinkDedupe?.[val] === false;
+            const spVal = (state.sublinkSpoof || {})[val];
+            const spoofBadge = spVal ? '<span class="badge badge-info" style="font-size:10px; padding:0 6px;">' + escapeHtml(spVal === '__none__' ? 'No Spoof' : ('UA: ' + spVal)) + '</span>' : '';
             const uiHtml = formatSubUserinfoBadges(subMetaCache[val]?.userinfo);
-            if (slName || noDedupe || uiHtml) {
+            if (slName || noDedupe || spoofBadge || uiHtml) {
                 meta = '<div class="item-meta" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">' +
                     (slName ? '<span style="color:var(--primary); font-weight:600; overflow:hidden; text-overflow:ellipsis;">' + escapeHtml(slName) + '</span>' : '') +
-                    uiHtml +
+                    uiHtml + spoofBadge +
                     (noDedupe ? '<span class="badge badge-warning" style="font-size:10px; padding:0 6px;">No-Dedupe</span>' : '') +
                 '</div>';
             }
@@ -9377,6 +9931,10 @@ function renderSourceList(containerId, items, kind) {
                     if (state.sublinkDedupe && prevVal in state.sublinkDedupe) {
                         if (nextVal) state.sublinkDedupe[nextVal] = state.sublinkDedupe[prevVal];
                         delete state.sublinkDedupe[prevVal];
+                    }
+                    if (state.sublinkSpoof && prevVal in state.sublinkSpoof) {
+                        if (nextVal) state.sublinkSpoof[nextVal] = state.sublinkSpoof[prevVal];
+                        delete state.sublinkSpoof[prevVal];
                     }
                 }
             }
@@ -9433,6 +9991,9 @@ window.deleteSourceItem = async (kind, idx) => {
     if (kind === 'sublink' && val && state.sublinkDedupe && (val in state.sublinkDedupe) && !arr.includes(val)) {
         delete state.sublinkDedupe[val];
     }
+    if (kind === 'sublink' && val && state.sublinkSpoof && (val in state.sublinkSpoof) && !arr.includes(val)) {
+        delete state.sublinkSpoof[val];
+    }
     markDirty(true);
     updateCounts();
     renderSources();
@@ -9448,6 +10009,18 @@ window.openSublinkNameModal = (idx) => {
     const inp = document.getElementById('sln-name');
     inp.value = (state.sublinkNames || {})[url] || '';
     document.getElementById('sln-dedupe').checked = state.sublinkDedupe?.[url] !== false;
+    loadSpoofInputs('sln-spoof-select', 'sln-spoof-custom', (state.sublinkSpoof || {})[url] || '');
+    const inspSel = document.getElementById('sln-inspect-sub');
+    inspSel.innerHTML = '<option value="">Filter: All Transports (WS / HTTPUpgrade / XHTTP / gRPC / TCP)</option>';
+    (state.subscriptions || []).forEach(s => {
+        const o = document.createElement('option');
+        o.value = s.id;
+        o.textContent = 'Profile: ' + s.name + ' (' + (s.domainsMode === 'direct' ? 'Direct' : 'Relay') + ')';
+        inspSel.appendChild(o);
+    });
+    const inspRes = document.getElementById('sln-inspect-result');
+    inspRes.classList.add('hidden');
+    inspRes.innerHTML = '';
     const uiBox = document.getElementById('sln-userinfo-box');
     const ui = subMetaCache[url]?.userinfo;
     if (ui) {
@@ -9475,7 +10048,7 @@ window.detectSublinkNameInModal = async () => {
     }
     await api.withBtn(document.getElementById('sln-detect-btn'), '...', async () => {
         try {
-            const data = await api.json('/sublink-meta', { urls: [url] });
+            const data = await api.json('/sublink-meta', { urls: [url], spoofUa: readSpoofInputs('sln-spoof-select', 'sln-spoof-custom') || null, draftConfig: state });
             if (data.meta?.[url]) { subMetaCache[url] = data.meta[url]; renderSources(); }
             const found = data.names?.[url] || '';
             if (found) { document.getElementById('sln-name').value = found; toast('Detected name: ' + found); }
@@ -9492,13 +10065,63 @@ window.saveSublinkNameModal = () => {
     const dedupeOn = document.getElementById('sln-dedupe').checked;
     if (!state.sublinkNames || typeof state.sublinkNames !== 'object') state.sublinkNames = {};
     if (!state.sublinkDedupe || typeof state.sublinkDedupe !== 'object') state.sublinkDedupe = {};
+    if (!state.sublinkSpoof || typeof state.sublinkSpoof !== 'object') state.sublinkSpoof = {};
+    const spoofUa = readSpoofInputs('sln-spoof-select', 'sln-spoof-custom');
     if (name) state.sublinkNames[url] = name;
     else delete state.sublinkNames[url];
     if (dedupeOn) delete state.sublinkDedupe[url];
     else state.sublinkDedupe[url] = false;
+    if (spoofUa) state.sublinkSpoof[url] = spoofUa;
+    else delete state.sublinkSpoof[url];
     markDirty(true);
     renderSources();
     closeModal('sublink-name-modal');
+};
+
+window.inspectSublinkInModal = async () => {
+    const url = (state.defaultSublink[editingSublinkNameIdx] || '').trim();
+    if (!url) return;
+    const out = document.getElementById('sln-inspect-result');
+    out.classList.remove('hidden');
+    out.textContent = 'Fetching & inspecting upstream subscription...';
+    await api.withBtn(document.getElementById('sln-inspect-btn'), 'Testing...', async () => {
+        try {
+            syncNetworkAndSettingsToState();
+            const r = await api.json('/sublink-inspect', {
+                url,
+                options: {
+                    subId: document.getElementById('sln-inspect-sub').value,
+                    allowedTransports: ['ws', 'httpupgrade', 'xhttp', 'grpc', 'tcp'],
+                    dedupe: document.getElementById('sln-dedupe').checked,
+                    spoofUa: readSpoofInputs('sln-spoof-select', 'sln-spoof-custom') || null
+                },
+                draftConfig: state
+            });
+            if (!r.ok) {
+                out.innerHTML = '<span class="badge badge-danger">HTTP ' + (r.status || 'Error') + ' (' + r.ms + ' ms)</span> <span>UA: ' + escapeHtml(r.ua || 'None') + '</span>';
+                return;
+            }
+            if (r.name && !document.getElementById('sln-name').value.trim()) document.getElementById('sln-name').value = r.name;
+            if (r.name || r.userinfo) { subMetaCache[url] = { name: r.name, userinfo: r.userinfo }; renderSources(); }
+            const fmtWarn = r.format === 'clash_yaml'
+                ? ' <span class="badge badge-warning">Clash YAML — Spoof v2rayNG or sing-box</span>'
+                : (r.format === 'html_blocked' ? ' <span class="badge badge-danger">HTML Page — Try Spoof UA</span>' : '');
+            const protos = Object.entries(r.protocols || {}).map(([k, v]) => k.toUpperCase() + ': ' + v).join(', ') || 'none';
+            const trs = Object.entries(r.transports || {}).map(([k, v]) => k.toUpperCase() + ': ' + v).join(', ') || 'none';
+            out.innerHTML =
+                '<div style="display:flex; gap:5px; flex-wrap:wrap; margin-bottom:4px;">' +
+                    '<span class="badge badge-success">HTTP ' + r.status + ' (' + r.ms + ' ms)</span>' +
+                    '<span class="badge badge-info">' + escapeHtml(r.format) + '</span>' +
+                    '<span class="badge badge-primary">Matched: ' + r.matchedCount + ' / ' + r.totalFound + ' (Unique: ' + r.uniqueCount + ')</span>' +
+                    (r.dupCount ? '<span class="badge badge-neutral">Dups: ' + r.dupCount + '</span>' : '') +
+                    (r.skippedCount ? '<span class="badge badge-warning">Skipped: ' + r.skippedCount + '</span>' : '') +
+                    fmtWarn +
+                '</div>' +
+                '<div class="mono" style="font-size:11px;">Filter: ' + escapeHtml(r.filterLabel) + ' · UA: ' + escapeHtml(r.ua || 'Default') + '<br>Protocols: ' + escapeHtml(protos) + ' · Transports: ' + escapeHtml(trs) + '</div>';
+        } catch (e) {
+            out.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(e.message);
+        }
+    });
 };
 
 document.getElementById('sln-name').addEventListener('keypress', e => {
@@ -10087,16 +10710,24 @@ function syncSubModalVisibility() {
 
     const coreSel = document.getElementById('sm-coreType');
     const lockHint = document.getElementById('sm-core-lock-hint');
+    const sbOption = coreSel.querySelector('option[value="singbox"]');
+    coreSel.disabled = false;
     if (method === 'fnf') {
-        coreSel.value = 'xray';
-        coreSel.disabled = true;
+        if (coreSel.value === 'singbox') coreSel.value = 'xray';
+        if (sbOption) sbOption.disabled = true;
         lockHint.classList.remove('hidden');
     } else {
-        coreSel.disabled = false;
+        if (sbOption) sbOption.disabled = false;
         lockHint.classList.add('hidden');
     }
 
-    document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value !== 'singbox');
+    const isAuto = coreSel.value === 'auto';
+    document.getElementById('sm-auto-opts-wrap').classList.toggle('hidden', !isAuto);
+    const sbFullWrap = document.getElementById('sm-sb-full-wrap');
+    sbFullWrap.classList.toggle('hidden', coreSel.value === 'xray');
+    sbFullWrap.classList.toggle('span-full', coreSel.value === 'singbox');
+    document.getElementById('sm-outputFormat').closest('.field').classList.toggle('hidden', isAuto);
+    document.getElementById('sm-ech-sb-wrap').classList.toggle('hidden', coreSel.value === 'xray');
     document.getElementById('sm-fpCustom').classList.toggle('hidden', document.getElementById('sm-fpMode').value !== 'custom');
     document.getElementById('sm-alpnCustom').classList.toggle('hidden', document.getElementById('sm-alpnMode').value !== 'custom');
     document.getElementById('sm-earlyDataLength').classList.toggle('hidden', document.getElementById('sm-earlyDataLengthMode').value !== 'custom');
@@ -10310,7 +10941,7 @@ const SUB_VAL_DEFAULTS = {
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
     headerKey: '', headerValue: '', ipPoolMode: 'global', domainsMode: 'global', portsMode: 'global',
     proxyAuthMode: 'inherit', proxyTokenId: '', profileWebPageUrl: '', supportUrl: '', subPrefixMode: 'index',
-    allowInsecure: 'true', headersMode: 'random'
+    allowInsecure: 'true', headersMode: 'random', autoFallback: 'xray_plain', autoDualCore: 'xray', singboxFullMode: 'auto'
 };
 const SUB_BOOL_MAP = [
     ['enabled', 'enabled'], ['includeCustom', 'includeCustomServers'], ['dedupeServers', 'dedupeServers'],
@@ -10401,7 +11032,7 @@ function collectSubFromModal() {
     if (!out.name) out.name = 'Untitled Subscription';
     if (!out.path.startsWith('/')) out.path = '/' + out.path;
     if (out.path.length > 1) out.path = out.path.replace(/\\/+$/, '');
-    if (out.fragmentMode === 'fnf') out.coreType = 'xray';
+    if (out.fragmentMode === 'fnf' && out.coreType !== 'auto') out.coreType = 'xray';
     if (!out.fragmentFallbackDelay) out.fragmentFallbackDelay = '450ms';
     SUB_BOOL_MAP.forEach(([domKey, prop]) => {
         out[prop] = document.getElementById('sm-' + domKey).checked;
@@ -10460,6 +11091,7 @@ function syncNetworkAndSettingsToState() {
     state.portListNoTLS = Array.from(document.querySelectorAll('#notls-ports-grid input:checked')).map(c => parseInt(c.value, 10));
     state.telegramAllowedChatIds = splitPoolEntries(document.getElementById('cfg-telegramAllowedChatIds').value);
     CFG_STR_FIELDS.forEach(([k, domId, def]) => { state[k] = document.getElementById(domId).value.trim() || def; });
+    state.defaultSublinkSpoof = readSpoofInputs('cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom');
     CFG_BOOL_FIELDS.forEach(([k, domId]) => { state[k] = document.getElementById(domId).checked; });
 
     renderIpPoolTextarea();
@@ -10468,25 +11100,31 @@ function syncNetworkAndSettingsToState() {
     ['cfg-domainsWorker', 'cfg-domainsPages'].forEach(refreshExpandedHeight);
 }
 
-async function runPreview(sub) {
+let pvTargetSub = null;
+document.getElementById('pv-sim-ua').addEventListener('change', () => {
+    if (pvTargetSub) runPreview(pvTargetSub, false);
+});
+
+async function runPreview(sub, open = true) {
+    pvTargetSub = sub;
     syncNetworkAndSettingsToState();
+    const isAuto = sub.coreType === 'auto';
+    document.getElementById('pv-ua-bar').classList.toggle('hidden', !isAuto);
     document.getElementById('pv-title').textContent = 'Preview: ' + sub.name + ' (' + sub.path + ')';
     document.getElementById('pv-meta').textContent = 'Generating live output...';
     document.getElementById('pv-output').value = '';
     document.getElementById('pv-decoded-wrap').classList.add('hidden');
-    openModal('preview-modal');
+    if (open) openModal('preview-modal');
 
     try {
-        const res = await fetch(ADMIN_PATH + '/preview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ subscription: sub, draftConfig: state })
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
-        document.getElementById('pv-meta').textContent = 'Generated ' + data.count + ' server node(s) · ' + (sub.coreType === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + sub.outputFormat;
+        const previewUa = isAuto ? document.getElementById('pv-sim-ua').value : '';
+        const data = await api.json('/preview', { subscription: sub, draftConfig: state, previewUa });
+        const effCore = data.effectiveCore || sub.coreType;
+        const effFmt = data.outputFormat || sub.outputFormat;
+        const extra = (data.isSingboxFull ? ' (Full Profile)' : '') + (data.clientLabel && isAuto ? (' · ' + data.clientLabel) : '');
+        document.getElementById('pv-meta').textContent = 'Generated ' + data.count + ' node(s) · ' + (effCore === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + effFmt + extra;
         document.getElementById('pv-output').value = data.output || '(empty output)';
-        if (sub.outputFormat === 'base64') {
+        if (effFmt === 'base64') {
             document.getElementById('pv-decoded').value = data.plainText || '';
             document.getElementById('pv-decoded-wrap').classList.remove('hidden');
         }
@@ -10506,6 +11144,7 @@ function renderNetworkAndSettings() {
     document.getElementById('cfg-alpnList').value = (state.alpnList || []).join('; ');
     document.getElementById('cfg-fpList').value = (state.fpList || []).join(', ');
     document.getElementById('cfg-telegramAllowedChatIds').value = (state.telegramAllowedChatIds || []).join(', ');
+    loadSpoofInputs('cfg-defaultSublinkSpoofSelect', 'cfg-defaultSublinkSpoofCustom', state.defaultSublinkSpoof || '');
     CFG_STR_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).value = state[k] || def; });
     CFG_BOOL_FIELDS.forEach(([k, domId, def]) => { document.getElementById(domId).checked = state[k] !== undefined ? !!state[k] : def; });
 

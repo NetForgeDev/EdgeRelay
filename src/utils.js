@@ -363,6 +363,63 @@ async function readSubMetaMap(env) {
     } catch { return {}; }
 }
 
+const UA_SPOOF_PRESETS = {
+    v2rayng: 'v2rayNG/1.10.16',
+    v2rayn: 'v2rayN/7.12.0',
+    singbox: 'sing-box/1.12.0',
+    sfa: 'SFA/1.12.0',
+    hiddify: 'HiddifyNext/2.5.7',
+    karing: 'Karing/1.2.0',
+    nekobox: 'NekoBox/Android/1.4.1',
+    throne: 'Throne/1.1.2',
+    happ: 'Happ/4.7.0',
+    streisand: 'Streisand/1.10',
+    shadowrocket: 'Shadowrocket/2.2.65',
+    v2box: 'V2Box/10.0'
+};
+
+function resolveSpoofUa(rawVal) {
+    const s = cleanStr(rawVal);
+    if (!s || s === '__none__') return '';
+    const key = s.startsWith('preset:') ? s.slice(7).toLowerCase() : s.toLowerCase();
+    return UA_SPOOF_PRESETS[key] || s;
+}
+
+function getSublinkEffectiveUa(urlStr, config, overrideUa = null) {
+    if (overrideUa !== null && overrideUa !== undefined) return resolveSpoofUa(overrideUa);
+    const map = config?.sublinkSpoof || {};
+    if (urlStr in map) {
+        const v = cleanStr(map[urlStr]);
+        return v === '__none__' ? '' : (v ? resolveSpoofUa(v) : resolveSpoofUa(config?.defaultSublinkSpoof));
+    }
+    return resolveSpoofUa(config?.defaultSublinkSpoof);
+}
+
+function buildSubCacheKey(urlStr, ua = '') {
+    return `sub_cache:${Base64.encode(ua ? `${urlStr}|${ua}` : urlStr)}`;
+}
+
+async function fetchSublinkRaw(urlStr, config, overrideUa = null, bypassCache = false, env = null, ctx = null, timeoutMs = 3000) {
+    const cleanUrl = cleanStr(urlStr);
+    const ua = getSublinkEffectiveUa(cleanUrl, config, overrideUa);
+    const cacheKey = buildSubCacheKey(cleanUrl, ua);
+    if (!bypassCache && env?.KV) {
+        try {
+            const cached = await env.KV.get(cacheKey);
+            if (cached) return { ok: true, status: 200, text: cached, headers: null, ua, cached: true, ms: 0 };
+        } catch {}
+    }
+    const headers = ua ? { 'User-Agent': ua } : {};
+    const started = Date.now();
+    const resp = await fetchWithTimeout(cleanUrl, timeoutMs, ua ? { headers } : {});
+    const text = await resp.text().catch(() => '');
+    const ms = Date.now() - started;
+    if (resp.ok && text && env?.KV && ctx) {
+        ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
+    }
+    return { ok: resp.ok, status: resp.status, text, headers: resp.headers, ua, cached: false, ms };
+}
+
 async function saveSubMetaEntries(env, updates) {
     if (!env?.KV || !updates || !Object.keys(updates).length) return;
     const now = Date.now();
@@ -376,22 +433,17 @@ async function saveSubMetaEntries(env, updates) {
     await env.KV.put('sub_meta_map', JSON.stringify(Object.fromEntries(entries.slice(0, 100))));
 }
 
-async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true) {
+async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true, config = null, overrideUa = null) {
     const cleanUrl = cleanStr(urlStr);
     if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return { name: '', userinfo: null };
     const hashName = extractSubTitleFromHeaders(cleanUrl, null);
     if (hashName && !fetchUserinfo) return { name: hashName, userinfo: null };
     try {
-        const resp = await fetchWithTimeout(cleanUrl, 3000);
-        if (!resp.ok) return { name: hashName, userinfo: null };
-        const name = hashName || extractSubTitleFromHeaders(cleanUrl, resp.headers);
-        const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
-        if (env?.KV && ctx) {
-            const cacheKey = `sub_cache:${Base64.encode(cleanUrl)}`;
-            const body = await resp.text().catch(() => '');
-            if (body) ctx.waitUntil(env.KV.put(cacheKey, body, { expirationTtl: 900 }));
-            if (userinfo || name) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
-        }
+        const res = await fetchSublinkRaw(cleanUrl, config, overrideUa, true, env, ctx, 3000);
+        if (!res.ok) return { name: hashName, userinfo: null };
+        const name = hashName || extractSubTitleFromHeaders(cleanUrl, res.headers);
+        const userinfo = parseSubscriptionUserinfo(res.headers?.get('subscription-userinfo'));
+        if (env?.KV && ctx && (userinfo || name)) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
         return { name, userinfo };
     } catch { return { name: hashName, userinfo: null }; }
 }

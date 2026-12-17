@@ -473,20 +473,104 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     return variants;
 }
 
-function formatVariantsOutput(allVariants, sub) {
-    const isSingbox = sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf';
+function detectClientTarget(request, sub, overrideUa = '') {
+    const url = new URL(request.url);
+    const qTarget = cleanStr(url.searchParams.get('target')).toLowerCase();
+    const isFnf = sub.fragmentMode === 'fnf';
+
+    const make = (effectiveCore, isSingboxFull = false, forceFormat = null, clientLabel = '', forceFnf = false) => ({
+        effectiveCore,
+        isSingboxFull: effectiveCore === 'singbox' ? isSingboxFull : false,
+        forceFormat,
+        forceFnf,
+        clientLabel
+    });
+
+    if (qTarget === 'singbox-full' || qTarget === 'sfa' || qTarget === 'sfi' || qTarget === 'sfm') return make('singbox', true, 'plain', 'Query: singbox-full');
+    if (qTarget === 'singbox' || qTarget === 'sb') return make('singbox', sub.singboxFullMode === 'always', 'plain', 'Query: singbox');
+    if (qTarget === 'xray' || qTarget === 'v2ray' || qTarget === 'uri') return make('xray', false, null, 'Query: xray');
+    if (qTarget === 'fnf') return make('xray', false, 'plain', 'Query: fnf', true);
+    if (qTarget === 'base64' || qTarget === 'b64') return make('xray', false, 'base64', 'Query: base64');
+
+    if (sub.coreType !== 'auto') {
+        const core = (isFnf || sub.coreType === 'xray') ? 'xray' : 'singbox';
+        const fmt = qTarget === 'plain' ? 'plain' : null;
+        return make(core, core === 'singbox' && sub.singboxFullMode === 'always', fmt, core);
+    }
+
+    const ua = cleanStr(overrideUa || request.headers.get('User-Agent')).toLowerCase();
+    const fmt = qTarget === 'plain' ? 'plain' : null;
+    if (ua.includes('hiddify')) return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Hiddify');
+    if (ua.includes('karing')) return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Karing');
+    if (/\b(sfa|sfi|sfm|sft)\b|sing-box/.test(ua)) return make('singbox', sub.singboxFullMode !== 'never', fmt || 'plain', 'Sing-box Official');
+    if (/nekobox|nekoray|husi|exclave|singbox/.test(ua)) return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Sing-box Client');
+    if (/v2rayn|throne/.test(ua)) {
+        const dual = (!isFnf && sub.autoDualCore === 'singbox') ? 'singbox' : 'xray';
+        return make(dual, dual === 'singbox' && sub.singboxFullMode === 'always', dual === 'singbox' ? (fmt || 'plain') : fmt, 'Dual-Core (v2rayN/Throne)');
+    }
+    if (/v2rayng|pattng|pattn|mahsang|nikang|happ|streisand|shadowrocket|v2box|v2raytun|foxray|fairvpn|passwall|v2ray|xray/.test(ua)) {
+        return make('xray', false, fmt, 'Xray / URI Client');
+    }
+    if (sub.autoFallback === 'singbox') return make('singbox', sub.singboxFullMode === 'always', fmt || 'plain', 'Fallback (Sing-box)');
+    if (sub.autoFallback === 'xray_base64') return make('xray', false, fmt || 'base64', 'Fallback (Xray Base64)');
+    return make('xray', false, fmt || 'plain', 'Fallback (Xray Plain)');
+}
+
+function wrapSingboxFullProfile(nodeOutbounds, dnsBlock, sub) {
+    const legacy = sub.echSingboxMode === 'legacy';
+    const tags = nodeOutbounds.map(o => o.tag);
+    const hasEchDns = !!dnsBlock?.servers?.some(s => s.tag === 'ech-dns');
+    const servers = [...(dnsBlock?.servers || [])];
+    const hasTag = (t) => servers.some(s => s.tag === t);
+    if (!hasTag('remote')) {
+        servers.push(legacy
+            ? { tag: 'remote', address: 'https://1.1.1.1/dns-query', detour: 'proxy' }
+            : { type: 'https', tag: 'remote', server: '1.1.1.1', path: '/dns-query', detour: 'proxy', domain_resolver: 'local' });
+    }
+    if (!hasTag('local')) {
+        servers.push(legacy ? { tag: 'local', address: 'local', detour: 'direct' } : { type: 'local', tag: 'local' });
+    }
+    const outbounds = [
+        { type: 'selector', tag: 'proxy', outbounds: tags.length ? ['auto', ...tags, 'direct'] : ['direct'], default: tags.length ? 'auto' : 'direct' },
+        ...(tags.length ? [{ type: 'urltest', tag: 'auto', outbounds: tags, url: 'https://www.gstatic.com/generate_204', interval: '5m' }] : []),
+        ...nodeOutbounds,
+        { type: 'direct', tag: 'direct' }
+    ];
+    const route = legacy
+        ? { rules: [{ protocol: 'dns', outbound: 'dns-out' }, { ip_is_private: true, outbound: 'direct' }], final: 'proxy', auto_detect_interface: true }
+        : { rules: [{ action: 'sniff' }, { protocol: 'dns', action: 'hijack-dns' }, { ip_is_private: true, outbound: 'direct' }], final: 'proxy', auto_detect_interface: true, default_domain_resolver: 'local' };
+    if (legacy) outbounds.push({ type: 'dns', tag: 'dns-out' });
+    return {
+        log: { level: 'warn' },
+        dns: { servers, final: hasEchDns ? 'ech-dns' : 'remote' },
+        inbounds: [{ type: 'tun', tag: 'tun-in', address: ['172.18.0.1/30', 'fdfe:dcba:9876::1/126'], auto_route: true, strict_route: true }],
+        outbounds,
+        route
+    };
+}
+
+function formatVariantsOutput(allVariants, sub, targetInfo = null) {
+    const isSingbox = targetInfo
+        ? targetInfo.effectiveCore === 'singbox'
+        : (sub.coreType === 'singbox' && sub.fragmentMode !== 'fnf');
+    const isFull = !!targetInfo?.isSingboxFull;
+    const outFmt = targetInfo?.forceFormat || sub.outputFormat;
     let plainText = '', contentType = 'text/plain; charset=utf-8', hasDnsBlock = false;
     if (isSingbox) {
         const dnsBlock = buildSingboxDnsBlock(sub.echDns, sub.echSingboxMode);
         hasDnsBlock = !!(dnsBlock && allVariants.some(v => v.tlsEnabled && (v.echDomain || v.echDns)));
-        const outbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
-        outbounds.push({ type: 'direct', tag: 'direct' });
-        plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
-        if (sub.outputFormat === 'plain') contentType = 'application/json; charset=utf-8';
+        const nodeOutbounds = allVariants.map(v => toSingboxOutbound(v, hasDnsBlock));
+        if (isFull) {
+            plainText = JSON.stringify(wrapSingboxFullProfile(nodeOutbounds, hasDnsBlock ? dnsBlock : null, sub), null, 2);
+        } else {
+            const outbounds = [...nodeOutbounds, { type: 'direct', tag: 'direct' }];
+            plainText = JSON.stringify(hasDnsBlock ? { dns: dnsBlock, outbounds } : { outbounds }, null, 2);
+        }
+        if (outFmt === 'plain') contentType = 'application/json; charset=utf-8';
     } else {
         plainText = allVariants.map(toStandardUri).join('\n');
     }
-    return { isSingbox, hasDnsBlock, plainText, contentType };
+    return { isSingbox, hasDnsBlock, plainText, contentType, outputFormat: outFmt };
 }
 
 function resolveSubResources(config, sub) {
@@ -509,12 +593,21 @@ function makeServerDupKey(parsed, type) {
     return `${type}|${tr}|${uuid}|${addr}|${port}|${path}|${!!parsed.tls}`.toLowerCase();
 }
 
-async function buildSubscriptionContent(request, env, ctx, config, sub) {
+async function buildSubscriptionContent(request, env, ctx, config, sub, previewUa = '') {
+    const targetInfo = detectClientTarget(request, sub, previewUa);
+    const effSub = (targetInfo.effectiveCore === 'singbox' && sub.fragmentMode === 'fnf')
+        ? { ...sub, coreType: 'singbox', fragmentMode: 'tls_fragment' }
+        : (targetInfo.forceFnf ? { ...sub, coreType: 'xray', fragmentMode: 'fnf' } : { ...sub, coreType: targetInfo.effectiveCore || sub.coreType });
+
     const allVariants = [];
     const url = new URL(request.url);
     const customSublink = url.searchParams.get('sublink');
-    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, sub);
-    const effTransports = sub.domainsMode === 'direct' ? normalizeTransports(sub.allowedTransports) : ['ws'];
+    const { ipv4List, ipv6List, domainList, fnfCsValue, fnfFmValue } = resolveSubResources(config, effSub);
+    let effTransports = effSub.domainsMode === 'direct' ? normalizeTransports(effSub.allowedTransports) : ['ws'];
+    if (targetInfo.effectiveCore === 'singbox') {
+        const sbSupported = effTransports.filter(tr => tr !== 'xhttp');
+        effTransports = sbSupported.length ? sbSupported : ['ws'];
+    }
     const effTrSet = new Set(effTransports);
 
     if (sub.includeCustomServers && config.customServers?.length) {
@@ -541,7 +634,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
                 if (type === 'vmess') parsed.ps = `📝 [${counter}] ${parsed.ps}`;
                 else parsed.name = `📝 [${counter}] ${parsed.name || parsed.password}`;
 
-                const variants = await generateServerVariants(parsed, type, sub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
+                const variants = await generateServerVariants(parsed, type, effSub, ipv4List, ipv6List, domainList, config, '', url.hostname, fnfCsValue, fnfFmValue);
                 if (variants.length) { allVariants.push(...variants); counter++; }
             } catch (e) { console.error('Error processing custom server:', e); }
         }
@@ -555,21 +648,15 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
         if (customSublink) sublinksToFetch.push(customSublink);
 
         const fetchedResults = await Promise.all(sublinksToFetch.map(async (subLink) => {
-            const cacheKey = `sub_cache:${Base64.encode(subLink)}`;
             try {
-                const cachedData = await env.KV.get(cacheKey);
-                if (cachedData) return { subLink, text: cachedData };
-            } catch {}
-
-            try {
-                const resp = await fetchWithTimeout(subLink, 2500);
-                if (!resp.ok) return null;
-                const userinfo = parseSubscriptionUserinfo(resp.headers.get('subscription-userinfo'));
-                const detectedName = extractSubTitleFromHeaders(subLink, resp.headers);
-                const text = await resp.text();
-                ctx.waitUntil(env.KV.put(cacheKey, text, { expirationTtl: 900 }));
-                if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
-                return { subLink, text };
+                const res = await fetchSublinkRaw(subLink, config, null, false, env, ctx, 2500);
+                if (!res.ok) return null;
+                if (res.headers) {
+                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
+                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
+                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
+                }
+                return { subLink, text: res.text };
             } catch { return null; }
         }));
 
@@ -597,7 +684,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
 
                     const prefix = `🔗 [${subTag}/${serverCounter}]`;
                     const baseName = type === 'vmess' ? parsed.ps : (parsed.name || parsed.password);
-                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, sub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
+                    const variants = await generateServerVariants({ ...parsed, ps: baseName, name: baseName }, type, effSub, ipv4List, ipv6List, domainList, config, prefix, url.hostname, fnfCsValue, fnfFmValue);
                     if (variants.length) { allVariants.push(...variants); serverCounter++; }
                 } catch (e) { console.error('Error processing config item:', e); }
             }
@@ -605,14 +692,17 @@ async function buildSubscriptionContent(request, env, ctx, config, sub) {
         }
     }
 
-    const { plainText, contentType } = formatVariantsOutput(allVariants, sub);
-
-    const output = sub.outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
+    const { plainText, contentType, outputFormat, isSingbox } = formatVariantsOutput(allVariants, effSub, targetInfo);
+    const output = outputFormat === 'base64' ? Base64.encode(plainText) : plainText;
     return {
         output,
         plainText,
         count: allVariants.length,
-        contentType: sub.outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
+        effectiveCore: isSingbox ? 'singbox' : 'xray',
+        outputFormat,
+        isSingboxFull: targetInfo.isSingboxFull,
+        clientLabel: targetInfo.clientLabel,
+        contentType: outputFormat === 'base64' ? 'text/plain; charset=utf-8' : contentType
     };
 }
 
@@ -642,6 +732,7 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
     const asciiName = profileName.replace(/[^\x20-\x7E]/g, '').replace(/["\\/:*?<>|]+/g, '').trim()
         || (sub.path || '').replace(/^\/+/, '').replace(/[^\x20-\x7E]/g, '')
         || 'subscription';
+    if (sub.coreType === 'auto') headers['Vary'] = 'User-Agent';
     return new Response(output, {
         headers: {
             ...headers,
@@ -650,6 +741,89 @@ async function handleSubscriptionRequest(request, env, ctx, config, sub) {
             'Content-Disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(profileName)}`
         }
     });
+}
+
+function detectRawPayloadFormat(rawText) {
+    let text = String(rawText || '').trim();
+    if (!text) return 'empty';
+    if (/^\s*(<!doctype|<html)/i.test(text)) return 'html_blocked';
+    if (/^\s*(proxies|proxy-groups|port|mixed-port|rules)\s*:/m.test(text) && !text.includes('://')) return 'clash_yaml';
+    let wasB64 = false;
+    if (/^[A-Za-z0-9+/\-_=\s]+$/.test(text) && !text.includes('://') && !text.startsWith('{') && !text.startsWith('[')) {
+        try {
+            const dec = Base64.decode(text);
+            if (dec.includes('://') || dec.startsWith('{') || dec.startsWith('[')) { text = dec.trim(); wasB64 = true; }
+        } catch {}
+    }
+    if (text.startsWith('{') || text.startsWith('[')) {
+        try {
+            const j = JSON.parse(text);
+            const arr = Array.isArray(j) ? j : (Array.isArray(j?.outbounds) ? j.outbounds : [j]);
+            if (arr.some(o => o?.type)) return 'singbox_json';
+            if (arr.some(o => o?.protocol)) return 'xray_json';
+            return 'json_other';
+        } catch {}
+    }
+    if (/(vmess|vless|trojan):\/\//i.test(text)) return wasB64 ? 'base64_uris' : 'raw_uris';
+    return 'unknown';
+}
+
+async function inspectSubLink(urlStr, opts, env, ctx, config) {
+    const cleanUrl = cleanStr(urlStr);
+    const subProfile = opts?.subId ? (config.subscriptions || []).find(s => s.id === opts.subId) : null;
+    const allowedTransports = subProfile
+        ? (subProfile.domainsMode === 'direct' ? normalizeTransports(subProfile.allowedTransports) : ['ws'])
+        : normalizeTransports(opts?.allowedTransports || ['ws']);
+    const dedupeOn = subProfile
+        ? (subProfile.dedupeServers !== false && config.sublinkDedupe?.[cleanUrl] !== false)
+        : (opts?.dedupe !== false);
+    const overrideUa = opts?.spoofUa !== undefined ? opts.spoofUa : null;
+
+    const res = await fetchSublinkRaw(cleanUrl, config, overrideUa, true, env, ctx, 4000);
+    const name = extractSubTitleFromHeaders(cleanUrl, res.headers) || cleanStr(config.sublinkNames?.[cleanUrl]);
+    const userinfo = parseSubscriptionUserinfo(res.headers?.get('subscription-userinfo'));
+    if (res.ok && (name || userinfo)) ctx.waitUntil(saveSubMetaEntries(env, { [cleanUrl]: { name, userinfo } }));
+
+    if (!res.ok) {
+        return { ok: false, status: res.status, ms: res.ms, ua: res.ua, format: 'http_error', name, userinfo, totalFound: 0, matchedCount: 0, uniqueCount: 0, dupCount: 0, skippedCount: 0 };
+    }
+
+    const format = detectRawPayloadFormat(res.text);
+    const stats = { reality: 0, transport: 0, protocol: 0, invalid: 0, skipTransports: {} };
+    const parsed = parseConfigSource(res.text, 0, allowedTransports, stats);
+    const totalFound = parsed.tunnelable.length + parsed.skippedCount;
+    const seen = new Set();
+    const protocols = {}, transports = {};
+    let dupCount = 0;
+
+    for (const item of parsed.tunnelable) {
+        const key = makeServerDupKey(item.parsed, item.type);
+        if (dedupeOn && seen.has(key)) { dupCount++; continue; }
+        seen.add(key);
+        protocols[item.type] = (protocols[item.type] || 0) + 1;
+        const tr = item.parsed.transport || 'ws';
+        transports[tr] = (transports[tr] || 0) + 1;
+    }
+
+    return {
+        ok: true,
+        status: res.status,
+        ms: res.ms,
+        ua: res.ua,
+        format,
+        name,
+        userinfo,
+        allowedTransports,
+        filterLabel: subProfile ? `${subProfile.name} (${subProfile.domainsMode === 'direct' ? 'Direct' : 'Relay'})` : allowedTransports.map(x => x.toUpperCase()).join(', '),
+        totalFound,
+        matchedCount: parsed.tunnelable.length,
+        uniqueCount: parsed.tunnelable.length - dupCount,
+        dupCount,
+        skippedCount: parsed.skippedCount,
+        skipped: stats,
+        protocols,
+        transports
+    };
 }
 
 async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlHostname) {
