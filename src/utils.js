@@ -433,6 +433,13 @@ async function saveSubMetaEntries(env, updates) {
     await env.KV.put('sub_meta_map', JSON.stringify(Object.fromEntries(entries.slice(0, 100))));
 }
 
+function persistSublinkMeta(res, urlStr, env, ctx) {
+    if (!res?.headers || !env?.KV || !ctx) return;
+    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
+    const detectedName = extractSubTitleFromHeaders(urlStr, res.headers);
+    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [urlStr]: { name: detectedName, userinfo } }));
+}
+
 async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true, config = null, overrideUa = null) {
     const cleanUrl = cleanStr(urlStr);
     if (!/^https?:\/\/\S+$/i.test(cleanUrl)) return { name: '', userinfo: null };

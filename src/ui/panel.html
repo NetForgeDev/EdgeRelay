@@ -470,12 +470,12 @@
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
                     </div>
-                    <div class="source-search-wrap" style="display:flex; gap:8px; flex-wrap:wrap;">
-                        <input type="search" id="search-sub-links" style="flex:1 1 180px;" placeholder="Search sub links (name or URL)...">
-                        <div class="input-group" style="flex:1 1 200px;">
-                            <select id="cfg-defaultSublinkSpoofSelect" title="Global Spoof User-Agent for upstream sub links"></select>
-                            <input type="text" id="cfg-defaultSublinkSpoofCustom" class="mono hidden" placeholder="Custom User-Agent...">
+                    <div class="source-search-wrap" style="display:flex; flex-direction:column; gap:8px;">
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <input type="search" id="search-sub-links" style="flex:1 1 180px;" placeholder="Search sub links (name or URL)...">
+                            <select id="cfg-defaultSublinkSpoofSelect" style="flex:1 1 210px; width:auto;" title="Global Spoof User-Agent for upstream sub links"></select>
                         </div>
+                        <input type="text" id="cfg-defaultSublinkSpoofCustom" class="mono hidden" placeholder="Custom User-Agent (e.g. v2rayNG/1.10.16)...">
                     </div>
                     <div id="sub-links-list" class="list-stack"></div>
                 </div>

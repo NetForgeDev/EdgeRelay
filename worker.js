@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.9.0';
+const APP_VERSION = 'v3.9.1';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -988,6 +988,13 @@ async function saveSubMetaEntries(env, updates) {
     const entries = Object.entries(map).filter(([, v]) => v && (now - (v.ts || 0) < TTL));
     entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
     await env.KV.put('sub_meta_map', JSON.stringify(Object.fromEntries(entries.slice(0, 100))));
+}
+
+function persistSublinkMeta(res, urlStr, env, ctx) {
+    if (!res?.headers || !env?.KV || !ctx) return;
+    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
+    const detectedName = extractSubTitleFromHeaders(urlStr, res.headers);
+    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [urlStr]: { name: detectedName, userinfo } }));
 }
 
 async function detectSubLinkMeta(urlStr, env = null, ctx = null, fetchUserinfo = true, config = null, overrideUa = null) {
@@ -2382,11 +2389,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub, previewU
             try {
                 const res = await fetchSublinkRaw(subLink, config, null, false, env, ctx, 2500);
                 if (!res.ok) return null;
-                if (res.headers) {
-                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
-                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
-                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
-                }
+                persistSublinkMeta(res, subLink, env, ctx);
                 return { subLink, text: res.text };
             } catch { return null; }
         }));
@@ -2573,11 +2576,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
             try {
                 const res = await fetchSublinkRaw(subLink, config, overrideSpoof, false, env, ctx, 2500);
                 if (!res.ok) return null;
-                if (res.headers) {
-                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
-                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
-                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
-                }
+                persistSublinkMeta(res, subLink, env, ctx);
                 return res.text;
             } catch { return null; }
         }));
@@ -6416,15 +6415,15 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator { cursor: pointe
 .preset-item { border: 1px solid var(--border); background: var(--surface-alt); border-radius: 11px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .preset-code { font-size: 11.5px; color: var(--text-muted); background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; max-height: 76px; overflow: hidden; overflow-wrap: anywhere; word-break: break-all; }
 
-.toast-container { position: fixed; top: 16px; right: 16px; z-index: 200; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
-.toast { padding: 11px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; box-shadow: var(--shadow-lg); border: 1px solid transparent; animation: slideIn 0.2s ease; }
+.toast-container { position: fixed; bottom: 20px; right: 20px; z-index: 200; display: flex; flex-direction: column; gap: 8px; max-width: 360px; pointer-events: none; }
+.toast { padding: 11px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; box-shadow: var(--shadow-lg); border: 1px solid transparent; animation: slideIn 0.2s ease; pointer-events: auto; }
 .toast-success { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
 .toast-error { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
 .toast-info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
 html.dark .toast-success { background: #064e3b; color: #a7f3d0; border-color: #047857; }
 html.dark .toast-error { background: #7f1d1d; color: #fecaca; border-color: #b91c1c; }
 html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4ed8; }
-@keyframes slideIn { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes slideIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
 
 .empty-state { text-align: center; padding: 36px 20px; border: 1px dashed var(--border); border-radius: var(--radius); color: var(--text-muted); font-size: 13.5px; }
 .input-group { display: flex; gap: 8px; align-items: center; min-width: 0; }
@@ -6487,6 +6486,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     .bottom-nav { display: grid; }
     .header-inner { padding: 10px 18px; }
     .main-container { padding: 20px 18px calc(112px + env(safe-area-inset-bottom, 0px)); }
+    .toast-container { bottom: calc(82px + env(safe-area-inset-bottom, 0px)); right: 16px; }
 }
 
 @media (max-width: 760px) {
@@ -6531,7 +6531,7 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     .modal-body, #sub-modal .modal-body { padding: 14px 16px; }
     .modal-footer { padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
     .modal-section { padding: 12px; }
-    .toast-container { top: calc(12px + env(safe-area-inset-top, 0px)); left: 12px; right: 12px; max-width: none; }
+    .toast-container { top: calc(64px + env(safe-area-inset-top, 0px)); bottom: auto; left: 12px; right: 12px; max-width: none; }
     .item-row { flex-wrap: wrap; gap: 6px; padding: 10px; }
     .item-row .item-num { min-width: 18px; text-align: left; }
     .item-row .item-body { flex: 1 1 calc(100% - 28px); min-width: 0; }
@@ -7001,12 +7001,12 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <button class="btn btn-primary btn-sm" type="button" onclick="addSourceItem('sublink')">+ Add</button>
                         </div>
                     </div>
-                    <div class="source-search-wrap" style="display:flex; gap:8px; flex-wrap:wrap;">
-                        <input type="search" id="search-sub-links" style="flex:1 1 180px;" placeholder="Search sub links (name or URL)...">
-                        <div class="input-group" style="flex:1 1 200px;">
-                            <select id="cfg-defaultSublinkSpoofSelect" title="Global Spoof User-Agent for upstream sub links"></select>
-                            <input type="text" id="cfg-defaultSublinkSpoofCustom" class="mono hidden" placeholder="Custom User-Agent...">
+                    <div class="source-search-wrap" style="display:flex; flex-direction:column; gap:8px;">
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <input type="search" id="search-sub-links" style="flex:1 1 180px;" placeholder="Search sub links (name or URL)...">
+                            <select id="cfg-defaultSublinkSpoofSelect" style="flex:1 1 210px; width:auto;" title="Global Spoof User-Agent for upstream sub links"></select>
                         </div>
+                        <input type="text" id="cfg-defaultSublinkSpoofCustom" class="mono hidden" placeholder="Custom User-Agent (e.g. v2rayNG/1.10.16)...">
                     </div>
                     <div id="sub-links-list" class="list-stack"></div>
                 </div>
@@ -8819,13 +8819,7 @@ async function hydrateCustomServerGeoFromCache() {
     }).filter(Boolean))];
     if (!hosts.length) return;
     try {
-        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts, cacheOnly: true })
-        });
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await api.json('/geo-lookup', { hosts, cacheOnly: true });
         mergeGeoCache(data.results);
         renderSources();
     } catch {}
@@ -9788,13 +9782,7 @@ async function hydrateSubMetaFromCache() {
     const urls = [...new Set((state?.defaultSublink || []).map(x => (x || '').trim()).filter(u => /^https?:\\/\\/\\S+$/i.test(u)))];
     if (!urls.length) return;
     try {
-        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ urls, cacheOnly: true })
-        });
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await api.json('/sublink-meta', { urls, cacheOnly: true });
         Object.assign(subMetaCache, data.meta || {});
         if (Object.keys(data.meta || {}).length) renderSources();
     } catch {}
@@ -9810,13 +9798,8 @@ window.refreshAllSublinkMeta = async () => {
     try {
         for (let i = 0; i < urls.length; i += 8) {
             btn.textContent = Math.min(i + 8, urls.length) + '/' + urls.length + '...';
-            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ urls: urls.slice(i, i + 8) })
-            });
-            if (!res.ok) continue;
-            const data = await res.json();
+            const data = await api.json('/sublink-meta', { urls: urls.slice(i, i + 8), draftConfig: state }).catch(() => null);
+            if (!data) continue;
             Object.entries(data.meta || {}).forEach(([u, rec]) => {
                 subMetaCache[u] = rec;
                 if (rec?.userinfo) foundInfo++;
@@ -9857,13 +9840,8 @@ async function autoDetectSublinkNames(urls, showToast = false) {
     }
     if (needFetch.length) {
         try {
-            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ urls: needFetch.slice(0, 10), draftConfig: state })
-            });
-            if (res.ok) {
-                const data = await res.json();
+            const data = await api.json('/sublink-meta', { urls: needFetch.slice(0, 10), draftConfig: state });
+            if (data) {
                 Object.assign(subMetaCache, data.meta || {});
                 Object.entries(data.names || {}).forEach(([u, name]) => {
                     if (name && !state.sublinkNames[u] && (state.defaultSublink || []).includes(u)) {
@@ -9881,6 +9859,8 @@ async function autoDetectSublinkNames(urls, showToast = false) {
         if (showToast) toast('Auto-detected name for ' + detected + ' subscription link(s)', 'info');
     }
 }
+
+const SUBLINK_META_MAPS = ['sublinkNames', 'sublinkDedupe', 'sublinkSpoof'];
 
 function renderSourceList(containerId, items, kind) {
     const el = document.getElementById(containerId);
@@ -9975,18 +9955,13 @@ function renderSourceList(containerId, items, kind) {
                 const prevVal = state.defaultSublink[idx];
                 state.defaultSublink[idx] = nextVal;
                 if (prevVal && prevVal !== nextVal) {
-                    if (state.sublinkNames?.[prevVal]) {
-                        if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
-                        delete state.sublinkNames[prevVal];
-                    }
-                    if (state.sublinkDedupe && prevVal in state.sublinkDedupe) {
-                        if (nextVal) state.sublinkDedupe[nextVal] = state.sublinkDedupe[prevVal];
-                        delete state.sublinkDedupe[prevVal];
-                    }
-                    if (state.sublinkSpoof && prevVal in state.sublinkSpoof) {
-                        if (nextVal) state.sublinkSpoof[nextVal] = state.sublinkSpoof[prevVal];
-                        delete state.sublinkSpoof[prevVal];
-                    }
+                    SUBLINK_META_MAPS.forEach(mKey => {
+                        const map = state[mKey];
+                        if (map && prevVal in map) {
+                            if (nextVal) map[nextVal] = map[prevVal];
+                            delete map[prevVal];
+                        }
+                    });
                 }
             }
             markDirty(true);
@@ -10036,14 +10011,8 @@ window.deleteSourceItem = async (kind, idx) => {
         if (!ok) return;
     }
     arr.splice(idx, 1);
-    if (kind === 'sublink' && val && state.sublinkNames?.[val] && !arr.includes(val)) {
-        delete state.sublinkNames[val];
-    }
-    if (kind === 'sublink' && val && state.sublinkDedupe && (val in state.sublinkDedupe) && !arr.includes(val)) {
-        delete state.sublinkDedupe[val];
-    }
-    if (kind === 'sublink' && val && state.sublinkSpoof && (val in state.sublinkSpoof) && !arr.includes(val)) {
-        delete state.sublinkSpoof[val];
+    if (kind === 'sublink' && val && !arr.includes(val)) {
+        SUBLINK_META_MAPS.forEach(mKey => { if (state[mKey] && val in state[mKey]) delete state[mKey][val]; });
     }
     markDirty(true);
     updateCounts();
@@ -10404,13 +10373,7 @@ window.inspectCustomServerGeo = async (idx, btn) => {
     const prevHtml = btn.innerHTML;
     btn.disabled = true; btn.textContent = '...';
     try {
-        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts: [p.address], draftProviders: state?.geoProviders })
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
+        const data = await api.json('/geo-lookup', { hosts: [p.address], draftProviders: state?.geoProviders });
         mergeGeoCache(data.results);
         renderSources();
         const geo = data.results?.[p.address.replace(/[\\[\\]]/g, '')] || null;
@@ -10458,13 +10421,7 @@ window.autoFlagAllCustomServers = async () => {
     try {
         for (let i = 0; i < uniqueHosts.length; i += 15) {
             btn.textContent = 'Flagging ' + Math.min(i + 15, uniqueHosts.length) + '/' + uniqueHosts.length + '...';
-            const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ hosts: uniqueHosts.slice(i, i + 15), draftProviders: state?.geoProviders })
-            });
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            const data = await res.json();
+            const data = await api.json('/geo-lookup', { hosts: uniqueHosts.slice(i, i + 15), draftProviders: state?.geoProviders });
             Object.assign(geoAll, data.results || {});
         }
 
@@ -11327,16 +11284,11 @@ window.runTelegramAction = async (action) => {
     statusBox.textContent = 'Contacting Telegram API...';
 
     try {
-        const res = await fetch(ADMIN_PATH + endpointMap[action], {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                token,
-                webhookPath: document.getElementById('cfg-telegramWebhookPath').value.trim(),
-                webhookSecret: document.getElementById('cfg-telegramWebhookSecret').value.trim()
-            })
+        const data = await api.json(endpointMap[action], {
+            token,
+            webhookPath: document.getElementById('cfg-telegramWebhookPath').value.trim(),
+            webhookSecret: document.getElementById('cfg-telegramWebhookSecret').value.trim()
         });
-        const data = await res.json();
         if (!data.ok) {
             const err = data.error || data.description || 'Telegram API error';
             statusBox.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(err);
@@ -11892,25 +11844,13 @@ window.runQuickConvert = async () => {
     const btn = document.getElementById('qc-run-btn');
     btn.disabled = true; btn.textContent = 'Converting...';
     try {
-        const callConvert = async () => {
-            const r = await fetch(ADMIN_PATH + '/convert', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ rawInput, options, draftConfig: state })
-            });
-            if (!r.ok) throw new Error(await r.text());
-            return r.json();
-        };
+        const callConvert = () => api.json('/convert', { rawInput, options, draftConfig: state });
         let data = await callConvert();
         if (options.autoFlag && data.pendingGeoHosts?.length) {
             const pending = data.pendingGeoHosts;
             for (let i = 0; i < pending.length; i += 15) {
                 btn.textContent = 'Resolving GeoIP (' + Math.min(i + 15, pending.length) + '/' + pending.length + ')...';
-                await fetch(ADMIN_PATH + '/geo-lookup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ hosts: pending.slice(i, i + 15) })
-                }).catch(() => {});
+                await api.json('/geo-lookup', { hosts: pending.slice(i, i + 15), draftProviders: state?.geoProviders }).catch(() => {});
             }
             btn.textContent = 'Finalizing...';
             data = await callConvert();
@@ -11966,12 +11906,7 @@ function renderQcResults(data) {
         row.querySelector('.qc-geo-btn').onclick = async () => {
             if (item.geo?.ip) return openGeoModal(item.tag, item.originHost, item.geo);
             try {
-                const r = await fetch(ADMIN_PATH + '/geo-lookup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ hosts: [item.originHost] })
-                });
-                const d = await r.json();
+                const d = await api.json('/geo-lookup', { hosts: [item.originHost], draftProviders: state?.geoProviders });
                 item.geo = d.results?.[String(item.originHost || '').replace(/[\\[\\]]/g, '')] || null;
                 openGeoModal(item.tag, item.originHost, item.geo);
             } catch (e) { toast('Geo lookup error: ' + e.message, 'error'); }
@@ -12105,13 +12040,7 @@ async function saveAll() {
     const saveBtns = [document.getElementById('save-all-btn'), document.getElementById('float-save-btn')].filter(Boolean);
     try {
         saveBtns.forEach(b => { b.textContent = 'Saving...'; b.disabled = true; });
-        const res = await fetch(ADMIN_PATH + '/config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const data = await api.json('/config', payload);
         state.customServers = payload.customServers;
         state.defaultSublink = payload.defaultSublink;
         savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
@@ -12135,9 +12064,7 @@ document.getElementById('save-all-btn').onclick = saveAll;
 async function loadBackups() {
     const el = document.getElementById('kv-backups-list');
     try {
-        const res = await fetch(ADMIN_PATH + '/backups');
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const list = await res.json();
+        const list = await api.json('/backups', null, 'GET');
         renderBackups(list);
     } catch {
         el.innerHTML = '<div class="empty-state">Could not load KV snapshots.</div>';
@@ -12256,13 +12183,7 @@ document.getElementById('backup-file-input').addEventListener('change', async (e
         if (!ok) return;
 
         const { adminPassword, newAdminPassword, ...safeImport } = cfg;
-        const res = await fetch(ADMIN_PATH + '/config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(safeImport)
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const data = await api.json('/config', safeImport);
         await loadConfig();
         toast('Backup imported and saved!');
         if (data.adminPath && data.adminPath !== ADMIN_PATH) {

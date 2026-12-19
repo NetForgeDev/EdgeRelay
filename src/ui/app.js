@@ -254,13 +254,7 @@ async function hydrateCustomServerGeoFromCache() {
     }).filter(Boolean))];
     if (!hosts.length) return;
     try {
-        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts, cacheOnly: true })
-        });
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await api.json('/geo-lookup', { hosts, cacheOnly: true });
         mergeGeoCache(data.results);
         renderSources();
     } catch {}
@@ -1223,13 +1217,7 @@ async function hydrateSubMetaFromCache() {
     const urls = [...new Set((state?.defaultSublink || []).map(x => (x || '').trim()).filter(u => /^https?:\/\/\S+$/i.test(u)))];
     if (!urls.length) return;
     try {
-        const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ urls, cacheOnly: true })
-        });
-        if (!res.ok) return;
-        const data = await res.json();
+        const data = await api.json('/sublink-meta', { urls, cacheOnly: true });
         Object.assign(subMetaCache, data.meta || {});
         if (Object.keys(data.meta || {}).length) renderSources();
     } catch {}
@@ -1245,13 +1233,8 @@ window.refreshAllSublinkMeta = async () => {
     try {
         for (let i = 0; i < urls.length; i += 8) {
             btn.textContent = Math.min(i + 8, urls.length) + '/' + urls.length + '...';
-            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ urls: urls.slice(i, i + 8) })
-            });
-            if (!res.ok) continue;
-            const data = await res.json();
+            const data = await api.json('/sublink-meta', { urls: urls.slice(i, i + 8), draftConfig: state }).catch(() => null);
+            if (!data) continue;
             Object.entries(data.meta || {}).forEach(([u, rec]) => {
                 subMetaCache[u] = rec;
                 if (rec?.userinfo) foundInfo++;
@@ -1292,13 +1275,8 @@ async function autoDetectSublinkNames(urls, showToast = false) {
     }
     if (needFetch.length) {
         try {
-            const res = await fetch(ADMIN_PATH + '/sublink-meta', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ urls: needFetch.slice(0, 10), draftConfig: state })
-            });
-            if (res.ok) {
-                const data = await res.json();
+            const data = await api.json('/sublink-meta', { urls: needFetch.slice(0, 10), draftConfig: state });
+            if (data) {
                 Object.assign(subMetaCache, data.meta || {});
                 Object.entries(data.names || {}).forEach(([u, name]) => {
                     if (name && !state.sublinkNames[u] && (state.defaultSublink || []).includes(u)) {
@@ -1316,6 +1294,8 @@ async function autoDetectSublinkNames(urls, showToast = false) {
         if (showToast) toast('Auto-detected name for ' + detected + ' subscription link(s)', 'info');
     }
 }
+
+const SUBLINK_META_MAPS = ['sublinkNames', 'sublinkDedupe', 'sublinkSpoof'];
 
 function renderSourceList(containerId, items, kind) {
     const el = document.getElementById(containerId);
@@ -1410,18 +1390,13 @@ function renderSourceList(containerId, items, kind) {
                 const prevVal = state.defaultSublink[idx];
                 state.defaultSublink[idx] = nextVal;
                 if (prevVal && prevVal !== nextVal) {
-                    if (state.sublinkNames?.[prevVal]) {
-                        if (nextVal) state.sublinkNames[nextVal] = state.sublinkNames[prevVal];
-                        delete state.sublinkNames[prevVal];
-                    }
-                    if (state.sublinkDedupe && prevVal in state.sublinkDedupe) {
-                        if (nextVal) state.sublinkDedupe[nextVal] = state.sublinkDedupe[prevVal];
-                        delete state.sublinkDedupe[prevVal];
-                    }
-                    if (state.sublinkSpoof && prevVal in state.sublinkSpoof) {
-                        if (nextVal) state.sublinkSpoof[nextVal] = state.sublinkSpoof[prevVal];
-                        delete state.sublinkSpoof[prevVal];
-                    }
+                    SUBLINK_META_MAPS.forEach(mKey => {
+                        const map = state[mKey];
+                        if (map && prevVal in map) {
+                            if (nextVal) map[nextVal] = map[prevVal];
+                            delete map[prevVal];
+                        }
+                    });
                 }
             }
             markDirty(true);
@@ -1471,14 +1446,8 @@ window.deleteSourceItem = async (kind, idx) => {
         if (!ok) return;
     }
     arr.splice(idx, 1);
-    if (kind === 'sublink' && val && state.sublinkNames?.[val] && !arr.includes(val)) {
-        delete state.sublinkNames[val];
-    }
-    if (kind === 'sublink' && val && state.sublinkDedupe && (val in state.sublinkDedupe) && !arr.includes(val)) {
-        delete state.sublinkDedupe[val];
-    }
-    if (kind === 'sublink' && val && state.sublinkSpoof && (val in state.sublinkSpoof) && !arr.includes(val)) {
-        delete state.sublinkSpoof[val];
+    if (kind === 'sublink' && val && !arr.includes(val)) {
+        SUBLINK_META_MAPS.forEach(mKey => { if (state[mKey] && val in state[mKey]) delete state[mKey][val]; });
     }
     markDirty(true);
     updateCounts();
@@ -1839,13 +1808,7 @@ window.inspectCustomServerGeo = async (idx, btn) => {
     const prevHtml = btn.innerHTML;
     btn.disabled = true; btn.textContent = '...';
     try {
-        const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ hosts: [p.address], draftProviders: state?.geoProviders })
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
+        const data = await api.json('/geo-lookup', { hosts: [p.address], draftProviders: state?.geoProviders });
         mergeGeoCache(data.results);
         renderSources();
         const geo = data.results?.[p.address.replace(/[\[\]]/g, '')] || null;
@@ -1893,13 +1856,7 @@ window.autoFlagAllCustomServers = async () => {
     try {
         for (let i = 0; i < uniqueHosts.length; i += 15) {
             btn.textContent = 'Flagging ' + Math.min(i + 15, uniqueHosts.length) + '/' + uniqueHosts.length + '...';
-            const res = await fetch(ADMIN_PATH + '/geo-lookup', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ hosts: uniqueHosts.slice(i, i + 15), draftProviders: state?.geoProviders })
-            });
-            if (!res.ok) throw new Error('HTTP ' + res.status);
-            const data = await res.json();
+            const data = await api.json('/geo-lookup', { hosts: uniqueHosts.slice(i, i + 15), draftProviders: state?.geoProviders });
             Object.assign(geoAll, data.results || {});
         }
 
@@ -2762,16 +2719,11 @@ window.runTelegramAction = async (action) => {
     statusBox.textContent = 'Contacting Telegram API...';
 
     try {
-        const res = await fetch(ADMIN_PATH + endpointMap[action], {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                token,
-                webhookPath: document.getElementById('cfg-telegramWebhookPath').value.trim(),
-                webhookSecret: document.getElementById('cfg-telegramWebhookSecret').value.trim()
-            })
+        const data = await api.json(endpointMap[action], {
+            token,
+            webhookPath: document.getElementById('cfg-telegramWebhookPath').value.trim(),
+            webhookSecret: document.getElementById('cfg-telegramWebhookSecret').value.trim()
         });
-        const data = await res.json();
         if (!data.ok) {
             const err = data.error || data.description || 'Telegram API error';
             statusBox.innerHTML = '<span class="badge badge-danger">Error</span> ' + escapeHtml(err);
@@ -3327,25 +3279,13 @@ window.runQuickConvert = async () => {
     const btn = document.getElementById('qc-run-btn');
     btn.disabled = true; btn.textContent = 'Converting...';
     try {
-        const callConvert = async () => {
-            const r = await fetch(ADMIN_PATH + '/convert', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ rawInput, options, draftConfig: state })
-            });
-            if (!r.ok) throw new Error(await r.text());
-            return r.json();
-        };
+        const callConvert = () => api.json('/convert', { rawInput, options, draftConfig: state });
         let data = await callConvert();
         if (options.autoFlag && data.pendingGeoHosts?.length) {
             const pending = data.pendingGeoHosts;
             for (let i = 0; i < pending.length; i += 15) {
                 btn.textContent = 'Resolving GeoIP (' + Math.min(i + 15, pending.length) + '/' + pending.length + ')...';
-                await fetch(ADMIN_PATH + '/geo-lookup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ hosts: pending.slice(i, i + 15) })
-                }).catch(() => {});
+                await api.json('/geo-lookup', { hosts: pending.slice(i, i + 15), draftProviders: state?.geoProviders }).catch(() => {});
             }
             btn.textContent = 'Finalizing...';
             data = await callConvert();
@@ -3401,12 +3341,7 @@ function renderQcResults(data) {
         row.querySelector('.qc-geo-btn').onclick = async () => {
             if (item.geo?.ip) return openGeoModal(item.tag, item.originHost, item.geo);
             try {
-                const r = await fetch(ADMIN_PATH + '/geo-lookup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ hosts: [item.originHost] })
-                });
-                const d = await r.json();
+                const d = await api.json('/geo-lookup', { hosts: [item.originHost], draftProviders: state?.geoProviders });
                 item.geo = d.results?.[String(item.originHost || '').replace(/[\[\]]/g, '')] || null;
                 openGeoModal(item.tag, item.originHost, item.geo);
             } catch (e) { toast('Geo lookup error: ' + e.message, 'error'); }
@@ -3540,13 +3475,7 @@ async function saveAll() {
     const saveBtns = [document.getElementById('save-all-btn'), document.getElementById('float-save-btn')].filter(Boolean);
     try {
         saveBtns.forEach(b => { b.textContent = 'Saving...'; b.disabled = true; });
-        const res = await fetch(ADMIN_PATH + '/config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const data = await api.json('/config', payload);
         state.customServers = payload.customServers;
         state.defaultSublink = payload.defaultSublink;
         savedSnapshot = JSON.stringify(state); savedComparable = buildComparableSnapshot(state, false);
@@ -3570,9 +3499,7 @@ document.getElementById('save-all-btn').onclick = saveAll;
 async function loadBackups() {
     const el = document.getElementById('kv-backups-list');
     try {
-        const res = await fetch(ADMIN_PATH + '/backups');
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const list = await res.json();
+        const list = await api.json('/backups', null, 'GET');
         renderBackups(list);
     } catch {
         el.innerHTML = '<div class="empty-state">Could not load KV snapshots.</div>';
@@ -3691,13 +3618,7 @@ document.getElementById('backup-file-input').addEventListener('change', async (e
         if (!ok) return;
 
         const { adminPassword, newAdminPassword, ...safeImport } = cfg;
-        const res = await fetch(ADMIN_PATH + '/config', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(safeImport)
-        });
-        if (!res.ok) throw new Error(await res.text());
-        const data = await res.json();
+        const data = await api.json('/config', safeImport);
         await loadConfig();
         toast('Backup imported and saved!');
         if (data.adminPath && data.adminPath !== ADMIN_PATH) {

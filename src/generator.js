@@ -651,11 +651,7 @@ async function buildSubscriptionContent(request, env, ctx, config, sub, previewU
             try {
                 const res = await fetchSublinkRaw(subLink, config, null, false, env, ctx, 2500);
                 if (!res.ok) return null;
-                if (res.headers) {
-                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
-                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
-                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
-                }
+                persistSublinkMeta(res, subLink, env, ctx);
                 return { subLink, text: res.text };
             } catch { return null; }
         }));
@@ -842,11 +838,7 @@ async function runQuickConvertPipeline(rawInput, options, env, ctx, config, urlH
             try {
                 const res = await fetchSublinkRaw(subLink, config, overrideSpoof, false, env, ctx, 2500);
                 if (!res.ok) return null;
-                if (res.headers) {
-                    const userinfo = parseSubscriptionUserinfo(res.headers.get('subscription-userinfo'));
-                    const detectedName = extractSubTitleFromHeaders(subLink, res.headers);
-                    if (userinfo || detectedName) ctx.waitUntil(saveSubMetaEntries(env, { [subLink]: { name: detectedName, userinfo } }));
-                }
+                persistSublinkMeta(res, subLink, env, ctx);
                 return res.text;
             } catch { return null; }
         }));
