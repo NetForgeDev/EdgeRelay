@@ -258,6 +258,10 @@
                             <select id="qc-spoof-select"></select>
                             <input type="text" id="qc-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
                         </div>
+                        <div class="field" style="margin: 0 0 8px;">
+                            <label class="field-label" for="qc-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
+                            <input type="text" id="qc-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
+                        </div>
                         <div style="margin-top: 8px;">
                             <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
                         </div>
@@ -864,6 +868,13 @@
     </nav>
 </div>
 
+<datalist id="dialmode-presets">
+    <option value="Decoy222.auto.chatgpt.com"></option>
+    <option value="oob.0"></option>
+    <option value="oob.0,0"></option>
+    <option value="ttl.10"></option>
+</datalist>
+
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
     <div class="modal-dialog wide">
@@ -1146,6 +1157,12 @@
                             <label class="field-label">Final Mask Preset (fm)</label>
                             <select id="sm-fnfFmId"></select>
                         </div>
+                    </div>
+                    <div class="field" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <label class="field-label" for="sm-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
+                        <input type="text" id="sm-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
+                        <div class="hint">For Cloudflare CDN/Worker use <span class="mono">Decoy222.auto.chatgpt.com</span> (leave Final Mask empty). For Cloudflare IPv6 use <span class="mono">oob.0</span>. Emitted on Xray/VMess links.</div>
+                        <div id="sm-dialmode-fm-warn" class="hint hidden" style="color: var(--warning);">Note: Decoy222 SNI-Spoofing recommends leaving Final Mask (fm) empty.</div>
                     </div>
                 </div>
 

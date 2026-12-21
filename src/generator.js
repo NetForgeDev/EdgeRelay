@@ -97,7 +97,7 @@ function buildServerDescriptor({
     serviceName = '', transportMode = '', xhttpExtra = '', grpcAuthority = '',
     fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
     insecure, packetEncoding, earlyDataLength, earlyDataName,
-    headersMode = 'random', origHeaders = null, headerKey, headerValue, echDomain, echDns, echSingboxMode
+    headersMode = 'random', origHeaders = null, headerKey, headerValue, echDomain, echDns, echSingboxMode, dialMode = ''
 }) {
     const headers = {};
     if (cleanStr(host)) headers["Host"] = host.trim();
@@ -117,7 +117,7 @@ function buildServerDescriptor({
         fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
         insecure: !!insecure, packetEncoding,
         earlyDataLength, earlyDataName,
-        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern',
+        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern', dialMode: cleanStr(dialMode),
         headers
     };
 }
@@ -245,6 +245,9 @@ function buildXrayUriParams(v) {
     }
 
     params.push('headerType=none');
+    if (v.dialMode && (v.tlsEnabled || !/^decoy222/i.test(v.dialMode))) {
+        params.push(`dialMode=${encodeURIComponent(v.dialMode)}`);
+    }
 
     if (tr !== 'tcp' && v.headers) {
         const hPairs = Object.entries(v.headers)
@@ -291,6 +294,9 @@ function toStandardUri(v) {
             }
             const echVal = buildXrayEchValue(v);
             if (echVal) vmessObj.ech = echVal;
+        }
+        if (v.dialMode && (v.tlsEnabled || !/^decoy222/i.test(v.dialMode))) {
+            vmessObj.dialMode = v.dialMode;
         }
         if (v.packetEncoding && v.packetEncoding !== 'none') {
             vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
@@ -438,7 +444,8 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
             headerValue: sub.headerValue,
             echDomain: tlsEnabled ? effEchDom : '',
             echDns: tlsEnabled ? effEchDns : '',
-            echSingboxMode: sub.echSingboxMode
+            echSingboxMode: sub.echSingboxMode,
+            dialMode: sub.dialMode || ''
         }));
     };
 

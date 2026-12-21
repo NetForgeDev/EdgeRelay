@@ -3,7 +3,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.9.1';
+const APP_VERSION = 'v3.10.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -32,6 +32,7 @@ const BASE_SUB_DEFAULTS = {
     fragmentFallbackDelay: '450ms',
     fnfCsId: '',
     fnfFmId: '',
+    dialMode: '',
     fpMode: 'random_list',
     fpCustom: '',
     alpnMode: 'random_list',
@@ -124,6 +125,7 @@ const DEFAULT_TG_CONVERT_PREFS = {
     outputFormat: 'plain',
     fragmentMode: 'none',
     genModes: ['ip_tls'],
+    dialMode: '',
     allowedTransports: ['ws'],
     ipPoolMode: 'global',
     domainsMode: 'global',
@@ -266,6 +268,7 @@ function normalizeSubscription(sub) {
         fragmentFallbackDelay: cleanStr(sub.fragmentFallbackDelay) || '450ms',
         fnfCsId: cleanStr(sub.fnfCsId),
         fnfFmId: cleanStr(sub.fnfFmId),
+        dialMode: cleanStr(sub.dialMode),
         fpMode: cleanStr(sub.fpMode) || 'random_list',
         fpCustom: cleanStr(sub.fpCustom),
         alpnMode: cleanStr(sub.alpnMode) || 'random_list',
@@ -494,6 +497,7 @@ function migrateLegacyConfig(config) {
             coreType: p.fragmentMode === 'fnf' ? 'xray' : (p.coreType === 'xray' ? 'xray' : 'singbox'),
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
+            dialMode: cleanStr(p.dialMode),
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
             allowedTransports: normalizeTransports(p.allowedTransports),
             ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),

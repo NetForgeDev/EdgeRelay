@@ -38,7 +38,7 @@
   - `None` (بدون فرگمنت)
   - `TLS Fragment` (با تنظیم زمان تاخیر `Fallback Delay`)
   - `TLS Record Fragment`
-  - `F&F (Patterniha)` برای کلاینت‌های مبتنی بر Xray (با پارامترهای `cs` و `fm`)
+  - `F&F (Patterniha)` برای کلاینت‌های مبتنی بر Xray (با پارامترهای `cs` و `fm`) و **`dialMode` (SNI-Spoofing / Xray)** اختیاری با پیشنهادهای آماده (`Decoy222.auto.chatgpt.com` برای CDN/Worker با Final Mask خالی، `oob.0` برای IPv6، `oob.0,0`، `ttl.10` یا مقدار دلخواه)
 - **تنظیمات ECH + DNS اختصاصی:** پشتیبانی از `domain+dns`، `dns` تنها، `domain` تنها و کلید استاتیک Base64/PEM با پروتکل‌های `udp://`، `tcp://`، `tls://`، `https://`، `h3://`، `quic://` و `local` — استاندارد برای **Xray** (`ech=`) و **Sing-box** (فرمت جدید `1.12–1.14+`، فرمت قدیمی `1.10–1.11` و حالت `Outbound Only`).
 - **کنترل کامل TLS و هدرها:** تنظیم `Fingerprint` (`random`، لیست مرورگرها، `unsafe`، `none`، حذف یا دلخواه)، `ALPN`، `Allow Insecure`، رندوم‌سازی ساب‌دامین SNI، تزریق هدرهای رندوم ضد DPI (یا هدر ثابت دلخواه)، `Packet Encoding` و `Early Data`.
 - **حالت مستقل `Global / Custom / Direct`، پشتیبانی چند-Transport و `Keep Original`:** انتخاب مستقل حالت Direct برای IP، دامنه‌ها و پورت؛ پشتیبانی از **`WS`، `HTTPUpgrade`، `XHTTP`، `gRPC` و `TCP`** (`raw`) در حالت Direct؛ و امکان **حفظ مقادیر اصلی سرور (`Keep Original`)** برای `FP`، `ALPN`، `Allow Insecure`، `Headers`، `Packet Encoding`، `EarlyData` و `ECH`.

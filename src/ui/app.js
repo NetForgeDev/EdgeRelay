@@ -920,6 +920,9 @@ function renderSubscriptions() {
         const echBadge = (sub.echConfig || sub.echDns)
             ? '<span class="badge badge-primary">ECH' + (sub.echDns ? '+DNS' : '') + '</span>'
             : '';
+        const dialBadge = sub.dialMode
+            ? '<span class="badge badge-info mono">dialMode: ' + escapeHtml(sub.dialMode) + '</span>'
+            : '';
 
         const isDirectDom = sub.domainsMode === 'direct';
         const isDirectIp = sub.ipPoolMode === 'direct';
@@ -962,7 +965,7 @@ function renderSubscriptions() {
                     '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
                 '</div>' +
             '</div>' +
-            '<div class="sub-pills">' + coreBadge + fmtBadge + relayBadge + expBadge + methodBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
+            '<div class="sub-pills">' + coreBadge + fmtBadge + relayBadge + expBadge + methodBadge + dialBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
             '<div class="sub-actions">' +
                 '<div class="sub-actions-left">' +
                     '<button class="btn btn-sm btn-primary" type="button" onclick="openSubModal(' + idx + ')">Edit</button>' +
@@ -2150,6 +2153,8 @@ function syncSubModalVisibility() {
     });
     document.getElementById('sm-frag-delay-wrap').classList.toggle('hidden', method !== 'tls_fragment');
     document.getElementById('sm-fnf-wrap').classList.toggle('hidden', method !== 'fnf');
+    const dmWarn = /^decoy222/i.test(document.getElementById('sm-dialMode').value.trim()) && method === 'fnf' && !!document.getElementById('sm-fnfFmId').value;
+    document.getElementById('sm-dialmode-fm-warn').classList.toggle('hidden', !dmWarn);
 
     const coreSel = document.getElementById('sm-coreType');
     const lockHint = document.getElementById('sm-core-lock-hint');
@@ -2353,6 +2358,8 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
     syncSubModalVisibility();
 }));
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-dialMode').addEventListener('input', syncSubModalVisibility);
+document.getElementById('sm-fnfFmId').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-earlyDataLengthMode').addEventListener('change', syncSubModalVisibility);
@@ -2379,6 +2386,7 @@ document.getElementById('sm-echPreset').addEventListener('change', (e) => {
 const SUB_VAL_DEFAULTS = {
     name: '', path: '/sub', coreType: 'singbox', outputFormat: 'plain',
     extraServers: '', fragmentFallbackDelay: '450ms', fnfCsId: '', fnfFmId: '',
+    dialMode: '',
     echConfig: '', echDns: '', echSingboxMode: 'modern',
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
@@ -3130,6 +3138,8 @@ function syncQcOptionsVisibility() {
         showQcTok ? 'Timed Token' : '',
         hasSpoof ? 'Spoof UA' : ''
     ].filter(Boolean);
+    const dialModeVal = document.getElementById('qc-dialMode').value.trim();
+    if (dialModeVal) ov.push('dialMode');
     document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
 
@@ -3151,6 +3161,7 @@ document.getElementById('qc-fragmentMode').addEventListener('change', () => {
 });
 document.getElementById('qc-proxyAuthMode').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-extraServers').addEventListener('input', syncQcOptionsVisibility);
+document.getElementById('qc-dialMode').addEventListener('input', syncQcOptionsVisibility);
 bindPoolOverrideEvents('qc', syncQcOptionsVisibility);
 document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
 
@@ -3167,6 +3178,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = 'random_list';
         document.getElementById('qc-echConfig').value = '';
         document.getElementById('qc-echDns').value = '';
+        document.getElementById('qc-dialMode').value = '';
         document.getElementById('qc-extraServers').value = '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
         document.getElementById('qc-allowInsecure').value = 'true';
@@ -3200,6 +3212,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = ['random_list', 'h3', 'h2', 'http/1.1', 'none'].includes(sub.alpnMode) ? sub.alpnMode : 'random_list';
         document.getElementById('qc-echConfig').value = sub.echConfig || '';
         document.getElementById('qc-echDns').value = sub.echDns || '';
+        document.getElementById('qc-dialMode').value = sub.dialMode || '';
         document.getElementById('qc-extraServers').value = sub.extraServers || '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
         document.getElementById('qc-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
@@ -3251,6 +3264,7 @@ window.runQuickConvert = async () => {
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
         fnfFmId: document.getElementById('qc-fnfFmId').value,
+        dialMode: document.getElementById('qc-dialMode').value.trim(),
         fpMode: document.getElementById('qc-fpMode').value,
         alpnMode: document.getElementById('qc-alpnMode').value,
         echConfig: document.getElementById('qc-echConfig').value.trim(),

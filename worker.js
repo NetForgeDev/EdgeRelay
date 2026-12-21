@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.9.1';
+const APP_VERSION = 'v3.10.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -33,6 +33,7 @@ const BASE_SUB_DEFAULTS = {
     fragmentFallbackDelay: '450ms',
     fnfCsId: '',
     fnfFmId: '',
+    dialMode: '',
     fpMode: 'random_list',
     fpCustom: '',
     alpnMode: 'random_list',
@@ -125,6 +126,7 @@ const DEFAULT_TG_CONVERT_PREFS = {
     outputFormat: 'plain',
     fragmentMode: 'none',
     genModes: ['ip_tls'],
+    dialMode: '',
     allowedTransports: ['ws'],
     ipPoolMode: 'global',
     domainsMode: 'global',
@@ -267,6 +269,7 @@ function normalizeSubscription(sub) {
         fragmentFallbackDelay: cleanStr(sub.fragmentFallbackDelay) || '450ms',
         fnfCsId: cleanStr(sub.fnfCsId),
         fnfFmId: cleanStr(sub.fnfFmId),
+        dialMode: cleanStr(sub.dialMode),
         fpMode: cleanStr(sub.fpMode) || 'random_list',
         fpCustom: cleanStr(sub.fpCustom),
         alpnMode: cleanStr(sub.alpnMode) || 'random_list',
@@ -495,6 +498,7 @@ function migrateLegacyConfig(config) {
             coreType: p.fragmentMode === 'fnf' ? 'xray' : (p.coreType === 'xray' ? 'xray' : 'singbox'),
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
+            dialMode: cleanStr(p.dialMode),
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
             allowedTransports: normalizeTransports(p.allowedTransports),
             ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),
@@ -1835,7 +1839,7 @@ function buildServerDescriptor({
     serviceName = '', transportMode = '', xhttpExtra = '', grpcAuthority = '',
     fingerprint, alpn, fragmentMode, fragmentFallbackDelay, fnfCsValue, fnfFmValue,
     insecure, packetEncoding, earlyDataLength, earlyDataName,
-    headersMode = 'random', origHeaders = null, headerKey, headerValue, echDomain, echDns, echSingboxMode
+    headersMode = 'random', origHeaders = null, headerKey, headerValue, echDomain, echDns, echSingboxMode, dialMode = ''
 }) {
     const headers = {};
     if (cleanStr(host)) headers["Host"] = host.trim();
@@ -1855,7 +1859,7 @@ function buildServerDescriptor({
         fnfCsValue: fnfCsValue || '', fnfFmValue: fnfFmValue || '',
         insecure: !!insecure, packetEncoding,
         earlyDataLength, earlyDataName,
-        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern',
+        echDomain: cleanStr(echDomain), echDns: normalizeDnsUrl(echDns), echSingboxMode: echSingboxMode || 'modern', dialMode: cleanStr(dialMode),
         headers
     };
 }
@@ -1983,6 +1987,9 @@ function buildXrayUriParams(v) {
     }
 
     params.push('headerType=none');
+    if (v.dialMode && (v.tlsEnabled || !/^decoy222/i.test(v.dialMode))) {
+        params.push(`dialMode=${encodeURIComponent(v.dialMode)}`);
+    }
 
     if (tr !== 'tcp' && v.headers) {
         const hPairs = Object.entries(v.headers)
@@ -2029,6 +2036,9 @@ function toStandardUri(v) {
             }
             const echVal = buildXrayEchValue(v);
             if (echVal) vmessObj.ech = echVal;
+        }
+        if (v.dialMode && (v.tlsEnabled || !/^decoy222/i.test(v.dialMode))) {
+            vmessObj.dialMode = v.dialMode;
         }
         if (v.packetEncoding && v.packetEncoding !== 'none') {
             vmessObj.packetEncoding = v.packetEncoding; vmessObj.packet_encoding = v.packetEncoding;
@@ -2176,7 +2186,8 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
             headerValue: sub.headerValue,
             echDomain: tlsEnabled ? effEchDom : '',
             echDns: tlsEnabled ? effEchDns : '',
-            echSingboxMode: sub.echSingboxMode
+            echSingboxMode: sub.echSingboxMode,
+            dialMode: sub.dialMode || ''
         }));
     };
 
@@ -3063,6 +3074,25 @@ const TG_GEN_MODE_ITEMS = [
 ];
 const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhttp', 'XHTTP'], ['grpc', 'gRPC'], ['tcp', 'TCP']];
 
+const TG_DIAL_MODE_PRESETS = ['Decoy222.auto.chatgpt.com', 'oob.0', 'oob.0,0', 'ttl.10'];
+
+function tgBuildDialModeView(curVal, setPrefix, custCb, backCb, title) {
+    const cur = cleanStr(curVal);
+    const rows = [
+        [{ text: `${cur === TG_DIAL_MODE_PRESETS[0] ? '✓ ' : ''}${TG_DIAL_MODE_PRESETS[0]}`, callback_data: `${setPrefix}${TG_DIAL_MODE_PRESETS[0]}` }],
+        TG_DIAL_MODE_PRESETS.slice(1).map(p => ({ text: `${cur === p ? '✓ ' : ''}${p}`, callback_data: `${setPrefix}${p}` })),
+        [{ text: '✏️ Custom...', callback_data: custCb }, { text: '✖ Clear (None)', callback_data: `${setPrefix}off` }],
+        [{ text: '« Back', callback_data: backCb }]
+    ];
+    return {
+        text:
+            `<b>🎭 ${tgEscapeHtml(title)}</b>\n` +
+            `Current: <code>${tgEscapeHtml(cur || 'None (omitted)')}</code>\n\n` +
+            `<i>For Cloudflare CDN/Worker use <code>Decoy222.auto.chatgpt.com</code> (leave Final Mask empty). For IPv6 use <code>oob.0</code>.</i>`,
+        kb: { inline_keyboard: rows }
+    };
+}
+
 function tgBuildToggleRows(items, activeSet, cbPrefix, cols = 2) {
     const rows = [];
     for (let i = 0; i < items.length; i += cols) {
@@ -3330,6 +3360,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             fragmentMode: prefs.fragmentMode,
             fnfCsId: isFnf ? (config.csPresets?.[0]?.id || '') : '',
             fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
+            dialMode: cleanStr(prefs.dialMode),
             fpMode: isFnf ? 'unsafe' : 'random_list',
             genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
             allowedTransports: normalizeTransports(prefs.allowedTransports),
@@ -3421,7 +3452,7 @@ function tgBuildConvertSettingsView(config, hasLast = false) {
         `<b>⚙️ Quick Convert — Custom Settings</b>\n` +
         (p.presetSubId ? `<i>Note: Changing any setting below switches mode from Sub Preset to Custom Settings.</i>\n\n` : '\n') +
         `Core: <b>${p.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b>\n` +
-        `Method: <b>${fragLabel}</b> · Modes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
+        `Method: <b>${fragLabel}</b> · Dial: <code>${tgEscapeHtml(p.dialMode || 'None')}</code>\nModes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
 
     const rows = [
         ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
@@ -3451,6 +3482,7 @@ function tgBuildConvertSettingsView(config, hasLast = false) {
             { text: `DPI Headers: ${p.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: 'conv_t:randomizeHeaders' },
             { text: '↺ Reset Default', callback_data: 'conv_reset' }
         ],
+        [{ text: `🎭 Dial Mode: ${tgShort(p.dialMode || 'None', 20)}`, callback_data: 'conv_dm' }],
         [{ text: '« Quick Convert', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]
     ];
     return { text, kb: { inline_keyboard: rows } };
@@ -3767,6 +3799,18 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
     if (data === 'conv_trs') return t.show(tgBuildConvertTransportsView(config));
     if (data === 'conv_tok') return t.show(tgBuildConvertTokenView(config));
     if (data === 'conv_spoof') return t.show(tgBuildSpoofPickerView(config, 'qc', 'conv'));
+    if (data === 'conv_dm') return t.show(tgBuildDialModeView(tgGetConvertPrefs(config).dialMode, 'conv_dms:', 'conv_dmc', 'conv_cfg', 'Quick Convert — Dial Mode'));
+    if (data.startsWith('conv_dms:')) {
+        const val = data.slice(9);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.dialMode = val === 'off' ? '' : val;
+        config.telegramConvertPrefs = prefs;
+        return t.show(tgBuildConvertSettingsView(await saveConfig(env, config), await tgHasLastConv()), 'Dial Mode updated!');
+    }
+    if (data === 'conv_dmc') {
+        const cur = cleanStr(tgGetConvertPrefs(config).dialMode);
+        return t.prompt('conv_dm', `🎭 Current Dial Mode: <code>${tgEscapeHtml(cur || 'None')}</code>\n\nSend custom <b>dialMode</b> value (e.g. <code>Decoy222.auto.chatgpt.com</code> or <code>oob.0</code>, or <code>-</code> to clear):`, 'conv_dm');
+    }
     if (data === 'conv_reset') return t.confirm('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
     if (data === 'conv_reset_ok') {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
@@ -4015,6 +4059,18 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
     if (await handleManageTextInput(st, text, chatId, env, config)) return;
     if (await handleSubEditorTextInput(st, text, chatId, env, config)) return;
 
+    if (st.mode === 'conv_dm') {
+        const val = cleanStr(text);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.dialMode = val === '-' ? '' : val;
+        config.telegramConvertPrefs = prefs;
+        delete st.mode;
+        await tgSetState(env, chatId, st);
+        const saved = await saveConfig(env, config);
+        const hasLast = !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
+        const v = tgBuildConvertSettingsView(saved, hasLast);
+        return tgSend(token, chatId, `✅ Dial Mode updated!\n\n${v.text}`, v.kb);
+    }
     if (st.mode === 'edit_web') {
         const webUrl = /^https?:\/\//i.test(text) ? text : ('https://' + text);
         config.defaultWebsite = webUrl;
@@ -5042,6 +5098,8 @@ function tgBuildSubFragView(config, idx) {
         csList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfCsId === p.id ? '✓ ' : ''}CS: ${tgShort(p.name, 28)}`, callback_data: `se_cs:${idx}:${i}` }]));
         fmList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfFmId === p.id ? '✓ ' : ''}FM: ${tgShort(p.name, 28)}`, callback_data: `se_fmp:${idx}:${i}` }]));
     }
+    info += `\nDial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>`;
+    rows.push([{ text: `🎭 Dial Mode: ${tgShort(sub.dialMode || 'None', 20)}`, callback_data: `se_dm:${idx}` }]);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: info, kb: { inline_keyboard: rows } };
 }
@@ -5238,6 +5296,13 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
         }
         return t.show(tgBuildSubEchView(await saveConfig(env, config), idx), 'ECH updated');
     }
+    if (cmd === 'se_dm') return t.show(tgBuildDialModeView(sub.dialMode, `se_dms:${idx}:`, `se_dmc:${idx}`, `se_frag:${idx}`, `Dial Mode — ${sub.name}`));
+    if (cmd === 'se_dms') {
+        const val = parts.slice(2).join(':');
+        sub.dialMode = val === 'off' ? '' : val;
+        return t.show(tgBuildSubFragView(await saveConfig(env, config), idx), 'Dial Mode updated!');
+    }
+    if (cmd === 'se_dmc') return t.prompt('se_dm', `🎭 Current Dial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>\n\nSend custom <b>dialMode</b> value (e.g. <code>Decoy222.auto.chatgpt.com</code> or <code>oob.0</code>, or <code>-</code> to clear):`, `se_dm:${idx}`, { targetIdx: idx });
     if (cmd === 'se_ptg') {
         const key = parts[2] === 'n' ? 'customPortsNoTLS' : 'customPortsTLS', port = parseInt(parts[3], 10);
         const set = new Set(sub[key] || []);
@@ -5308,6 +5373,7 @@ async function handleSubEditorTextInput(st, text, chatId, env, config) {
         sub.path = nextP;
     } else if (mode === 'se_extra') sub.extraServers = isClear ? '' : text.trim();
     else if (mode === 'se_fdel') { sub.fragmentFallbackDelay = val || '450ms'; viewFn = () => tgBuildSubFragView(config, idx); }
+    else if (mode === 'se_dm') { sub.dialMode = isClear ? '' : val; viewFn = () => tgBuildSubFragView(config, idx); }
     else if (mode === 'se_echc') {
         if (isClear) { sub.echConfig = ''; sub.echDns = ''; }
         else { const ech = splitEchInput(val, ''); sub.echConfig = ech.domain; sub.echDns = ech.dns; }
@@ -6789,6 +6855,10 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <select id="qc-spoof-select"></select>
                             <input type="text" id="qc-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
                         </div>
+                        <div class="field" style="margin: 0 0 8px;">
+                            <label class="field-label" for="qc-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
+                            <input type="text" id="qc-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
+                        </div>
                         <div style="margin-top: 8px;">
                             <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
                         </div>
@@ -7395,6 +7465,13 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </nav>
 </div>
 
+<datalist id="dialmode-presets">
+    <option value="Decoy222.auto.chatgpt.com"></option>
+    <option value="oob.0"></option>
+    <option value="oob.0,0"></option>
+    <option value="ttl.10"></option>
+</datalist>
+
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
     <div class="modal-dialog wide">
@@ -7677,6 +7754,12 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <label class="field-label">Final Mask Preset (fm)</label>
                             <select id="sm-fnfFmId"></select>
                         </div>
+                    </div>
+                    <div class="field" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <label class="field-label" for="sm-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
+                        <input type="text" id="sm-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
+                        <div class="hint">For Cloudflare CDN/Worker use <span class="mono">Decoy222.auto.chatgpt.com</span> (leave Final Mask empty). For Cloudflare IPv6 use <span class="mono">oob.0</span>. Emitted on Xray/VMess links.</div>
+                        <div id="sm-dialmode-fm-warn" class="hint hidden" style="color: var(--warning);">Note: Decoy222 SNI-Spoofing recommends leaving Final Mask (fm) empty.</div>
                     </div>
                 </div>
 
@@ -9485,6 +9568,9 @@ function renderSubscriptions() {
         const echBadge = (sub.echConfig || sub.echDns)
             ? '<span class="badge badge-primary">ECH' + (sub.echDns ? '+DNS' : '') + '</span>'
             : '';
+        const dialBadge = sub.dialMode
+            ? '<span class="badge badge-info mono">dialMode: ' + escapeHtml(sub.dialMode) + '</span>'
+            : '';
 
         const isDirectDom = sub.domainsMode === 'direct';
         const isDirectIp = sub.ipPoolMode === 'direct';
@@ -9527,7 +9613,7 @@ function renderSubscriptions() {
                     '<button class="btn btn-sm btn-soft sub-copy-btn" type="button">Copy URL</button>' +
                 '</div>' +
             '</div>' +
-            '<div class="sub-pills">' + coreBadge + fmtBadge + relayBadge + expBadge + methodBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
+            '<div class="sub-pills">' + coreBadge + fmtBadge + relayBadge + expBadge + methodBadge + dialBadge + echBadge + authBadge + netBadges + fpBadge + modePills + '</div>' +
             '<div class="sub-actions">' +
                 '<div class="sub-actions-left">' +
                     '<button class="btn btn-sm btn-primary" type="button" onclick="openSubModal(' + idx + ')">Edit</button>' +
@@ -10715,6 +10801,8 @@ function syncSubModalVisibility() {
     });
     document.getElementById('sm-frag-delay-wrap').classList.toggle('hidden', method !== 'tls_fragment');
     document.getElementById('sm-fnf-wrap').classList.toggle('hidden', method !== 'fnf');
+    const dmWarn = /^decoy222/i.test(document.getElementById('sm-dialMode').value.trim()) && method === 'fnf' && !!document.getElementById('sm-fnfFmId').value;
+    document.getElementById('sm-dialmode-fm-warn').classList.toggle('hidden', !dmWarn);
 
     const coreSel = document.getElementById('sm-coreType');
     const lockHint = document.getElementById('sm-core-lock-hint');
@@ -10918,6 +11006,8 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
     syncSubModalVisibility();
 }));
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-dialMode').addEventListener('input', syncSubModalVisibility);
+document.getElementById('sm-fnfFmId').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-earlyDataLengthMode').addEventListener('change', syncSubModalVisibility);
@@ -10944,6 +11034,7 @@ document.getElementById('sm-echPreset').addEventListener('change', (e) => {
 const SUB_VAL_DEFAULTS = {
     name: '', path: '/sub', coreType: 'singbox', outputFormat: 'plain',
     extraServers: '', fragmentFallbackDelay: '450ms', fnfCsId: '', fnfFmId: '',
+    dialMode: '',
     echConfig: '', echDns: '', echSingboxMode: 'modern',
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
@@ -11695,6 +11786,8 @@ function syncQcOptionsVisibility() {
         showQcTok ? 'Timed Token' : '',
         hasSpoof ? 'Spoof UA' : ''
     ].filter(Boolean);
+    const dialModeVal = document.getElementById('qc-dialMode').value.trim();
+    if (dialModeVal) ov.push('dialMode');
     document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
 
@@ -11716,6 +11809,7 @@ document.getElementById('qc-fragmentMode').addEventListener('change', () => {
 });
 document.getElementById('qc-proxyAuthMode').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-extraServers').addEventListener('input', syncQcOptionsVisibility);
+document.getElementById('qc-dialMode').addEventListener('input', syncQcOptionsVisibility);
 bindPoolOverrideEvents('qc', syncQcOptionsVisibility);
 document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
 
@@ -11732,6 +11826,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = 'random_list';
         document.getElementById('qc-echConfig').value = '';
         document.getElementById('qc-echDns').value = '';
+        document.getElementById('qc-dialMode').value = '';
         document.getElementById('qc-extraServers').value = '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
         document.getElementById('qc-allowInsecure').value = 'true';
@@ -11765,6 +11860,7 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = ['random_list', 'h3', 'h2', 'http/1.1', 'none'].includes(sub.alpnMode) ? sub.alpnMode : 'random_list';
         document.getElementById('qc-echConfig').value = sub.echConfig || '';
         document.getElementById('qc-echDns').value = sub.echDns || '';
+        document.getElementById('qc-dialMode').value = sub.dialMode || '';
         document.getElementById('qc-extraServers').value = sub.extraServers || '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
         document.getElementById('qc-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
@@ -11816,6 +11912,7 @@ window.runQuickConvert = async () => {
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
         fnfFmId: document.getElementById('qc-fnfFmId').value,
+        dialMode: document.getElementById('qc-dialMode').value.trim(),
         fpMode: document.getElementById('qc-fpMode').value,
         alpnMode: document.getElementById('qc-alpnMode').value,
         echConfig: document.getElementById('qc-echConfig').value.trim(),

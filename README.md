@@ -38,7 +38,7 @@ Create as many independent subscription endpoints as needed, each with its own U
   - `None`
   - `TLS Fragment` (with configurable fallback delay)
   - `TLS Record Fragment`
-  - `F&F (Patterniha)` for Xray-based clients (`cs` & `fm` parameters)
+  - `F&F (Patterniha)` for Xray-based clients (`cs` & `fm` parameters) and optional **`dialMode` (SNI-Spoofing / Xray)** with built-in suggestions (`Decoy222.auto.chatgpt.com` for CDN/Worker with empty Final Mask, `oob.0` for IPv6, `oob.0,0`, `ttl.10`, or custom)
 - **ECH & Custom DNS:** Supports `domain+dns`, `dns`-only, `domain`-only, and static Base64/PEM ECHConfigList across `udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, and `local` — compatible with **Xray** (`ech=`) and **Sing-box** (`1.12–1.14+` typed DNS + `domain_resolver`, `1.10–1.11` legacy, or `Outbound Only`).
 - **TLS & Transport Controls:** Per-profile `Fingerprint` (`random`, browser list, `unsafe`, `none`, omit, or custom), `ALPN`, `Allow Insecure`, `Randomize SNI Subdomain`, `Randomize DPI Headers` (or custom header key/value), `Packet Encoding`, and `Early Data`.
 - **Independent `Global / Custom / Direct` Overrides, Multi-Transport & Keep Original:** Independently keep original IP, bypass Worker relay (`CF Domains = Direct`), or keep original Port; unlock **`WS`**, **`HTTPUpgrade`**, **`XHTTP`**, **`gRPC`**, and **`TCP`** (`raw`) transports in Direct mode; and optionally **Keep Original** server `FP`, `ALPN`, `Allow Insecure`, `Headers`, `Packet Encoding`, `EarlyData`, and `ECH`.
