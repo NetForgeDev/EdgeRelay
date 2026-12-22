@@ -404,6 +404,14 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const effInsecure = sub.allowInsecure === 'original' ? !!parsedServer.allowInsecure : !!sub.allowInsecure;
     const pktRaw = cleanStr(sub.packetEncoding);
     const effPacketEnc = pktRaw.toLowerCase() === 'original' ? cleanStr(parsedServer.packetEncoding) : (pktRaw.toLowerCase() === 'none' ? '' : pktRaw);
+    const resolveDm = (raw) => {
+        const s = cleanStr(raw), low = s.toLowerCase();
+        if (!s || low === 'none') return '';
+        return low === 'original' ? cleanStr(parsedServer.dialMode || parsedServer.dialmode) : s;
+    };
+    const effDialMode = resolveDm(sub.dialMode);
+    const dmV6Raw = cleanStr(sub.dialModeV6);
+    const effDialModeV6 = dmV6Raw ? resolveDm(dmV6Raw) : effDialMode;
     const origEchSplit = (sub.echKeepOriginal && parsedServer.ech) ? splitEchInput(parsedServer.ech, '') : null;
     const effEchDom = origEchSplit ? origEchSplit.domain : sub.echConfig;
     const effEchDns = origEchSplit ? origEchSplit.dns : sub.echDns;
@@ -445,7 +453,7 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
             echDomain: tlsEnabled ? effEchDom : '',
             echDns: tlsEnabled ? effEchDns : '',
             echSingboxMode: sub.echSingboxMode,
-            dialMode: sub.dialMode || ''
+            dialMode: isIpv6(serverAddr) ? effDialModeV6 : effDialMode
         }));
     };
 

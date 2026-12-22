@@ -57,6 +57,7 @@ function decodeUriConfig(conf) {
             if (key === 'headers') result.origHeaders = parsePipeHeaders(val);
             if (key === 'ed' || key === 'max_early_data' || key === 'early_data_length') result.earlyDataLength = val;
             if (key === 'early_data_header_name') result.earlyDataName = val;
+            if (key.toLowerCase() === 'dialmode') result.dialMode = val;
         });
     }
     result.transport = normalizeTransportType(result.type || 'tcp');
@@ -95,6 +96,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws']), stats = null
             packetEncoding: out.packet_encoding || '',
             earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
             earlyDataName: out.transport?.early_data_header_name || '',
+            dialMode: cleanStr(out.dialMode || out.dialmode || ''),
             origHeaders,
             net: tr, type: tr, transport: tr
         };
@@ -133,6 +135,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws']), stats = null
             alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
             allowInsecure: !!tlsSet.allowInsecure,
             ech: tlsSet.echConfigList || '',
+            dialMode: cleanStr(out.dialMode || out.dialmode || stream.dialMode || ''),
             origHeaders,
             net: tr, type: tr, transport: tr
         };

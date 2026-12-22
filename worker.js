@@ -4,7 +4,7 @@
  * Copyright (C) 2026 NetForgeDev (https://github.com/NetForgeDev/EdgeRelay)
  * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
  */
-const APP_VERSION = 'v3.10.0';
+const APP_VERSION = 'v3.11.0';
 const GITHUB_REPO_URL = 'https://github.com/NetForgeDev/EdgeRelay';
 const GITHUB_LATEST_RELEASE_API = 'https://api.github.com/repos/NetForgeDev/EdgeRelay/releases/latest';
 const UPDATE_CACHE_KEY = 'gh_update_cache';
@@ -34,6 +34,7 @@ const BASE_SUB_DEFAULTS = {
     fnfCsId: '',
     fnfFmId: '',
     dialMode: '',
+    dialModeV6: '',
     fpMode: 'random_list',
     fpCustom: '',
     alpnMode: 'random_list',
@@ -127,6 +128,7 @@ const DEFAULT_TG_CONVERT_PREFS = {
     fragmentMode: 'none',
     genModes: ['ip_tls'],
     dialMode: '',
+    dialModeV6: '',
     allowedTransports: ['ws'],
     ipPoolMode: 'global',
     domainsMode: 'global',
@@ -270,6 +272,7 @@ function normalizeSubscription(sub) {
         fnfCsId: cleanStr(sub.fnfCsId),
         fnfFmId: cleanStr(sub.fnfFmId),
         dialMode: cleanStr(sub.dialMode),
+        dialModeV6: cleanStr(sub.dialModeV6),
         fpMode: cleanStr(sub.fpMode) || 'random_list',
         fpCustom: cleanStr(sub.fpCustom),
         alpnMode: cleanStr(sub.alpnMode) || 'random_list',
@@ -499,6 +502,7 @@ function migrateLegacyConfig(config) {
             outputFormat: p.outputFormat === 'base64' ? 'base64' : 'plain',
             fragmentMode: ['none', 'tls_fragment', 'tls_record_fragment', 'fnf'].includes(p.fragmentMode) ? p.fragmentMode : 'none',
             dialMode: cleanStr(p.dialMode),
+            dialModeV6: cleanStr(p.dialModeV6),
             genModes: Array.isArray(p.genModes) && p.genModes.length ? p.genModes : ['ip_tls'],
             allowedTransports: normalizeTransports(p.allowedTransports),
             ipPoolMode: normalizePoolMode(p.ipPoolMode, p.relayEnabled === false),
@@ -1301,6 +1305,7 @@ function decodeUriConfig(conf) {
             if (key === 'headers') result.origHeaders = parsePipeHeaders(val);
             if (key === 'ed' || key === 'max_early_data' || key === 'early_data_length') result.earlyDataLength = val;
             if (key === 'early_data_header_name') result.earlyDataName = val;
+            if (key.toLowerCase() === 'dialmode') result.dialMode = val;
         });
     }
     result.transport = normalizeTransportType(result.type || 'tcp');
@@ -1339,6 +1344,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws']), stats = null
             packetEncoding: out.packet_encoding || '',
             earlyDataLength: out.transport?.max_early_data ? String(out.transport.max_early_data) : '',
             earlyDataName: out.transport?.early_data_header_name || '',
+            dialMode: cleanStr(out.dialMode || out.dialmode || ''),
             origHeaders,
             net: tr, type: tr, transport: tr
         };
@@ -1377,6 +1383,7 @@ function extractOutboundFromJson(out, allowedSet = new Set(['ws']), stats = null
             alpn: Array.isArray(tlsSet.alpn) ? tlsSet.alpn.join(',') : '',
             allowInsecure: !!tlsSet.allowInsecure,
             ech: tlsSet.echConfigList || '',
+            dialMode: cleanStr(out.dialMode || out.dialmode || stream.dialMode || ''),
             origHeaders,
             net: tr, type: tr, transport: tr
         };
@@ -2146,6 +2153,14 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
     const effInsecure = sub.allowInsecure === 'original' ? !!parsedServer.allowInsecure : !!sub.allowInsecure;
     const pktRaw = cleanStr(sub.packetEncoding);
     const effPacketEnc = pktRaw.toLowerCase() === 'original' ? cleanStr(parsedServer.packetEncoding) : (pktRaw.toLowerCase() === 'none' ? '' : pktRaw);
+    const resolveDm = (raw) => {
+        const s = cleanStr(raw), low = s.toLowerCase();
+        if (!s || low === 'none') return '';
+        return low === 'original' ? cleanStr(parsedServer.dialMode || parsedServer.dialmode) : s;
+    };
+    const effDialMode = resolveDm(sub.dialMode);
+    const dmV6Raw = cleanStr(sub.dialModeV6);
+    const effDialModeV6 = dmV6Raw ? resolveDm(dmV6Raw) : effDialMode;
     const origEchSplit = (sub.echKeepOriginal && parsedServer.ech) ? splitEchInput(parsedServer.ech, '') : null;
     const effEchDom = origEchSplit ? origEchSplit.domain : sub.echConfig;
     const effEchDns = origEchSplit ? origEchSplit.dns : sub.echDns;
@@ -2187,7 +2202,7 @@ async function generateServerVariants(parsedServer, serverType, sub, ipv4List, i
             echDomain: tlsEnabled ? effEchDom : '',
             echDns: tlsEnabled ? effEchDns : '',
             echSingboxMode: sub.echSingboxMode,
-            dialMode: sub.dialMode || ''
+            dialMode: isIpv6(serverAddr) ? effDialModeV6 : effDialMode
         }));
     };
 
@@ -3076,19 +3091,24 @@ const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhtt
 
 const TG_DIAL_MODE_PRESETS = ['Decoy222.auto.chatgpt.com', 'oob.0', 'oob.0,0', 'ttl.10'];
 
-function tgBuildDialModeView(curVal, setPrefix, custCb, backCb, title) {
-    const cur = cleanStr(curVal);
+function tgBuildDialModeView(curVal, setPrefix, custCb, backCb, title, isV6 = false) {
+    const cur = cleanStr(curVal), low = cur.toLowerCase();
+    const clearRow = isV6
+        ? [{ text: `${!cur ? '✓ ' : ''}↺ Same as Default`, callback_data: `${setPrefix}off` }, { text: `${low === 'none' ? '✓ ' : ''}✖ Omit on IPv6`, callback_data: `${setPrefix}none` }]
+        : [{ text: '✏️ Custom...', callback_data: custCb }, { text: '✖ Clear (None)', callback_data: `${setPrefix}off` }];
     const rows = [
         [{ text: `${cur === TG_DIAL_MODE_PRESETS[0] ? '✓ ' : ''}${TG_DIAL_MODE_PRESETS[0]}`, callback_data: `${setPrefix}${TG_DIAL_MODE_PRESETS[0]}` }],
         TG_DIAL_MODE_PRESETS.slice(1).map(p => ({ text: `${cur === p ? '✓ ' : ''}${p}`, callback_data: `${setPrefix}${p}` })),
-        [{ text: '✏️ Custom...', callback_data: custCb }, { text: '✖ Clear (None)', callback_data: `${setPrefix}off` }],
-        [{ text: '« Back', callback_data: backCb }]
+        [{ text: `${low === 'original' ? '✓ ' : ''}🧬 Keep Original`, callback_data: `${setPrefix}original` }],
+        clearRow,
+        ...(isV6 ? [[{ text: '✏️ Custom...', callback_data: custCb }, { text: '« Back', callback_data: backCb }]] : [[{ text: '« Back', callback_data: backCb }]])
     ];
+    const curLabel = !cur ? (isV6 ? 'Same as Default' : 'None (omitted)') : (low === 'none' ? 'Omit on IPv6' : cur);
     return {
         text:
             `<b>🎭 ${tgEscapeHtml(title)}</b>\n` +
-            `Current: <code>${tgEscapeHtml(cur || 'None (omitted)')}</code>\n\n` +
-            `<i>For Cloudflare CDN/Worker use <code>Decoy222.auto.chatgpt.com</code> (leave Final Mask empty). For IPv6 use <code>oob.0</code>.</i>`,
+            `Current: <code>${tgEscapeHtml(curLabel)}</code>\n\n` +
+            `<i>Use <code>Decoy222.auto.chatgpt.com</code> for CDN/Worker (leave Final Mask empty) or <code>oob.0</code> for Cloudflare IPv6.</i>`,
         kb: { inline_keyboard: rows }
     };
 }
@@ -3361,6 +3381,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             fnfCsId: isFnf ? (config.csPresets?.[0]?.id || '') : '',
             fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
             dialMode: cleanStr(prefs.dialMode),
+            dialModeV6: cleanStr(prefs.dialModeV6),
             fpMode: isFnf ? 'unsafe' : 'random_list',
             genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
             allowedTransports: normalizeTransports(prefs.allowedTransports),
@@ -3452,7 +3473,7 @@ function tgBuildConvertSettingsView(config, hasLast = false) {
         `<b>⚙️ Quick Convert — Custom Settings</b>\n` +
         (p.presetSubId ? `<i>Note: Changing any setting below switches mode from Sub Preset to Custom Settings.</i>\n\n` : '\n') +
         `Core: <b>${p.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b>\n` +
-        `Method: <b>${fragLabel}</b> · Dial: <code>${tgEscapeHtml(p.dialMode || 'None')}</code>\nModes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
+        `Method: <b>${fragLabel}</b> · Dial: <code>${tgEscapeHtml(p.dialMode || 'None')}</code>${p.dialModeV6 ? ` · v6: <code>${tgEscapeHtml(p.dialModeV6)}</code>` : ''}\nModes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
 
     const rows = [
         ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
@@ -3482,7 +3503,7 @@ function tgBuildConvertSettingsView(config, hasLast = false) {
             { text: `DPI Headers: ${p.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: 'conv_t:randomizeHeaders' },
             { text: '↺ Reset Default', callback_data: 'conv_reset' }
         ],
-        [{ text: `🎭 Dial Mode: ${tgShort(p.dialMode || 'None', 20)}`, callback_data: 'conv_dm' }],
+        [{ text: `🎭 Dial: ${tgShort(p.dialMode || 'None', 12)}`, callback_data: 'conv_dm' }, { text: `🎭 v6: ${tgShort(p.dialModeV6 || 'Same', 12)}`, callback_data: 'conv_dm6' }],
         [{ text: '« Quick Convert', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]
     ];
     return { text, kb: { inline_keyboard: rows } };
@@ -3811,6 +3832,18 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const cur = cleanStr(tgGetConvertPrefs(config).dialMode);
         return t.prompt('conv_dm', `🎭 Current Dial Mode: <code>${tgEscapeHtml(cur || 'None')}</code>\n\nSend custom <b>dialMode</b> value (e.g. <code>Decoy222.auto.chatgpt.com</code> or <code>oob.0</code>, or <code>-</code> to clear):`, 'conv_dm');
     }
+    if (data === 'conv_dm6') return t.show(tgBuildDialModeView(tgGetConvertPrefs(config).dialModeV6, 'conv_dm6s:', 'conv_dm6c', 'conv_cfg', 'Quick Convert — Dial Mode (IPv6)', true));
+    if (data.startsWith('conv_dm6s:')) {
+        const val = data.slice(10);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.dialModeV6 = val === 'off' ? '' : val;
+        config.telegramConvertPrefs = prefs;
+        return t.show(tgBuildConvertSettingsView(await saveConfig(env, config), await tgHasLastConv()), 'IPv6 Dial Mode updated!');
+    }
+    if (data === 'conv_dm6c') {
+        const cur = cleanStr(tgGetConvertPrefs(config).dialModeV6);
+        return t.prompt('conv_dm6', `🎭 Current IPv6 Dial Mode: <code>${tgEscapeHtml(cur || 'Same as Default')}</code>\n\nSend custom IPv6 <b>dialMode</b> value (e.g. <code>oob.0</code>, <code>none</code> to omit, or <code>-</code> for Same as Default):`, 'conv_dm6');
+    }
     if (data === 'conv_reset') return t.confirm('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
     if (data === 'conv_reset_ok') {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
@@ -4059,17 +4092,18 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
     if (await handleManageTextInput(st, text, chatId, env, config)) return;
     if (await handleSubEditorTextInput(st, text, chatId, env, config)) return;
 
-    if (st.mode === 'conv_dm') {
+    if (st.mode === 'conv_dm' || st.mode === 'conv_dm6') {
         const val = cleanStr(text);
+        const isV6 = st.mode === 'conv_dm6';
         const prefs = tgGetConvertPrefs(config);
-        prefs.dialMode = val === '-' ? '' : val;
+        prefs[isV6 ? 'dialModeV6' : 'dialMode'] = val === '-' ? '' : val;
         config.telegramConvertPrefs = prefs;
         delete st.mode;
         await tgSetState(env, chatId, st);
         const saved = await saveConfig(env, config);
         const hasLast = !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
         const v = tgBuildConvertSettingsView(saved, hasLast);
-        return tgSend(token, chatId, `✅ Dial Mode updated!\n\n${v.text}`, v.kb);
+        return tgSend(token, chatId, `✅ ${isV6 ? 'IPv6 ' : ''}Dial Mode updated!\n\n${v.text}`, v.kb);
     }
     if (st.mode === 'edit_web') {
         const webUrl = /^https?:\/\//i.test(text) ? text : ('https://' + text);
@@ -5098,8 +5132,11 @@ function tgBuildSubFragView(config, idx) {
         csList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfCsId === p.id ? '✓ ' : ''}CS: ${tgShort(p.name, 28)}`, callback_data: `se_cs:${idx}:${i}` }]));
         fmList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfFmId === p.id ? '✓ ' : ''}FM: ${tgShort(p.name, 28)}`, callback_data: `se_fmp:${idx}:${i}` }]));
     }
-    info += `\nDial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>`;
-    rows.push([{ text: `🎭 Dial Mode: ${tgShort(sub.dialMode || 'None', 20)}`, callback_data: `se_dm:${idx}` }]);
+    info += `\nDial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>` + (sub.dialModeV6 ? ` · v6: <code>${tgEscapeHtml(sub.dialModeV6)}</code>` : '');
+    rows.push([
+        { text: `🎭 Dial: ${tgShort(sub.dialMode || 'None', 12)}`, callback_data: `se_dm:${idx}` },
+        { text: `🎭 v6: ${tgShort(sub.dialModeV6 || 'Same', 12)}`, callback_data: `se_dm6:${idx}` }
+    ]);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: info, kb: { inline_keyboard: rows } };
 }
@@ -5303,6 +5340,13 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
         return t.show(tgBuildSubFragView(await saveConfig(env, config), idx), 'Dial Mode updated!');
     }
     if (cmd === 'se_dmc') return t.prompt('se_dm', `🎭 Current Dial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>\n\nSend custom <b>dialMode</b> value (e.g. <code>Decoy222.auto.chatgpt.com</code> or <code>oob.0</code>, or <code>-</code> to clear):`, `se_dm:${idx}`, { targetIdx: idx });
+    if (cmd === 'se_dm6') return t.show(tgBuildDialModeView(sub.dialModeV6, `se_dm6s:${idx}:`, `se_dm6c:${idx}`, `se_frag:${idx}`, `Dial Mode (IPv6) — ${sub.name}`, true));
+    if (cmd === 'se_dm6s') {
+        const val = parts.slice(2).join(':');
+        sub.dialModeV6 = val === 'off' ? '' : val;
+        return t.show(tgBuildSubFragView(await saveConfig(env, config), idx), 'IPv6 Dial Mode updated!');
+    }
+    if (cmd === 'se_dm6c') return t.prompt('se_dm6', `🎭 Current IPv6 Dial Mode: <code>${tgEscapeHtml(sub.dialModeV6 || 'Same as Default')}</code>\n\nSend custom IPv6 <b>dialMode</b> (e.g. <code>oob.0</code>, <code>none</code> to omit, or <code>-</code> for Same as Default):`, `se_dm6:${idx}`, { targetIdx: idx });
     if (cmd === 'se_ptg') {
         const key = parts[2] === 'n' ? 'customPortsNoTLS' : 'customPortsTLS', port = parseInt(parts[3], 10);
         const set = new Set(sub[key] || []);
@@ -5374,6 +5418,7 @@ async function handleSubEditorTextInput(st, text, chatId, env, config) {
     } else if (mode === 'se_extra') sub.extraServers = isClear ? '' : text.trim();
     else if (mode === 'se_fdel') { sub.fragmentFallbackDelay = val || '450ms'; viewFn = () => tgBuildSubFragView(config, idx); }
     else if (mode === 'se_dm') { sub.dialMode = isClear ? '' : val; viewFn = () => tgBuildSubFragView(config, idx); }
+    else if (mode === 'se_dm6') { sub.dialModeV6 = isClear ? '' : val; viewFn = () => tgBuildSubFragView(config, idx); }
     else if (mode === 'se_echc') {
         if (isClear) { sub.echConfig = ''; sub.echDns = ''; }
         else { const ech = splitEchInput(val, ''); sub.echConfig = ech.domain; sub.echDns = ech.dns; }
@@ -6855,9 +6900,17 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <select id="qc-spoof-select"></select>
                             <input type="text" id="qc-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
                         </div>
-                        <div class="field" style="margin: 0 0 8px;">
-                            <label class="field-label" for="qc-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
-                            <input type="text" id="qc-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
+                        <div class="grid-2" style="gap: 10px 14px; margin: 0 0 8px;">
+                            <div class="field" style="margin:0;">
+                                <label class="field-label" for="qc-dialModeSelect">Dial Mode (Default / IPv4)</label>
+                                <select id="qc-dialModeSelect"></select>
+                                <input type="text" id="qc-dialMode" class="mono hidden" style="margin-top:5px;" placeholder="e.g. Decoy222.auto.chatgpt.com">
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label" for="qc-dialModeV6Select">Dial Mode (IPv6 Override)</label>
+                                <select id="qc-dialModeV6Select"></select>
+                                <input type="text" id="qc-dialModeV6" class="mono hidden" style="margin-top:5px;" placeholder="e.g. oob.0">
+                            </div>
                         </div>
                         <div style="margin-top: 8px;">
                             <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
@@ -7465,12 +7518,6 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
     </nav>
 </div>
 
-<datalist id="dialmode-presets">
-    <option value="Decoy222.auto.chatgpt.com"></option>
-    <option value="oob.0"></option>
-    <option value="oob.0,0"></option>
-    <option value="ttl.10"></option>
-</datalist>
 
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
@@ -7755,10 +7802,20 @@ html.dark .toast-info { background: #1e3a8a; color: #bfdbfe; border-color: #1d4e
                             <select id="sm-fnfFmId"></select>
                         </div>
                     </div>
-                    <div class="field" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
-                        <label class="field-label" for="sm-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
-                        <input type="text" id="sm-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
-                        <div class="hint">For Cloudflare CDN/Worker use <span class="mono">Decoy222.auto.chatgpt.com</span> (leave Final Mask empty). For Cloudflare IPv6 use <span class="mono">oob.0</span>. Emitted on Xray/VMess links.</div>
+                    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="grid-2">
+                            <div class="field">
+                                <label class="field-label" for="sm-dialModeSelect">Dial Mode (Default / IPv4)</label>
+                                <select id="sm-dialModeSelect"></select>
+                                <input type="text" id="sm-dialMode" class="mono hidden" style="margin-top:5px;" placeholder="e.g. Decoy222.auto.chatgpt.com">
+                            </div>
+                            <div class="field">
+                                <label class="field-label" for="sm-dialModeV6Select">Dial Mode (IPv6 Override)</label>
+                                <select id="sm-dialModeV6Select"></select>
+                                <input type="text" id="sm-dialModeV6" class="mono hidden" style="margin-top:5px;" placeholder="e.g. oob.0">
+                            </div>
+                        </div>
+                        <div class="hint">Xray/VMess only. Leave Final Mask empty when using Decoy222.</div>
                         <div id="sm-dialmode-fm-warn" class="hint hidden" style="color: var(--warning);">Note: Decoy222 SNI-Spoofing recommends leaving Final Mask (fm) empty.</div>
                     </div>
                 </div>
@@ -9568,8 +9625,9 @@ function renderSubscriptions() {
         const echBadge = (sub.echConfig || sub.echDns)
             ? '<span class="badge badge-primary">ECH' + (sub.echDns ? '+DNS' : '') + '</span>'
             : '';
-        const dialBadge = sub.dialMode
-            ? '<span class="badge badge-info mono">dialMode: ' + escapeHtml(sub.dialMode) + '</span>'
+        const fmtDm = (v) => v.toLowerCase() === 'original' ? 'Original' : (v.toLowerCase() === 'none' ? 'None' : v);
+        const dialBadge = (sub.dialMode || sub.dialModeV6)
+            ? '<span class="badge badge-info mono">dialMode: ' + escapeHtml([sub.dialMode ? fmtDm(sub.dialMode) : '', sub.dialModeV6 ? ('v6:' + fmtDm(sub.dialModeV6)) : ''].filter(Boolean).join(' · ')) + '</span>'
             : '';
 
         const isDirectDom = sub.domainsMode === 'direct';
@@ -9802,6 +9860,66 @@ function populateSpoofSelect(selId, allowInherit) {
 populateSpoofSelect('cfg-defaultSublinkSpoofSelect', false);
 populateSpoofSelect('sln-spoof-select', true);
 populateSpoofSelect('qc-spoof-select', true);
+
+const DIAL_MODE_OPTIONS = [
+    ['', 'Omit / None (Do not include)'],
+    ['original', 'Keep Original Server'],
+    ['Decoy222.auto.chatgpt.com', 'Decoy222.auto.chatgpt.com (CF CDN/Worker)'],
+    ['oob.0', 'oob.0 (Cloudflare IPv6)'],
+    ['oob.0,0', 'oob.0,0'],
+    ['ttl.10', 'ttl.10'],
+    ['__custom__', 'Custom value...']
+];
+
+const DIAL_MODE_V6_OPTIONS = [
+    ['', 'Same as Default (IPv4 / Domain)'],
+    ['none', 'Omit / None (No dialMode on IPv6)'],
+    ['original', 'Keep Original Server'],
+    ['oob.0', 'oob.0 (Cloudflare IPv6)'],
+    ['oob.0,0', 'oob.0,0'],
+    ['ttl.10', 'ttl.10'],
+    ['Decoy222.auto.chatgpt.com', 'Decoy222.auto.chatgpt.com'],
+    ['__custom__', 'Custom value...']
+];
+
+function populateDialModeSelect(selId, isV6 = false) {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    sel.innerHTML = '';
+    (isV6 ? DIAL_MODE_V6_OPTIONS : DIAL_MODE_OPTIONS).forEach(([val, lbl]) => {
+        const o = document.createElement('option');
+        o.value = val; o.textContent = lbl;
+        sel.appendChild(o);
+    });
+}
+populateDialModeSelect('sm-dialModeSelect');
+populateDialModeSelect('sm-dialModeV6Select', true);
+populateDialModeSelect('qc-dialModeSelect');
+populateDialModeSelect('qc-dialModeV6Select', true);
+
+function loadDialModeInputs(selId, custId, rawVal, isV6 = false) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    const v = cleanStr(rawVal), low = v.toLowerCase();
+    const list = isV6 ? DIAL_MODE_V6_OPTIONS : DIAL_MODE_OPTIONS;
+    const matched = !v
+        ? ''
+        : (low === 'none' ? (isV6 ? 'none' : '') : (list.find(([k]) => k && k !== '__custom__' && k.toLowerCase() === low)?.[0] || null));
+    if (matched !== null) {
+        sel.value = matched;
+        cust.value = '';
+        cust.classList.add('hidden');
+    } else {
+        sel.value = '__custom__';
+        cust.value = v;
+        cust.classList.remove('hidden');
+    }
+}
+
+function readDialModeInputs(selId, custId) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    if (!sel) return '';
+    return sel.value === '__custom__' ? cust.value.trim() : sel.value;
+}
 
 function loadSpoofInputs(selId, custId, rawVal) {
     const sel = document.getElementById(selId), cust = document.getElementById(custId);
@@ -10801,7 +10919,11 @@ function syncSubModalVisibility() {
     });
     document.getElementById('sm-frag-delay-wrap').classList.toggle('hidden', method !== 'tls_fragment');
     document.getElementById('sm-fnf-wrap').classList.toggle('hidden', method !== 'fnf');
-    const dmWarn = /^decoy222/i.test(document.getElementById('sm-dialMode').value.trim()) && method === 'fnf' && !!document.getElementById('sm-fnfFmId').value;
+    const smDmVal = readDialModeInputs('sm-dialModeSelect', 'sm-dialMode');
+    const smDmV6Val = readDialModeInputs('sm-dialModeV6Select', 'sm-dialModeV6');
+    document.getElementById('sm-dialMode').classList.toggle('hidden', document.getElementById('sm-dialModeSelect').value !== '__custom__');
+    document.getElementById('sm-dialModeV6').classList.toggle('hidden', document.getElementById('sm-dialModeV6Select').value !== '__custom__');
+    const dmWarn = (/^decoy222/i.test(smDmVal) || /^decoy222/i.test(smDmV6Val)) && method === 'fnf' && !!document.getElementById('sm-fnfFmId').value;
     document.getElementById('sm-dialmode-fm-warn').classList.toggle('hidden', !dmWarn);
 
     const coreSel = document.getElementById('sm-coreType');
@@ -11006,7 +11128,10 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
     syncSubModalVisibility();
 }));
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-dialModeSelect').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-dialMode').addEventListener('input', syncSubModalVisibility);
+document.getElementById('sm-dialModeV6Select').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-dialModeV6').addEventListener('input', syncSubModalVisibility);
 document.getElementById('sm-fnfFmId').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
@@ -11035,6 +11160,7 @@ const SUB_VAL_DEFAULTS = {
     name: '', path: '/sub', coreType: 'singbox', outputFormat: 'plain',
     extraServers: '', fragmentFallbackDelay: '450ms', fnfCsId: '', fnfFmId: '',
     dialMode: '',
+    dialModeV6: '',
     echConfig: '', echDns: '', echSingboxMode: 'modern',
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
@@ -11093,6 +11219,8 @@ window.openSubModal = (idx = -1) => {
     };
     loadEdMode('sm-earlyDataLengthMode', 'sm-earlyDataLength', sub.earlyDataLength);
     loadEdMode('sm-earlyDataNameMode', 'sm-earlyDataName', sub.earlyDataName);
+    loadDialModeInputs('sm-dialModeSelect', 'sm-dialMode', sub.dialMode);
+    loadDialModeInputs('sm-dialModeV6Select', 'sm-dialModeV6', sub.dialModeV6, true);
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
@@ -11145,6 +11273,8 @@ function collectSubFromModal() {
     };
     out.earlyDataLength = readEdVal('sm-earlyDataLengthMode', 'sm-earlyDataLength');
     out.earlyDataName = readEdVal('sm-earlyDataNameMode', 'sm-earlyDataName');
+    out.dialMode = readDialModeInputs('sm-dialModeSelect', 'sm-dialMode');
+    out.dialModeV6 = readDialModeInputs('sm-dialModeV6Select', 'sm-dialModeV6');
     if (!out.allowedTransports.length) out.allowedTransports = ['ws'];
     SUB_POOL_KEYS.forEach(k => {
         out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
@@ -11786,8 +11916,11 @@ function syncQcOptionsVisibility() {
         showQcTok ? 'Timed Token' : '',
         hasSpoof ? 'Spoof UA' : ''
     ].filter(Boolean);
-    const dialModeVal = document.getElementById('qc-dialMode').value.trim();
-    if (dialModeVal) ov.push('dialMode');
+    document.getElementById('qc-dialMode').classList.toggle('hidden', document.getElementById('qc-dialModeSelect').value !== '__custom__');
+    document.getElementById('qc-dialModeV6').classList.toggle('hidden', document.getElementById('qc-dialModeV6Select').value !== '__custom__');
+    const dialModeVal = readDialModeInputs('qc-dialModeSelect', 'qc-dialMode');
+    const dialModeV6Val = readDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6');
+    if (dialModeVal || dialModeV6Val) ov.push(dialModeV6Val ? (dialModeVal ? 'dialMode+v6' : 'dialModeV6') : 'dialMode');
     document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
 
@@ -11809,7 +11942,10 @@ document.getElementById('qc-fragmentMode').addEventListener('change', () => {
 });
 document.getElementById('qc-proxyAuthMode').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-extraServers').addEventListener('input', syncQcOptionsVisibility);
+document.getElementById('qc-dialModeSelect').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-dialMode').addEventListener('input', syncQcOptionsVisibility);
+document.getElementById('qc-dialModeV6Select').addEventListener('change', syncQcOptionsVisibility);
+document.getElementById('qc-dialModeV6').addEventListener('input', syncQcOptionsVisibility);
 bindPoolOverrideEvents('qc', syncQcOptionsVisibility);
 document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
 
@@ -11826,7 +11962,8 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = 'random_list';
         document.getElementById('qc-echConfig').value = '';
         document.getElementById('qc-echDns').value = '';
-        document.getElementById('qc-dialMode').value = '';
+        loadDialModeInputs('qc-dialModeSelect', 'qc-dialMode', '');
+        loadDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6', '', true);
         document.getElementById('qc-extraServers').value = '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
         document.getElementById('qc-allowInsecure').value = 'true';
@@ -11860,7 +11997,8 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = ['random_list', 'h3', 'h2', 'http/1.1', 'none'].includes(sub.alpnMode) ? sub.alpnMode : 'random_list';
         document.getElementById('qc-echConfig').value = sub.echConfig || '';
         document.getElementById('qc-echDns').value = sub.echDns || '';
-        document.getElementById('qc-dialMode').value = sub.dialMode || '';
+        loadDialModeInputs('qc-dialModeSelect', 'qc-dialMode', sub.dialMode || '');
+        loadDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6', sub.dialModeV6 || '', true);
         document.getElementById('qc-extraServers').value = sub.extraServers || '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
         document.getElementById('qc-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
@@ -11912,7 +12050,8 @@ window.runQuickConvert = async () => {
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
         fnfFmId: document.getElementById('qc-fnfFmId').value,
-        dialMode: document.getElementById('qc-dialMode').value.trim(),
+        dialMode: readDialModeInputs('qc-dialModeSelect', 'qc-dialMode'),
+        dialModeV6: readDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6'),
         fpMode: document.getElementById('qc-fpMode').value,
         alpnMode: document.getElementById('qc-alpnMode').value,
         echConfig: document.getElementById('qc-echConfig').value.trim(),

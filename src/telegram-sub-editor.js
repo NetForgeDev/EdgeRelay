@@ -130,8 +130,11 @@ function tgBuildSubFragView(config, idx) {
         csList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfCsId === p.id ? '✓ ' : ''}CS: ${tgShort(p.name, 28)}`, callback_data: `se_cs:${idx}:${i}` }]));
         fmList.slice(0, 4).forEach((p, i) => rows.push([{ text: `${sub.fnfFmId === p.id ? '✓ ' : ''}FM: ${tgShort(p.name, 28)}`, callback_data: `se_fmp:${idx}:${i}` }]));
     }
-    info += `\nDial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>`;
-    rows.push([{ text: `🎭 Dial Mode: ${tgShort(sub.dialMode || 'None', 20)}`, callback_data: `se_dm:${idx}` }]);
+    info += `\nDial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>` + (sub.dialModeV6 ? ` · v6: <code>${tgEscapeHtml(sub.dialModeV6)}</code>` : '');
+    rows.push([
+        { text: `🎭 Dial: ${tgShort(sub.dialMode || 'None', 12)}`, callback_data: `se_dm:${idx}` },
+        { text: `🎭 v6: ${tgShort(sub.dialModeV6 || 'Same', 12)}`, callback_data: `se_dm6:${idx}` }
+    ]);
     rows.push([{ text: '« Edit Profile', callback_data: `se:${idx}` }]);
     return { text: info, kb: { inline_keyboard: rows } };
 }
@@ -335,6 +338,13 @@ async function handleSubEditorCallback(cb, env, config, t = createTgCtx(cb, env,
         return t.show(tgBuildSubFragView(await saveConfig(env, config), idx), 'Dial Mode updated!');
     }
     if (cmd === 'se_dmc') return t.prompt('se_dm', `🎭 Current Dial Mode: <code>${tgEscapeHtml(sub.dialMode || 'None')}</code>\n\nSend custom <b>dialMode</b> value (e.g. <code>Decoy222.auto.chatgpt.com</code> or <code>oob.0</code>, or <code>-</code> to clear):`, `se_dm:${idx}`, { targetIdx: idx });
+    if (cmd === 'se_dm6') return t.show(tgBuildDialModeView(sub.dialModeV6, `se_dm6s:${idx}:`, `se_dm6c:${idx}`, `se_frag:${idx}`, `Dial Mode (IPv6) — ${sub.name}`, true));
+    if (cmd === 'se_dm6s') {
+        const val = parts.slice(2).join(':');
+        sub.dialModeV6 = val === 'off' ? '' : val;
+        return t.show(tgBuildSubFragView(await saveConfig(env, config), idx), 'IPv6 Dial Mode updated!');
+    }
+    if (cmd === 'se_dm6c') return t.prompt('se_dm6', `🎭 Current IPv6 Dial Mode: <code>${tgEscapeHtml(sub.dialModeV6 || 'Same as Default')}</code>\n\nSend custom IPv6 <b>dialMode</b> (e.g. <code>oob.0</code>, <code>none</code> to omit, or <code>-</code> for Same as Default):`, `se_dm6:${idx}`, { targetIdx: idx });
     if (cmd === 'se_ptg') {
         const key = parts[2] === 'n' ? 'customPortsNoTLS' : 'customPortsTLS', port = parseInt(parts[3], 10);
         const set = new Set(sub[key] || []);
@@ -406,6 +416,7 @@ async function handleSubEditorTextInput(st, text, chatId, env, config) {
     } else if (mode === 'se_extra') sub.extraServers = isClear ? '' : text.trim();
     else if (mode === 'se_fdel') { sub.fragmentFallbackDelay = val || '450ms'; viewFn = () => tgBuildSubFragView(config, idx); }
     else if (mode === 'se_dm') { sub.dialMode = isClear ? '' : val; viewFn = () => tgBuildSubFragView(config, idx); }
+    else if (mode === 'se_dm6') { sub.dialModeV6 = isClear ? '' : val; viewFn = () => tgBuildSubFragView(config, idx); }
     else if (mode === 'se_echc') {
         if (isClear) { sub.echConfig = ''; sub.echDns = ''; }
         else { const ech = splitEchInput(val, ''); sub.echConfig = ech.domain; sub.echDns = ech.dns; }

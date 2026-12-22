@@ -1,4 +1,4 @@
-# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.10.0)
+# EdgeRelay — Technical Project Handoff & Architecture Spec (v3.11.0)
 
 This repository is **EdgeRelay** (`https://github.com/NetForgeDev/EdgeRelay`), licensed under **GNU AGPL-3.0**.
 It is a **single-file Cloudflare Workers & Pages application (`worker.js`)** backed by **Cloudflare KV (`env.KV`)** that acts simultaneously as:
@@ -79,7 +79,7 @@ Requests are routed strictly in this order:
   - `addressSelector` (IPv4, IPv4 CIDR, IPv6, IPv6 CIDR via `BigInt`, domains).
   - `resolveSubResources` (supports Global or per-subscription Custom `ipPoolMode`, `domainsMode`, `portsMode`; Pages domains excluded from No-TLS).
   - `generateServerVariants` supports independent 3-mode overrides (`global` / `custom` / `direct`) on `ipPoolMode`, `domainsMode` (`direct` = no Worker relay, keeps original Host/SNI/Path), and `portsMode` (`direct` = keeps original server port), enabling any combination (classic Relay, Clean CF IP + Ports without Worker relay, or pure Direct passthrough) while still applying Core formatting, Fragment/F&F, ECH+DNS, FP, ALPN, Headers, Packet Encoding & EarlyData.
-  - `formatVariantsOutput`, `toSingboxOutbound` + `buildSingboxDnsBlock` (`modern` Sing-box 1.12–1.14+ typed DNS + `domain_resolver`, `legacy` 1.10–1.11, `outbound_only`), `buildXrayUriParams` + `toStandardUri` + `buildXrayEchValue` (Xray `ech=domain+dns`, Patterniha F&F `cs`/`fm`/`fp=unsafe`/`headerType=none`, optional `dialMode` SNI-Spoofing / socket mode emitted independently on Xray/VMess — `Decoy222.*` TLS-only).
+  - `formatVariantsOutput`, `toSingboxOutbound` + `buildSingboxDnsBlock` (`modern` Sing-box 1.12–1.14+ typed DNS + `domain_resolver`, `legacy` 1.10–1.11, `outbound_only`), `buildXrayUriParams` + `toStandardUri` + `buildXrayEchValue` (Xray `ech=domain+dns`, Patterniha F&F `cs`/`fm`/`fp=unsafe`/`headerType=none`, optional `dialMode` & IPv6-specific `dialModeV6` override [selected automatically via `isIpv6(serverAddr)`, supporting `Same as Default`, `none`, `original`, presets & custom] — emitted independently on Xray/VMess, `Decoy222.*` TLS-only).
 - **GeoIP Provider Chain & 50-Subrequest Protection:**
   - `resolveHostToIp` (Cloudflare DoH JSON `A`/`AAAA`), `extractGeoResult` (auto-detects `country_code`/`countryCode`/`country`/`ip`/`flag` + custom dot-path mapping), `buildProviderUrl` (`{ip}` vs `{query}`), `queryGeoProvider` (`single_get`, `single_post`, `batch_countryis`, `batch_ipapi`), `lookupGeoBatch`.
   - Tracks a subrequest budget (`maxBudget = 38`) to stay safely under Cloudflare Workers Free Plan's **50-subrequest limit**. Skips DoH when providers only use `{query}`. Unresolved overflow hosts are returned in `pendingGeoHosts` and hydrated in 15-host client-side chunks via `POST /geo-lookup`.

@@ -258,9 +258,17 @@
                             <select id="qc-spoof-select"></select>
                             <input type="text" id="qc-spoof-custom" class="mono hidden" style="margin-top:6px;" placeholder="Enter custom User-Agent...">
                         </div>
-                        <div class="field" style="margin: 0 0 8px;">
-                            <label class="field-label" for="qc-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
-                            <input type="text" id="qc-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
+                        <div class="grid-2" style="gap: 10px 14px; margin: 0 0 8px;">
+                            <div class="field" style="margin:0;">
+                                <label class="field-label" for="qc-dialModeSelect">Dial Mode (Default / IPv4)</label>
+                                <select id="qc-dialModeSelect"></select>
+                                <input type="text" id="qc-dialMode" class="mono hidden" style="margin-top:5px;" placeholder="e.g. Decoy222.auto.chatgpt.com">
+                            </div>
+                            <div class="field" style="margin:0;">
+                                <label class="field-label" for="qc-dialModeV6Select">Dial Mode (IPv6 Override)</label>
+                                <select id="qc-dialModeV6Select"></select>
+                                <input type="text" id="qc-dialModeV6" class="mono hidden" style="margin-top:5px;" placeholder="e.g. oob.0">
+                            </div>
                         </div>
                         <div style="margin-top: 8px;">
                             <label class="switch"><input type="checkbox" id="qc-dedupe" checked> <span>Remove Duplicate Servers</span></label>
@@ -868,12 +876,6 @@
     </nav>
 </div>
 
-<datalist id="dialmode-presets">
-    <option value="Decoy222.auto.chatgpt.com"></option>
-    <option value="oob.0"></option>
-    <option value="oob.0,0"></option>
-    <option value="ttl.10"></option>
-</datalist>
 
 <!-- Subscription Editor Modal -->
 <div id="sub-modal" class="modal-backdrop hidden">
@@ -1158,10 +1160,20 @@
                             <select id="sm-fnfFmId"></select>
                         </div>
                     </div>
-                    <div class="field" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
-                        <label class="field-label" for="sm-dialMode">Dial Mode — SNI-Spoofing / Xray (optional)</label>
-                        <input type="text" id="sm-dialMode" class="mono" list="dialmode-presets" placeholder="e.g. Decoy222.auto.chatgpt.com or oob.0 (blank = omit)">
-                        <div class="hint">For Cloudflare CDN/Worker use <span class="mono">Decoy222.auto.chatgpt.com</span> (leave Final Mask empty). For Cloudflare IPv6 use <span class="mono">oob.0</span>. Emitted on Xray/VMess links.</div>
+                    <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);">
+                        <div class="grid-2">
+                            <div class="field">
+                                <label class="field-label" for="sm-dialModeSelect">Dial Mode (Default / IPv4)</label>
+                                <select id="sm-dialModeSelect"></select>
+                                <input type="text" id="sm-dialMode" class="mono hidden" style="margin-top:5px;" placeholder="e.g. Decoy222.auto.chatgpt.com">
+                            </div>
+                            <div class="field">
+                                <label class="field-label" for="sm-dialModeV6Select">Dial Mode (IPv6 Override)</label>
+                                <select id="sm-dialModeV6Select"></select>
+                                <input type="text" id="sm-dialModeV6" class="mono hidden" style="margin-top:5px;" placeholder="e.g. oob.0">
+                            </div>
+                        </div>
+                        <div class="hint">Xray/VMess only. Leave Final Mask empty when using Decoy222.</div>
                         <div id="sm-dialmode-fm-warn" class="hint hidden" style="color: var(--warning);">Note: Decoy222 SNI-Spoofing recommends leaving Final Mask (fm) empty.</div>
                     </div>
                 </div>

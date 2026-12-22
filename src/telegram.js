@@ -171,19 +171,24 @@ const TG_TRANSPORT_ITEMS = [['ws', 'WS'], ['httpupgrade', 'HTTPUpgrade'], ['xhtt
 
 const TG_DIAL_MODE_PRESETS = ['Decoy222.auto.chatgpt.com', 'oob.0', 'oob.0,0', 'ttl.10'];
 
-function tgBuildDialModeView(curVal, setPrefix, custCb, backCb, title) {
-    const cur = cleanStr(curVal);
+function tgBuildDialModeView(curVal, setPrefix, custCb, backCb, title, isV6 = false) {
+    const cur = cleanStr(curVal), low = cur.toLowerCase();
+    const clearRow = isV6
+        ? [{ text: `${!cur ? '✓ ' : ''}↺ Same as Default`, callback_data: `${setPrefix}off` }, { text: `${low === 'none' ? '✓ ' : ''}✖ Omit on IPv6`, callback_data: `${setPrefix}none` }]
+        : [{ text: '✏️ Custom...', callback_data: custCb }, { text: '✖ Clear (None)', callback_data: `${setPrefix}off` }];
     const rows = [
         [{ text: `${cur === TG_DIAL_MODE_PRESETS[0] ? '✓ ' : ''}${TG_DIAL_MODE_PRESETS[0]}`, callback_data: `${setPrefix}${TG_DIAL_MODE_PRESETS[0]}` }],
         TG_DIAL_MODE_PRESETS.slice(1).map(p => ({ text: `${cur === p ? '✓ ' : ''}${p}`, callback_data: `${setPrefix}${p}` })),
-        [{ text: '✏️ Custom...', callback_data: custCb }, { text: '✖ Clear (None)', callback_data: `${setPrefix}off` }],
-        [{ text: '« Back', callback_data: backCb }]
+        [{ text: `${low === 'original' ? '✓ ' : ''}🧬 Keep Original`, callback_data: `${setPrefix}original` }],
+        clearRow,
+        ...(isV6 ? [[{ text: '✏️ Custom...', callback_data: custCb }, { text: '« Back', callback_data: backCb }]] : [[{ text: '« Back', callback_data: backCb }]])
     ];
+    const curLabel = !cur ? (isV6 ? 'Same as Default' : 'None (omitted)') : (low === 'none' ? 'Omit on IPv6' : cur);
     return {
         text:
             `<b>🎭 ${tgEscapeHtml(title)}</b>\n` +
-            `Current: <code>${tgEscapeHtml(cur || 'None (omitted)')}</code>\n\n` +
-            `<i>For Cloudflare CDN/Worker use <code>Decoy222.auto.chatgpt.com</code> (leave Final Mask empty). For IPv6 use <code>oob.0</code>.</i>`,
+            `Current: <code>${tgEscapeHtml(curLabel)}</code>\n\n` +
+            `<i>Use <code>Decoy222.auto.chatgpt.com</code> for CDN/Worker (leave Final Mask empty) or <code>oob.0</code> for Cloudflare IPv6.</i>`,
         kb: { inline_keyboard: rows }
     };
 }
@@ -456,6 +461,7 @@ function tgResolveConvertOptions(config, forceAutoFlag = null) {
             fnfCsId: isFnf ? (config.csPresets?.[0]?.id || '') : '',
             fnfFmId: isFnf ? (config.fmPresets?.[0]?.id || '') : '',
             dialMode: cleanStr(prefs.dialMode),
+            dialModeV6: cleanStr(prefs.dialModeV6),
             fpMode: isFnf ? 'unsafe' : 'random_list',
             genModes: prefs.genModes?.length ? prefs.genModes : ['ip_tls'],
             allowedTransports: normalizeTransports(prefs.allowedTransports),
@@ -547,7 +553,7 @@ function tgBuildConvertSettingsView(config, hasLast = false) {
         `<b>⚙️ Quick Convert — Custom Settings</b>\n` +
         (p.presetSubId ? `<i>Note: Changing any setting below switches mode from Sub Preset to Custom Settings.</i>\n\n` : '\n') +
         `Core: <b>${p.coreType === 'xray' ? 'Xray (URIs)' : 'Sing-box (JSON)'}</b>\n` +
-        `Method: <b>${fragLabel}</b> · Dial: <code>${tgEscapeHtml(p.dialMode || 'None')}</code>\nModes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
+        `Method: <b>${fragLabel}</b> · Dial: <code>${tgEscapeHtml(p.dialMode || 'None')}</code>${p.dialModeV6 ? ` · v6: <code>${tgEscapeHtml(p.dialModeV6)}</code>` : ''}\nModes: <code>${tgEscapeHtml((p.genModes || []).join(', '))}</code>`;
 
     const rows = [
         ...(hasLast ? [[{ text: '🔄 Re-convert Last Input', callback_data: 'conv_rerun' }]] : []),
@@ -577,7 +583,7 @@ function tgBuildConvertSettingsView(config, hasLast = false) {
             { text: `DPI Headers: ${p.randomizeHeaders ? 'ON' : 'OFF'}`, callback_data: 'conv_t:randomizeHeaders' },
             { text: '↺ Reset Default', callback_data: 'conv_reset' }
         ],
-        [{ text: `🎭 Dial Mode: ${tgShort(p.dialMode || 'None', 20)}`, callback_data: 'conv_dm' }],
+        [{ text: `🎭 Dial: ${tgShort(p.dialMode || 'None', 12)}`, callback_data: 'conv_dm' }, { text: `🎭 v6: ${tgShort(p.dialModeV6 || 'Same', 12)}`, callback_data: 'conv_dm6' }],
         [{ text: '« Quick Convert', callback_data: 'conv' }, { text: '🏠 Menu', callback_data: 'menu' }]
     ];
     return { text, kb: { inline_keyboard: rows } };
@@ -906,6 +912,18 @@ async function handleTelegramCallback(cb, env, ctx, config, url) {
         const cur = cleanStr(tgGetConvertPrefs(config).dialMode);
         return t.prompt('conv_dm', `🎭 Current Dial Mode: <code>${tgEscapeHtml(cur || 'None')}</code>\n\nSend custom <b>dialMode</b> value (e.g. <code>Decoy222.auto.chatgpt.com</code> or <code>oob.0</code>, or <code>-</code> to clear):`, 'conv_dm');
     }
+    if (data === 'conv_dm6') return t.show(tgBuildDialModeView(tgGetConvertPrefs(config).dialModeV6, 'conv_dm6s:', 'conv_dm6c', 'conv_cfg', 'Quick Convert — Dial Mode (IPv6)', true));
+    if (data.startsWith('conv_dm6s:')) {
+        const val = data.slice(10);
+        const prefs = tgGetConvertPrefs(config);
+        prefs.dialModeV6 = val === 'off' ? '' : val;
+        config.telegramConvertPrefs = prefs;
+        return t.show(tgBuildConvertSettingsView(await saveConfig(env, config), await tgHasLastConv()), 'IPv6 Dial Mode updated!');
+    }
+    if (data === 'conv_dm6c') {
+        const cur = cleanStr(tgGetConvertPrefs(config).dialModeV6);
+        return t.prompt('conv_dm6', `🎭 Current IPv6 Dial Mode: <code>${tgEscapeHtml(cur || 'Same as Default')}</code>\n\nSend custom IPv6 <b>dialMode</b> value (e.g. <code>oob.0</code>, <code>none</code> to omit, or <code>-</code> for Same as Default):`, 'conv_dm6');
+    }
     if (data === 'conv_reset') return t.confirm('⚠️ Reset all Quick Convert settings back to defaults?', '↺ Yes, Reset', 'conv_reset_ok', 'conv_cfg');
     if (data === 'conv_reset_ok') {
         config.telegramConvertPrefs = structuredClone(DEFAULT_TG_CONVERT_PREFS);
@@ -1154,17 +1172,18 @@ async function handleTelegramMessage(msg, env, ctx, config, url) {
     if (await handleManageTextInput(st, text, chatId, env, config)) return;
     if (await handleSubEditorTextInput(st, text, chatId, env, config)) return;
 
-    if (st.mode === 'conv_dm') {
+    if (st.mode === 'conv_dm' || st.mode === 'conv_dm6') {
         const val = cleanStr(text);
+        const isV6 = st.mode === 'conv_dm6';
         const prefs = tgGetConvertPrefs(config);
-        prefs.dialMode = val === '-' ? '' : val;
+        prefs[isV6 ? 'dialModeV6' : 'dialMode'] = val === '-' ? '' : val;
         config.telegramConvertPrefs = prefs;
         delete st.mode;
         await tgSetState(env, chatId, st);
         const saved = await saveConfig(env, config);
         const hasLast = !!(await env.KV.get(`tg_last_conv:${chatId}`).catch(() => null));
         const v = tgBuildConvertSettingsView(saved, hasLast);
-        return tgSend(token, chatId, `✅ Dial Mode updated!\n\n${v.text}`, v.kb);
+        return tgSend(token, chatId, `✅ ${isV6 ? 'IPv6 ' : ''}Dial Mode updated!\n\n${v.text}`, v.kb);
     }
     if (st.mode === 'edit_web') {
         const webUrl = /^https?:\/\//i.test(text) ? text : ('https://' + text);

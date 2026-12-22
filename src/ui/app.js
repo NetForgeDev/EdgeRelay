@@ -920,8 +920,9 @@ function renderSubscriptions() {
         const echBadge = (sub.echConfig || sub.echDns)
             ? '<span class="badge badge-primary">ECH' + (sub.echDns ? '+DNS' : '') + '</span>'
             : '';
-        const dialBadge = sub.dialMode
-            ? '<span class="badge badge-info mono">dialMode: ' + escapeHtml(sub.dialMode) + '</span>'
+        const fmtDm = (v) => v.toLowerCase() === 'original' ? 'Original' : (v.toLowerCase() === 'none' ? 'None' : v);
+        const dialBadge = (sub.dialMode || sub.dialModeV6)
+            ? '<span class="badge badge-info mono">dialMode: ' + escapeHtml([sub.dialMode ? fmtDm(sub.dialMode) : '', sub.dialModeV6 ? ('v6:' + fmtDm(sub.dialModeV6)) : ''].filter(Boolean).join(' · ')) + '</span>'
             : '';
 
         const isDirectDom = sub.domainsMode === 'direct';
@@ -1154,6 +1155,66 @@ function populateSpoofSelect(selId, allowInherit) {
 populateSpoofSelect('cfg-defaultSublinkSpoofSelect', false);
 populateSpoofSelect('sln-spoof-select', true);
 populateSpoofSelect('qc-spoof-select', true);
+
+const DIAL_MODE_OPTIONS = [
+    ['', 'Omit / None (Do not include)'],
+    ['original', 'Keep Original Server'],
+    ['Decoy222.auto.chatgpt.com', 'Decoy222.auto.chatgpt.com (CF CDN/Worker)'],
+    ['oob.0', 'oob.0 (Cloudflare IPv6)'],
+    ['oob.0,0', 'oob.0,0'],
+    ['ttl.10', 'ttl.10'],
+    ['__custom__', 'Custom value...']
+];
+
+const DIAL_MODE_V6_OPTIONS = [
+    ['', 'Same as Default (IPv4 / Domain)'],
+    ['none', 'Omit / None (No dialMode on IPv6)'],
+    ['original', 'Keep Original Server'],
+    ['oob.0', 'oob.0 (Cloudflare IPv6)'],
+    ['oob.0,0', 'oob.0,0'],
+    ['ttl.10', 'ttl.10'],
+    ['Decoy222.auto.chatgpt.com', 'Decoy222.auto.chatgpt.com'],
+    ['__custom__', 'Custom value...']
+];
+
+function populateDialModeSelect(selId, isV6 = false) {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    sel.innerHTML = '';
+    (isV6 ? DIAL_MODE_V6_OPTIONS : DIAL_MODE_OPTIONS).forEach(([val, lbl]) => {
+        const o = document.createElement('option');
+        o.value = val; o.textContent = lbl;
+        sel.appendChild(o);
+    });
+}
+populateDialModeSelect('sm-dialModeSelect');
+populateDialModeSelect('sm-dialModeV6Select', true);
+populateDialModeSelect('qc-dialModeSelect');
+populateDialModeSelect('qc-dialModeV6Select', true);
+
+function loadDialModeInputs(selId, custId, rawVal, isV6 = false) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    const v = cleanStr(rawVal), low = v.toLowerCase();
+    const list = isV6 ? DIAL_MODE_V6_OPTIONS : DIAL_MODE_OPTIONS;
+    const matched = !v
+        ? ''
+        : (low === 'none' ? (isV6 ? 'none' : '') : (list.find(([k]) => k && k !== '__custom__' && k.toLowerCase() === low)?.[0] || null));
+    if (matched !== null) {
+        sel.value = matched;
+        cust.value = '';
+        cust.classList.add('hidden');
+    } else {
+        sel.value = '__custom__';
+        cust.value = v;
+        cust.classList.remove('hidden');
+    }
+}
+
+function readDialModeInputs(selId, custId) {
+    const sel = document.getElementById(selId), cust = document.getElementById(custId);
+    if (!sel) return '';
+    return sel.value === '__custom__' ? cust.value.trim() : sel.value;
+}
 
 function loadSpoofInputs(selId, custId, rawVal) {
     const sel = document.getElementById(selId), cust = document.getElementById(custId);
@@ -2153,7 +2214,11 @@ function syncSubModalVisibility() {
     });
     document.getElementById('sm-frag-delay-wrap').classList.toggle('hidden', method !== 'tls_fragment');
     document.getElementById('sm-fnf-wrap').classList.toggle('hidden', method !== 'fnf');
-    const dmWarn = /^decoy222/i.test(document.getElementById('sm-dialMode').value.trim()) && method === 'fnf' && !!document.getElementById('sm-fnfFmId').value;
+    const smDmVal = readDialModeInputs('sm-dialModeSelect', 'sm-dialMode');
+    const smDmV6Val = readDialModeInputs('sm-dialModeV6Select', 'sm-dialModeV6');
+    document.getElementById('sm-dialMode').classList.toggle('hidden', document.getElementById('sm-dialModeSelect').value !== '__custom__');
+    document.getElementById('sm-dialModeV6').classList.toggle('hidden', document.getElementById('sm-dialModeV6Select').value !== '__custom__');
+    const dmWarn = (/^decoy222/i.test(smDmVal) || /^decoy222/i.test(smDmV6Val)) && method === 'fnf' && !!document.getElementById('sm-fnfFmId').value;
     document.getElementById('sm-dialmode-fm-warn').classList.toggle('hidden', !dmWarn);
 
     const coreSel = document.getElementById('sm-coreType');
@@ -2358,7 +2423,10 @@ document.querySelectorAll('input[name="sm-fragmentMode"]').forEach(r => r.addEve
     syncSubModalVisibility();
 }));
 document.getElementById('sm-coreType').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-dialModeSelect').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-dialMode').addEventListener('input', syncSubModalVisibility);
+document.getElementById('sm-dialModeV6Select').addEventListener('change', syncSubModalVisibility);
+document.getElementById('sm-dialModeV6').addEventListener('input', syncSubModalVisibility);
 document.getElementById('sm-fnfFmId').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-fpMode').addEventListener('change', syncSubModalVisibility);
 document.getElementById('sm-alpnMode').addEventListener('change', syncSubModalVisibility);
@@ -2387,6 +2455,7 @@ const SUB_VAL_DEFAULTS = {
     name: '', path: '/sub', coreType: 'singbox', outputFormat: 'plain',
     extraServers: '', fragmentFallbackDelay: '450ms', fnfCsId: '', fnfFmId: '',
     dialMode: '',
+    dialModeV6: '',
     echConfig: '', echDns: '', echSingboxMode: 'modern',
     fpMode: 'random_list', fpCustom: '', alpnMode: 'random_list', alpnCustom: '',
     packetEncoding: 'xudp', earlyDataLength: '', earlyDataName: '',
@@ -2445,6 +2514,8 @@ window.openSubModal = (idx = -1) => {
     };
     loadEdMode('sm-earlyDataLengthMode', 'sm-earlyDataLength', sub.earlyDataLength);
     loadEdMode('sm-earlyDataNameMode', 'sm-earlyDataName', sub.earlyDataName);
+    loadDialModeInputs('sm-dialModeSelect', 'sm-dialMode', sub.dialMode);
+    loadDialModeInputs('sm-dialModeV6Select', 'sm-dialModeV6', sub.dialModeV6, true);
     const fragRadio = document.querySelector('input[name="sm-fragmentMode"][value="' + (sub.fragmentMode || 'none') + '"]');
     if (fragRadio) fragRadio.checked = true;
     document.getElementById('sm-echPreset').value = '';
@@ -2497,6 +2568,8 @@ function collectSubFromModal() {
     };
     out.earlyDataLength = readEdVal('sm-earlyDataLengthMode', 'sm-earlyDataLength');
     out.earlyDataName = readEdVal('sm-earlyDataNameMode', 'sm-earlyDataName');
+    out.dialMode = readDialModeInputs('sm-dialModeSelect', 'sm-dialMode');
+    out.dialModeV6 = readDialModeInputs('sm-dialModeV6Select', 'sm-dialModeV6');
     if (!out.allowedTransports.length) out.allowedTransports = ['ws'];
     SUB_POOL_KEYS.forEach(k => {
         out[k] = splitPoolEntries(document.getElementById('sm-' + k).value);
@@ -3138,8 +3211,11 @@ function syncQcOptionsVisibility() {
         showQcTok ? 'Timed Token' : '',
         hasSpoof ? 'Spoof UA' : ''
     ].filter(Boolean);
-    const dialModeVal = document.getElementById('qc-dialMode').value.trim();
-    if (dialModeVal) ov.push('dialMode');
+    document.getElementById('qc-dialMode').classList.toggle('hidden', document.getElementById('qc-dialModeSelect').value !== '__custom__');
+    document.getElementById('qc-dialModeV6').classList.toggle('hidden', document.getElementById('qc-dialModeV6Select').value !== '__custom__');
+    const dialModeVal = readDialModeInputs('qc-dialModeSelect', 'qc-dialMode');
+    const dialModeV6Val = readDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6');
+    if (dialModeVal || dialModeV6Val) ov.push(dialModeV6Val ? (dialModeVal ? 'dialMode+v6' : 'dialModeV6') : 'dialMode');
     document.getElementById('qc-opts-summary').textContent = (coreSel.value === 'xray' ? 'Xray' : 'Sing-box') + ' · ' + ((directIp && directDom) ? 'Direct' : (modes + ' mode(s)')) + ' · ' + (fragMap[frag] || frag) + (ov.length ? ' · ' + ov.join(' + ') : '');
 }
 
@@ -3161,7 +3237,10 @@ document.getElementById('qc-fragmentMode').addEventListener('change', () => {
 });
 document.getElementById('qc-proxyAuthMode').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-extraServers').addEventListener('input', syncQcOptionsVisibility);
+document.getElementById('qc-dialModeSelect').addEventListener('change', syncQcOptionsVisibility);
 document.getElementById('qc-dialMode').addEventListener('input', syncQcOptionsVisibility);
+document.getElementById('qc-dialModeV6Select').addEventListener('change', syncQcOptionsVisibility);
+document.getElementById('qc-dialModeV6').addEventListener('input', syncQcOptionsVisibility);
 bindPoolOverrideEvents('qc', syncQcOptionsVisibility);
 document.querySelectorAll('#qc-genModes input').forEach(c => c.addEventListener('change', syncQcOptionsVisibility));
 
@@ -3178,7 +3257,8 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = 'random_list';
         document.getElementById('qc-echConfig').value = '';
         document.getElementById('qc-echDns').value = '';
-        document.getElementById('qc-dialMode').value = '';
+        loadDialModeInputs('qc-dialModeSelect', 'qc-dialMode', '');
+        loadDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6', '', true);
         document.getElementById('qc-extraServers').value = '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = c.value === 'ip_tls'; });
         document.getElementById('qc-allowInsecure').value = 'true';
@@ -3212,7 +3292,8 @@ document.getElementById('qc-preset-select').addEventListener('change', (e) => {
         document.getElementById('qc-alpnMode').value = ['random_list', 'h3', 'h2', 'http/1.1', 'none'].includes(sub.alpnMode) ? sub.alpnMode : 'random_list';
         document.getElementById('qc-echConfig').value = sub.echConfig || '';
         document.getElementById('qc-echDns').value = sub.echDns || '';
-        document.getElementById('qc-dialMode').value = sub.dialMode || '';
+        loadDialModeInputs('qc-dialModeSelect', 'qc-dialMode', sub.dialMode || '');
+        loadDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6', sub.dialModeV6 || '', true);
         document.getElementById('qc-extraServers').value = sub.extraServers || '';
         document.querySelectorAll('#qc-genModes input').forEach(c => { c.checked = (sub.genModes || []).includes(c.value); });
         document.getElementById('qc-allowInsecure').value = sub.allowInsecure === 'original' ? 'original' : (sub.allowInsecure === false ? 'false' : 'true');
@@ -3264,7 +3345,8 @@ window.runQuickConvert = async () => {
         fragmentMode: frag,
         fnfCsId: document.getElementById('qc-fnfCsId').value,
         fnfFmId: document.getElementById('qc-fnfFmId').value,
-        dialMode: document.getElementById('qc-dialMode').value.trim(),
+        dialMode: readDialModeInputs('qc-dialModeSelect', 'qc-dialMode'),
+        dialModeV6: readDialModeInputs('qc-dialModeV6Select', 'qc-dialModeV6'),
         fpMode: document.getElementById('qc-fpMode').value,
         alpnMode: document.getElementById('qc-alpnMode').value,
         echConfig: document.getElementById('qc-echConfig').value.trim(),
